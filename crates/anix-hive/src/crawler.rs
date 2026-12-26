@@ -1206,7 +1206,7 @@ mod tests {
                 taints: Vec::new(),
                 peers: vec![RemotePeerView {
                     id: "vm-0-2-centos".into(),
-                    endpoint: "anixh://49.234.221.216:39778".into(),
+                    endpoint: "anixh://1.1.1.1:39778".into(),
                     scheme: "anixh".into(),
                     capabilities: vec!["spawn.agent".into()],
                     labels: BTreeMap::new(),
@@ -1235,7 +1235,7 @@ mod tests {
         ingest_topology(
             RemoteTopology {
                 node_id: "vm-0-2-centos".into(),
-                advertise: "49.234.221.216:39778".into(),
+                advertise: "1.1.1.1:39778".into(),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 uptime_ms: 500,

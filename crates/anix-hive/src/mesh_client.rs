@@ -17,7 +17,7 @@ use crate::mesh_http::PeerAnnouncement;
 /// `https://host[:port][/...]`, or bare `host:port`.
 ///
 /// `http://` and `https://` default to ports `80` and `443` respectively when omitted
-/// (e.g. `http://anix.agent.1e8d.com` -> `anix.agent.1e8d.com:80`).
+/// (e.g. `http://relay.example.com` -> `relay.example.com:80`).
 pub fn parse_mesh_host_port(endpoint: &str) -> Result<String, String> {
     let trimmed = endpoint.trim();
     let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("anixh://") {

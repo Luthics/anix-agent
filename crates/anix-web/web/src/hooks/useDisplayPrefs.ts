@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { sanitizeSidebarPinnedNavIds } from '../lib/sidebarNav';
 import { readStorageString, writeStorageJson } from '../lib/storage';
 
 export type HiveActiveWindow = '1h' | '6h' | '24h' | '7d' | 'all' | 'live';
@@ -23,6 +24,8 @@ export interface DisplayPrefs {
   sidebarShowAcpChip: boolean;
   /** Show last-active relative timestamps on session rows. */
   sidebarShowTimestamps: boolean;
+  /** Ordered list of pinned top-left workspace nav IDs (`core:*` / `plugin:*`); `null` uses smart default. */
+  sidebarPinnedNavIds: string[] | null;
 
   /** Conversation body font size in px (`13` compact / `14` default / `15` comfortable). */
   contentFontSize: 13 | 14 | 15;
@@ -62,6 +65,7 @@ export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
   sidebarShowNodeTag: true,
   sidebarShowAcpChip: true,
   sidebarShowTimestamps: true,
+  sidebarPinnedNavIds: null,
   contentFontSize: 14,
   codeFontSize: 12,
   chatWidth: 'default',
@@ -183,6 +187,7 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
         typeof parsed.sidebarShowTimestamps === 'boolean'
           ? parsed.sidebarShowTimestamps
           : DEFAULT_DISPLAY_PREFS.sidebarShowTimestamps,
+      sidebarPinnedNavIds: sanitizeSidebarPinnedNavIds(parsed.sidebarPinnedNavIds),
       contentFontSize: validFontSizes.includes(parsed.contentFontSize as 13 | 14 | 15)
         ? (parsed.contentFontSize as 13 | 14 | 15)
         : DEFAULT_DISPLAY_PREFS.contentFontSize,

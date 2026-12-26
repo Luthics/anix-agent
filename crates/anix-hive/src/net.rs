@@ -323,8 +323,8 @@ mod tests {
 
     #[test]
     fn classifies_public_vs_private_endpoints() {
-        assert!(is_public_endpoint("anixh://49.234.221.216:39778"));
-        assert!(is_public_endpoint("http://49.234.221.216:39777"));
+        assert!(is_public_endpoint("anixh://1.1.1.1:39778"));
+        assert!(is_public_endpoint("http://1.1.1.1:39777"));
         assert!(is_public_endpoint("https://relay.example.com:39777"));
         assert!(!is_public_endpoint("anixh://100.64.0.4:19001"));
         assert!(!is_public_endpoint("192.168.50.213:19001"));

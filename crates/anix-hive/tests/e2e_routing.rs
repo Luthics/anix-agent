@@ -340,7 +340,7 @@ fn e2e_cross_machine_http_mesh_gossip_ping_and_join_md() {
     let mut join_resp = String::new();
     stream.read_to_string(&mut join_resp).unwrap();
     assert!(join_resp.starts_with("HTTP/1.1 200 OK"));
-    assert!(join_resp.contains("https://git.i.yii.asia/luthics/anix-hive"));
+    assert!(join_resp.contains("https://github.com/Luthics/anix-agent"));
     assert!(join_resp.contains("mac-host"));
 
     // Plaintext HTTP POST /v1/gossip MUST be rejected with 426 Upgrade Required (strict PQ-only).

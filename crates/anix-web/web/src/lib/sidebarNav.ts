@@ -1,0 +1,142 @@
+import type { InstalledPluginDto } from '../types';
+
+export type CoreNavView = 'hive' | 'tasks' | 'workflows' | 'usage';
+
+export const CORE_NAV_VIEWS: readonly CoreNavView[] = ['hive', 'tasks', 'workflows', 'usage'];
+
+export const DEFAULT_CORE_PINNED_IDS: readonly string[] = [
+  'core:hive',
+  'core:tasks',
+  'core:workflows',
+];
+
+export type SidebarNavItem =
+  | { id: `core:${CoreNavView}`; kind: 'core'; view: CoreNavView }
+  | { id: `plugin:${string}`; kind: 'plugin'; plugin: InstalledPluginDto };
+
+export interface ResolvedSidebarNav {
+  pinned: SidebarNavItem[];
+  overflow: SidebarNavItem[];
+  isCustomized: boolean;
+}
+
+const VALID_NAV_ID_RE = /^(core:(hive|tasks|workflows|usage)|plugin:[A-Za-z0-9._-]+)$/;
+
+/** Sanitize persisted `sidebarPinnedNavIds` from storage (`null` = smart default). */
+export function sanitizeSidebarPinnedNavIds(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!VALID_NAV_ID_RE.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/** Build the unified catalog of navigable core views + installed UI plugins. */
+export function buildSidebarNavRegistry(
+  installedPlugins: readonly InstalledPluginDto[],
+): SidebarNavItem[] {
+  const coreItems: SidebarNavItem[] = CORE_NAV_VIEWS.map((view) => ({
+    id: `core:${view}` as const,
+    kind: 'core',
+    view,
+  }));
+  const seenPlugins = new Set<string>();
+  const pluginItems: SidebarNavItem[] = [];
+  for (const plugin of installedPlugins) {
+    if (!plugin.has_ui || seenPlugins.has(plugin.id)) continue;
+    seenPlugins.add(plugin.id);
+    pluginItems.push({
+      id: `plugin:${plugin.id}`,
+      kind: 'plugin',
+      plugin,
+    });
+  }
+  return [...coreItems, ...pluginItems];
+}
+
+/** Compute the default pinned IDs when the user has not customized their sidebar yet. */
+export function computeDefaultPinnedNavIds(
+  installedPlugins: readonly InstalledPluginDto[],
+): string[] {
+  const firstUiPlugin = installedPlugins.find((p) => p.has_ui);
+  return firstUiPlugin
+    ? [...DEFAULT_CORE_PINNED_IDS, `plugin:${firstUiPlugin.id}`]
+    : [...DEFAULT_CORE_PINNED_IDS];
+}
+
+/** Partition the unified registry into user-ordered pinned items + overflow (`More`) items. */
+export function resolveSidebarNav(
+  installedPlugins: readonly InstalledPluginDto[],
+  savedPinnedIds: readonly string[] | null,
+): ResolvedSidebarNav {
+  const catalog = buildSidebarNavRegistry(installedPlugins);
+  const byId = new Map<string, SidebarNavItem>();
+  for (const item of catalog) {
+    byId.set(item.id, item);
+  }
+
+  const isCustomized = savedPinnedIds !== null;
+  const targetIds =
+    savedPinnedIds !== null ? savedPinnedIds : computeDefaultPinnedNavIds(installedPlugins);
+
+  const pinned: SidebarNavItem[] = [];
+  const pinnedSet = new Set<string>();
+  for (const id of targetIds) {
+    if (pinnedSet.has(id)) continue;
+    const item = byId.get(id);
+    if (!item) continue;
+    pinnedSet.add(id);
+    pinned.push(item);
+  }
+
+  const overflow = catalog.filter((item) => !pinnedSet.has(item.id));
+  return { pinned, overflow, isCustomized };
+}
+
+/**
+ * Pin or unpin an item while preserving any currently-unavailable plugin IDs
+ * stored in `savedPinnedIds` (e.g. plugins installed on another node).
+ */
+export function togglePinSidebarNav(
+  installedPlugins: readonly InstalledPluginDto[],
+  savedPinnedIds: readonly string[] | null,
+  targetId: string,
+): string[] {
+  const base =
+    savedPinnedIds !== null
+      ? [...savedPinnedIds]
+      : computeDefaultPinnedNavIds(installedPlugins);
+  if (base.includes(targetId)) {
+    return base.filter((id) => id !== targetId);
+  }
+  return [...base, targetId];
+}
+
+/** Reorder two pinned nav items via drag-and-drop (`before` or `after` targetId). */
+export function reorderPinnedSidebarNav(
+  installedPlugins: readonly InstalledPluginDto[],
+  savedPinnedIds: readonly string[] | null,
+  dragId: string,
+  targetId: string,
+  position: 'before' | 'after',
+): string[] {
+  const base =
+    savedPinnedIds !== null
+      ? [...savedPinnedIds]
+      : computeDefaultPinnedNavIds(installedPlugins);
+  if (dragId === targetId || !base.includes(dragId) || !base.includes(targetId)) {
+    return base;
+  }
+  const withoutDrag = base.filter((id) => id !== dragId);
+  const targetIdx = withoutDrag.indexOf(targetId);
+  if (targetIdx < 0) return base;
+  const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
+  withoutDrag.splice(insertIdx, 0, dragId);
+  return withoutDrag;
+}

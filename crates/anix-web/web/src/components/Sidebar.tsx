@@ -2,7 +2,6 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
-  BookOpen,
   Bot,
   Check,
   CheckCheck,
@@ -11,7 +10,6 @@ import {
   Copy,
   Cpu,
   Folder,
-  GitBranch,
   Laptop,
   Layers,
   LayoutGrid,
@@ -26,7 +24,6 @@ import {
   PanelLeft,
   Pin,
   PinOff,
-  Puzzle,
   RotateCcw,
   Search,
   Server,
@@ -58,6 +55,13 @@ import {
 } from '../lib/format';
 import { isLightNode, isOnlineWorkbenchGateway } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
+import { renderPluginIcon } from '../lib/pluginIcon';
+import {
+  reorderPinnedSidebarNav,
+  resolveSidebarNav,
+  type SidebarNavItem,
+  togglePinSidebarNav,
+} from '../lib/sidebarNav';
 import {
   buildSidebarTree,
   EMPTY_PROJECT_ORDER,
@@ -67,25 +71,6 @@ import {
   sessionCompositeId,
 } from '../lib/sidebarTree';
 import type { GlobalMeshNode, HostInfo, InstalledPluginDto } from '../types';
-
-function renderPluginIcon(icon: string | null | undefined, size: number) {
-  switch ((icon || '').trim().toLowerCase()) {
-    case 'git-branch':
-    case 'tree':
-      return <GitBranch size={size} />;
-    case 'book-open':
-    case 'notes':
-      return <BookOpen size={size} />;
-    case 'layers':
-      return <Layers size={size} />;
-    case 'monitor':
-    case 'desktop':
-    case 'screen':
-      return <Monitor size={size} />;
-    default:
-      return <Puzzle size={size} />;
-  }
-}
 
 export type SidebarViewMode = 'projects' | 'priority';
 
@@ -132,6 +117,7 @@ interface SidebarProps {
   onOpenSettings?: () => void;
   onOpenSecurity?: () => void;
   displayPrefs: DisplayPrefs;
+  onChangeSidebarPinnedNavIds?: (ids: string[] | null) => void;
   activeLightNodeId?: string | null;
   onSelectLightNode?: (nodeId: string) => void;
 }
@@ -248,6 +234,7 @@ export function Sidebar({
   onOpenSettings,
   onOpenSecurity,
   displayPrefs,
+  onChangeSidebarPinnedNavIds,
   activeLightNodeId = null,
   onSelectLightNode,
 }: SidebarProps) {
@@ -255,8 +242,107 @@ export function Sidebar({
   const query = '';
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [draggingNavId, setDraggingNavId] = useState<string | null>(null);
+  const [navDropTarget, setNavDropTarget] = useState<{
+    id: string;
+    position: 'before' | 'after';
+  } | null>(null);
   const scopeMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const resolvedNav = useMemo(
+    () => resolveSidebarNav(installedPlugins, displayPrefs.sidebarPinnedNavIds),
+    [installedPlugins, displayPrefs.sidebarPinnedNavIds],
+  );
+
+  const describeNavItem = (item: SidebarNavItem, iconSize: number) => {
+    if (item.kind === 'plugin') {
+      const p = item.plugin;
+      return {
+        label: p.name,
+        title: p.description || t('plugins.open_tip', { name: p.name }),
+        icon: renderPluginIcon(p.icon, iconSize),
+        isActive: activeView === 'plugin' && activePluginId === p.id,
+        badge: null as number | null,
+        onActivate: () => {
+          onSelectPlugin?.(p.id);
+          if (isMobile) onCloseMobile();
+        },
+      };
+    }
+    switch (item.view) {
+      case 'hive':
+        return {
+          label: t('nav.hive'),
+          title: t('sidebar.hive_topology_tip', { count: hiveOnlineCount }),
+          icon: <Network size={iconSize} strokeWidth={1.75} />,
+          isActive: activeView === 'hive',
+          badge: hiveOnlineCount > 0 ? hiveOnlineCount : null,
+          onActivate: () => {
+            onChangeView(activeView === 'hive' ? 'chat' : 'hive');
+            if (isMobile) onCloseMobile();
+          },
+        };
+      case 'tasks':
+        return {
+          label: t('nav.tasks'),
+          title: t('sidebar.tasks_tip'),
+          icon: <Activity size={iconSize} strokeWidth={1.75} />,
+          isActive: activeView === 'tasks',
+          badge: null as number | null,
+          onActivate: () => {
+            onChangeView(activeView === 'tasks' ? 'chat' : 'tasks');
+            if (isMobile) onCloseMobile();
+          },
+        };
+      case 'workflows':
+        return {
+          label: t('nav.workflows'),
+          title: t('sidebar.workflows_tip'),
+          icon: <Workflow size={iconSize} strokeWidth={1.75} />,
+          isActive: activeView === 'workflows',
+          badge: null as number | null,
+          onActivate: () => {
+            onChangeView(activeView === 'workflows' ? 'chat' : 'workflows');
+            if (isMobile) onCloseMobile();
+          },
+        };
+      case 'usage':
+        return {
+          label: t('nav.usage'),
+          title: t('sidebar.usage_analytics_tip'),
+          icon: <BarChart3 size={iconSize} strokeWidth={1.75} />,
+          isActive: activeView === 'usage',
+          badge: null as number | null,
+          onActivate: () => {
+            onChangeView(activeView === 'usage' ? 'chat' : 'usage');
+            if (isMobile) onCloseMobile();
+          },
+        };
+    }
+  };
+
+  const handleTogglePinNav = (id: string) => {
+    if (!onChangeSidebarPinnedNavIds) return;
+    onChangeSidebarPinnedNavIds(
+      togglePinSidebarNav(installedPlugins, displayPrefs.sidebarPinnedNavIds, id),
+    );
+  };
+
+  const handleNavDrop = (targetId: string, position: 'before' | 'after') => {
+    if (!draggingNavId || !onChangeSidebarPinnedNavIds) return;
+    onChangeSidebarPinnedNavIds(
+      reorderPinnedSidebarNav(
+        installedPlugins,
+        displayPrefs.sidebarPinnedNavIds,
+        draggingNavId,
+        targetId,
+        position,
+      ),
+    );
+    setDraggingNavId(null);
+    setNavDropTarget(null);
+  };
 
   useEffect(() => {
     if (!scopeMenuOpen && !moreMenuOpen) return;
@@ -1110,62 +1196,42 @@ export function Sidebar({
           <MessageSquare size={17} />
         </button>
 
-        <button
-          type="button"
-          className={`anix-rail-btn${activeView === 'hive' ? ' active' : ''}`}
-          title={t('sidebar.hive_topology_tip', { count: hiveOnlineCount })}
-          style={{ marginTop: 4 }}
-          onClick={() => onChangeView('hive')}
-        >
-          <Network size={17} />
-        </button>
-
-        <button
-          type="button"
-          className={`anix-rail-btn${activeView === 'workflows' ? ' active' : ''}`}
-          title={t('sidebar.workflows_tip')}
-          style={{ marginTop: 4 }}
-          onClick={() => onChangeView('workflows')}
-        >
-          <Workflow size={17} />
-        </button>
-
-        <button
-          type="button"
-          className={`anix-rail-btn${activeView === 'tasks' ? ' active' : ''}`}
-          title={t('sidebar.tasks_tip')}
-          style={{ marginTop: 4 }}
-          onClick={() => onChangeView('tasks')}
-        >
-          <Activity size={17} />
-        </button>
-
-        <button
-          type="button"
-          className={`anix-rail-btn${activeView === 'usage' ? ' active' : ''}`}
-          title={t('sidebar.usage_analytics_tip')}
-          style={{ marginTop: 4 }}
-          onClick={() => onChangeView('usage')}
-        >
-          <BarChart3 size={17} />
-        </button>
-
-        {installedPlugins
-          .filter((p) => p.has_ui)
-          .map((p) => (
+        {resolvedNav.pinned.map((item) => {
+          const meta = describeNavItem(item, 17);
+          return (
             <button
-              key={p.id}
+              key={item.id}
               type="button"
-              className={`anix-rail-btn${
-                activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
-              }`}
-              title={t('plugins.open_tip', { name: p.name })}
+              className={`anix-rail-btn${meta.isActive ? ' active' : ''}`}
+              title={meta.title}
               style={{ marginTop: 4 }}
-              onClick={() => onSelectPlugin?.(p.id)}
+              onClick={meta.onActivate}
             >
-              {renderPluginIcon(p.icon, 16)}
+              {meta.icon}
             </button>
-          ))}
+          );
+        })}
+
+        {resolvedNav.overflow.length > 0 && (
+          <>
+            <div className="anix-rail-sep" aria-hidden="true" />
+            {resolvedNav.overflow.map((item) => {
+              const meta = describeNavItem(item, 16);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`anix-rail-btn anix-rail-btn-overflow${meta.isActive ? ' active' : ''}`}
+                  title={meta.title}
+                  style={{ marginTop: 4 }}
+                  onClick={meta.onActivate}
+                >
+                  {meta.icon}
+                </button>
+              );
+            })}
+          </>
+        )}
 
         <button
           type="button"
@@ -1242,12 +1308,7 @@ export function Sidebar({
     );
   }
 
-  const uiPlugins = installedPlugins.filter((p) => p.has_ui);
-  const primaryPlugins = uiPlugins.slice(0, 1);
-  const overflowPlugins = uiPlugins.slice(1);
-  const moreHasActive =
-    activeView === 'usage' ||
-    (activeView === 'plugin' && overflowPlugins.some((p) => p.id === activePluginId));
+  const moreHasActive = resolvedNav.overflow.some((item) => describeNavItem(item, 14).isActive);
   const scopeTitle =
     !showNodeScopeBar || isAllNodesScope
       ? 'Anix'
@@ -1410,65 +1471,83 @@ export function Sidebar({
             <span className="anix-nav-row-label">{t('sidebar.new_session')}</span>
           </button>
 
-          <button
-            type="button"
-            className={`anix-nav-row${activeView === 'hive' ? ' active' : ''}`}
-            onClick={() => {
-              onChangeView(activeView === 'hive' ? 'chat' : 'hive');
-              if (isMobile) onCloseMobile();
-            }}
-            title={t('sidebar.hive_topology_tip', { count: hiveOnlineCount })}
-          >
-            <Network size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
-            <span className="anix-nav-row-label">{t('nav.hive')}</span>
-            {hiveOnlineCount > 0 && (
-              <span className="anix-nav-row-meta">{hiveOnlineCount}</span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className={`anix-nav-row${activeView === 'tasks' ? ' active' : ''}`}
-            onClick={() => {
-              onChangeView(activeView === 'tasks' ? 'chat' : 'tasks');
-              if (isMobile) onCloseMobile();
-            }}
-            title={t('sidebar.tasks_tip')}
-          >
-            <Activity size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
-            <span className="anix-nav-row-label">{t('nav.tasks')}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`anix-nav-row${activeView === 'workflows' ? ' active' : ''}`}
-            onClick={() => {
-              onChangeView(activeView === 'workflows' ? 'chat' : 'workflows');
-              if (isMobile) onCloseMobile();
-            }}
-            title={t('sidebar.workflows_tip')}
-          >
-            <Workflow size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
-            <span className="anix-nav-row-label">{t('nav.workflows')}</span>
-          </button>
-
-          {primaryPlugins.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className={`anix-nav-row${
-                activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
-              }`}
-              title={p.description || t('plugins.open_tip', { name: p.name })}
-              onClick={() => {
-                onSelectPlugin?.(p.id);
-                if (isMobile) onCloseMobile();
-              }}
-            >
-              <span className="anix-nav-row-ico">{renderPluginIcon(p.icon, 15)}</span>
-              <span className="anix-nav-row-label">{p.name}</span>
-            </button>
-          ))}
+          {resolvedNav.pinned.map((item) => {
+            const meta = describeNavItem(item, 15);
+            const isDragging = draggingNavId === item.id;
+            const dropPos = navDropTarget?.id === item.id ? navDropTarget.position : null;
+            const canReorder = !isMobile && Boolean(onChangeSidebarPinnedNavIds);
+            return (
+              <div
+                key={item.id}
+                className={`anix-nav-item${isDragging ? ' is-dragging' : ''}${
+                  dropPos === 'before' ? ' is-drop-before' : ''
+                }${dropPos === 'after' ? ' is-drop-after' : ''}`}
+                draggable={canReorder}
+                onDragStart={(e) => {
+                  if (!canReorder) return;
+                  setDraggingNavId(item.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('application/x-anix-nav-id', item.id);
+                }}
+                onDragOver={(e) => {
+                  if (!draggingNavId || draggingNavId === item.id) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const position: 'before' | 'after' =
+                    e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                  setNavDropTarget((prev) =>
+                    prev && prev.id === item.id && prev.position === position
+                      ? prev
+                      : { id: item.id, position },
+                  );
+                }}
+                onDragLeave={(e) => {
+                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                  setNavDropTarget((prev) => (prev?.id === item.id ? null : prev));
+                }}
+                onDrop={(e) => {
+                  if (!draggingNavId) return;
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const position: 'before' | 'after' =
+                    e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                  handleNavDrop(item.id, position);
+                }}
+                onDragEnd={() => {
+                  setDraggingNavId(null);
+                  setNavDropTarget(null);
+                }}
+              >
+                <button
+                  type="button"
+                  className={`anix-nav-row${meta.isActive ? ' active' : ''}`}
+                  onClick={meta.onActivate}
+                  title={meta.title}
+                >
+                  <span className="anix-nav-row-ico">{meta.icon}</span>
+                  <span className="anix-nav-row-label">{meta.label}</span>
+                  {meta.badge !== null && (
+                    <span className="anix-nav-row-meta">{meta.badge}</span>
+                  )}
+                </button>
+                {onChangeSidebarPinnedNavIds && (
+                  <button
+                    type="button"
+                    className="anix-nav-pin-btn"
+                    title={t('sidebar.nav_unpin')}
+                    aria-label={t('sidebar.nav_unpin')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleTogglePinNav(item.id);
+                    }}
+                  >
+                    <PinOff size={12} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
 
           <div className="anix-more-nav-anchor" ref={moreMenuRef}>
             <button
@@ -1484,38 +1563,44 @@ export function Sidebar({
 
             {moreMenuOpen && (
               <div className="anix-sidebar-popover" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`anix-sidebar-pop-item${activeView === 'usage' ? ' active' : ''}`}
-                  onClick={() => {
-                    onChangeView('usage');
-                    setMoreMenuOpen(false);
-                    if (isMobile) onCloseMobile();
-                  }}
-                >
-                  <BarChart3 size={14} />
-                  <span>{t('nav.usage')}</span>
-                </button>
-                {overflowPlugins.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    role="menuitem"
-                    className={`anix-sidebar-pop-item${
-                      activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
-                    }`}
-                    onClick={() => {
-                      onSelectPlugin?.(p.id);
-                      setMoreMenuOpen(false);
-                      if (isMobile) onCloseMobile();
-                    }}
-                  >
-                    {renderPluginIcon(p.icon, 14)}
-                    <span>{p.name}</span>
-                  </button>
-                ))}
-                <div className="anix-sidebar-pop-sep" />
+                {resolvedNav.overflow.map((item) => {
+                  const meta = describeNavItem(item, 14);
+                  return (
+                    <div key={item.id} className="anix-sidebar-pop-row">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={`anix-sidebar-pop-item${meta.isActive ? ' active' : ''}`}
+                        title={meta.title}
+                        onClick={() => {
+                          meta.onActivate();
+                          setMoreMenuOpen(false);
+                        }}
+                      >
+                        {meta.icon}
+                        <span>{meta.label}</span>
+                        {meta.badge !== null && (
+                          <em className="anix-sidebar-pop-meta">{meta.badge}</em>
+                        )}
+                      </button>
+                      {onChangeSidebarPinnedNavIds && (
+                        <button
+                          type="button"
+                          className="anix-sidebar-pop-pin"
+                          title={t('sidebar.nav_pin')}
+                          aria-label={t('sidebar.nav_pin')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleTogglePinNav(item.id);
+                          }}
+                        >
+                          <Pin size={12} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {resolvedNav.overflow.length > 0 && <div className="anix-sidebar-pop-sep" />}
                 <button
                   type="button"
                   role="menuitem"
@@ -1530,6 +1615,20 @@ export function Sidebar({
                   <span>{t('header.search')}</span>
                   <kbd className="anix-header-more-kbd">⌘K</kbd>
                 </button>
+                {resolvedNav.isCustomized && onChangeSidebarPinnedNavIds && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="anix-sidebar-pop-item"
+                    onClick={() => {
+                      onChangeSidebarPinnedNavIds(null);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    <RotateCcw size={13.5} />
+                    <span>{t('sidebar.nav_reset')}</span>
+                  </button>
+                )}
               </div>
             )}
           </div>

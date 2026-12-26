@@ -47,7 +47,9 @@ use crate::relay::{RelayClientHandle, RelayEndpointStatus};
 pub enum MeshTransportKind {
     /// Arrived over an `APQT/1` post-quantum mutual-auth encrypted stream.
     PqEncrypted,
-    /// Arrived over plaintext TCP on `:19001`.
+    /// Arrived over plaintext TCP from loopback (`127.0.0.1` / `::1`).
+    PlaintextLoopback,
+    /// Arrived over plaintext TCP from a non-loopback network peer.
     PlaintextNetwork,
     /// Arrived over local IPC (`host.web.sock`).
     LocalIpc,
@@ -1151,7 +1153,13 @@ async fn handle_post_policy(
     }
 }
 
-async fn handle_join_md(State(state): State<Arc<MeshSharedState>>) -> Response {
+async fn handle_join_md(
+    State(state): State<Arc<MeshSharedState>>,
+    transport: Option<Extension<MeshTransportKind>>,
+) -> Response {
+    if matches!(transport, Some(Extension(MeshTransportKind::PlaintextNetwork))) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
     let md = state
         .join_markdown
         .read()
@@ -1165,7 +1173,19 @@ async fn handle_join_md(State(state): State<Arc<MeshSharedState>>) -> Response {
         .into_response()
 }
 
-async fn handle_health(State(state): State<Arc<MeshSharedState>>) -> Response {
+async fn handle_health(
+    State(state): State<Arc<MeshSharedState>>,
+    transport: Option<Extension<MeshTransportKind>>,
+) -> Response {
+    if matches!(transport, Some(Extension(MeshTransportKind::PlaintextNetwork))) {
+        let payload = serde_json::json!({ "ok": true });
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::to_vec(&payload).unwrap_or_default(),
+        )
+            .into_response();
+    }
     let caps = state
         .self_announcement
         .read()
@@ -2485,7 +2505,12 @@ async fn serve_mesh_tcp_connection(
             _ = pq_epoch_rx.changed() => {}
         }
     } else {
-        let conn_app = base_app.layer(Extension(MeshTransportKind::PlaintextNetwork));
+        let kind = if stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+            MeshTransportKind::PlaintextLoopback
+        } else {
+            MeshTransportKind::PlaintextNetwork
+        };
+        let conn_app = base_app.layer(Extension(kind));
         let svc = hyper_util::service::TowerToHyperService::new(conn_app);
         let _ = hyper::server::conn::http1::Builder::new()
             .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
@@ -2611,12 +2636,12 @@ mod tests {
             "100.64.0.1:19001"
         );
         assert_eq!(
-            parse_mesh_host_port("http://anix.agent.1e8d.com").unwrap(),
-            "anix.agent.1e8d.com:80"
+            parse_mesh_host_port("http://relay.example.com").unwrap(),
+            "relay.example.com:80"
         );
         assert_eq!(
-            parse_mesh_host_port("http://anix.agent.1e8d.com/v1/relay/enroll/mb3").unwrap(),
-            "anix.agent.1e8d.com:80"
+            parse_mesh_host_port("http://relay.example.com/v1/relay/enroll/mb3").unwrap(),
+            "relay.example.com:80"
         );
         assert_eq!(
             parse_mesh_host_port("https://relay.example.com/path").unwrap(),

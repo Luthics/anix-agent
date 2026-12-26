@@ -1914,16 +1914,18 @@ export function SettingsModal({
                           </label>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                             <span>{t('settings.prov_bin')}</span>
-                            <select style={INPUT_STYLE} value={pBin} onChange={(e) => setPBin(e.target.value)}>
+                            <input
+                              style={INPUT_STYLE}
+                              list="anix-provider-bins"
+                              value={pBin}
+                              onChange={(e) => setPBin(e.target.value)}
+                              placeholder="anix-provider-openai-responses"
+                            />
+                            <datalist id="anix-provider-bins">
                               {PROVIDER_BINS.map((b) => (
-                                <option key={b.value} value={b.value}>
-                                  {b.label}
-                                </option>
+                                <option key={b.value} value={b.value} label={b.label} />
                               ))}
-                              {!PROVIDER_BINS.some((b) => b.value === pBin) && pBin && (
-                                <option value={pBin}>{pBin}</option>
-                              )}
-                            </select>
+                            </datalist>
                           </label>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
                             <span>{t('settings.prov_base_url')}</span>
@@ -3151,11 +3153,11 @@ export function SettingsModal({
                         </label>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                           <span>{t('settings.hive_advertise')}</span>
-                          <input style={INPUT_STYLE} value={hiveAdvertise} onChange={(e) => setHiveAdvertise(e.target.value)} placeholder="100.64.0.1:19001" />
+                          <input style={INPUT_STYLE} value={hiveAdvertise} onChange={(e) => setHiveAdvertise(e.target.value)} placeholder="100.64.0.10:19001" />
                         </label>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
                           <span>{t('settings.hive_relay')}</span>
-                          <input style={INPUT_STYLE} value={hiveRelay} onChange={(e) => setHiveRelay(e.target.value)} placeholder="http://49.234.221.216:39777" />
+                          <input style={INPUT_STYLE} value={hiveRelay} onChange={(e) => setHiveRelay(e.target.value)} placeholder="https://relay.example.com" />
                         </label>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                           <span>{t('settings.hive_labels')}</span>

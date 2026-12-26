@@ -14,7 +14,6 @@ import {
   Moon,
   Network,
   PanelLeft,
-  Puzzle,
   RefreshCw,
   Rocket,
   Server,
@@ -42,6 +41,7 @@ import {
 } from '../lib/format';
 import { filterUserCapabilities, isLightNode } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
+import { renderPluginIcon } from '../lib/pluginIcon';
 import type { GlobalMeshNode, InstalledPluginDto } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
@@ -489,24 +489,24 @@ export function CommandPaletteModal({
         },
         {
           id: 'act:import-external',
-          title: 'Import External Session (Antigravity / Claude / Codex)',
-          subtitle: 'Browse and import external IDE or CLI sessions',
+          title: t('cmdk.act_import'),
+          subtitle: t('cmdk.act_import_sub'),
           icon: <Sparkles size={15} />,
           searchText: 'import external session antigravity desktop claude codex resume',
           onSelect: () => runAndClose(onOpenExternalImport),
         },
         {
           id: 'act:fleet-upgrade',
-          title: 'Fleet Push Upgrade & Version Matrix',
-          subtitle: 'Inspect all node versions, config sync rev, and push release archives',
+          title: t('cmdk.act_fleet'),
+          subtitle: t('cmdk.act_fleet_sub'),
           icon: <Rocket size={15} />,
           searchText: 'fleet upgrade push release version matrix cluster config sync update',
           onSelect: () => runAndClose(() => onOpenSettings(activeNodeId, 'cluster')),
         },
         {
           id: 'act:toggle-view',
-          title: activeView === 'hive' ? 'Switch to Chat Workbench' : 'Switch to Hive Topology Canvas',
-          subtitle: activeView === 'hive' ? 'Return to active agent conversation' : 'View all Hive nodes, routes, and orbiting agents',
+          title: activeView === 'hive' ? t('cmdk.act_chat') : t('cmdk.act_hive'),
+          subtitle: activeView === 'hive' ? t('cmdk.act_chat_sub') : t('cmdk.act_hive_sub'),
           shortcut: activeView === 'hive' ? '⌘1' : '⌘2',
           icon: activeView === 'hive' ? <MessageSquare size={15} /> : <Network size={15} />,
           searchText: 'hive topology canvas mesh map chat view switch',
@@ -514,11 +514,9 @@ export function CommandPaletteModal({
         },
         {
           id: 'act:workflows',
-          title: activeView === 'workflows' ? 'Switch to Chat Workbench' : 'Durable Workflows & Triggers',
+          title: activeView === 'workflows' ? t('cmdk.act_chat') : t('cmdk.act_workflows'),
           subtitle:
-            activeView === 'workflows'
-              ? 'Return to active agent conversation'
-              : 'Inspect POSIX durable workflows, cron/webhook triggers, and human approval gates',
+            activeView === 'workflows' ? t('cmdk.act_chat_sub') : t('cmdk.act_workflows_sub'),
           shortcut: activeView === 'workflows' ? '⌘1' : '⌘4',
           icon: activeView === 'workflows' ? <MessageSquare size={15} /> : <Workflow size={15} />,
           searchText: 'workflow pipeline cron webhook trigger durable approval gate step',
@@ -527,11 +525,8 @@ export function CommandPaletteModal({
         },
         {
           id: 'act:tasks',
-          title: activeView === 'tasks' ? 'Switch to Chat Workbench' : 'Runtime Background Tasks & Processes',
-          subtitle:
-            activeView === 'tasks'
-              ? 'Return to active agent conversation'
-              : 'Inspect live ACP background tasks, hung OS subprocesses, subagents, workflows, and plugin services across nodes',
+          title: activeView === 'tasks' ? t('cmdk.act_chat') : t('cmdk.act_tasks'),
+          subtitle: activeView === 'tasks' ? t('cmdk.act_chat_sub') : t('cmdk.act_tasks_sub'),
           shortcut: activeView === 'tasks' ? '⌘1' : '⌘5',
           icon: activeView === 'tasks' ? <MessageSquare size={15} /> : <Activity size={15} />,
           searchText: 'tasks background process pid kill stalled subprocess subagent runtime cluster',
@@ -542,19 +537,16 @@ export function CommandPaletteModal({
           .filter((p) => p.has_ui)
           .map((p) => ({
             id: `act:plugin:${p.id}`,
-            title: `Plugin: ${p.name}`,
-            subtitle: p.description || `Open POSIX plugin ${p.id}`,
-            icon: <Puzzle size={15} />,
+            title: t('cmdk.act_plugin', { name: p.name }),
+            subtitle: p.description || t('cmdk.act_plugin_sub', { id: p.id }),
+            icon: renderPluginIcon(p.icon, 15),
             searchText: `plugin ${p.id} ${p.name} ${p.description} ${p.namespaces.join(' ')}`,
             onSelect: () => runAndClose(() => onSelectPlugin?.(p.id)),
           })),
         {
           id: 'act:usage-analytics',
-          title: activeView === 'usage' ? 'Switch to Chat Workbench' : 'Token Usage & Cost Analytics',
-          subtitle:
-            activeView === 'usage'
-              ? 'Return to active agent conversation'
-              : 'Cluster-wide token heatmap, daily trend, model & machine breakdown',
+          title: activeView === 'usage' ? t('cmdk.act_chat') : t('cmdk.act_usage'),
+          subtitle: activeView === 'usage' ? t('cmdk.act_chat_sub') : t('cmdk.act_usage_sub'),
           shortcut: activeView === 'usage' ? '⌘1' : '⌘3',
           icon: activeView === 'usage' ? <MessageSquare size={15} /> : <BarChart3 size={15} />,
           searchText: 'token usage analytics cost stats heatmap dashboard spend cluster hive',
@@ -562,38 +554,38 @@ export function CommandPaletteModal({
         },
         {
           id: 'act:spawn-agent',
-          title: 'Spawn Hive Agent',
-          subtitle: 'Launch a new agent process on a spawner-enabled Hive host',
+          title: t('cmdk.act_spawn'),
+          subtitle: t('cmdk.act_spawn_sub'),
           icon: <Bot size={15} />,
           searchText: 'spawn remote hive agent deploy launch',
           onSelect: () => runAndClose(onOpenSpawnModal),
         },
         {
           id: 'act:settings',
-          title: 'Node & Cluster Settings',
-          subtitle: 'Configure providers, Anix kernel, agent preferences, and Hive network',
+          title: t('cmdk.act_settings'),
+          subtitle: t('cmdk.act_settings_sub'),
           icon: <Settings size={15} />,
           searchText: 'settings config providers models anix agent hive toml',
           onSelect: () => runAndClose(() => onOpenSettings(activeNodeId, 'providers')),
         },
         {
           id: 'act:security',
-          title: 'Cluster Security, Certs & Pairing',
-          subtitle: 'Manage invites, node certificates, ACL policy, and browser sessions',
+          title: t('cmdk.act_security'),
+          subtitle: t('cmdk.act_security_sub'),
           icon: <ShieldCheck size={15} />,
           searchText: 'security certs invite acl revoke pairing token browser sessions',
           onSelect: () => runAndClose(onOpenSecurity),
         },
         {
           id: 'act:notifications',
-          title: 'Hive Reports & Notifications',
+          title: t('cmdk.act_notifications'),
           subtitle:
             unreadNotifications > 0
-              ? `${unreadNotifications} unread report(s) waiting`
-              : 'Review cross-node reports and notifications',
+              ? t('cmdk.act_notifications_unread', { count: unreadNotifications })
+              : t('cmdk.act_notifications_sub'),
           badges:
             unreadNotifications > 0
-              ? [{ label: `${unreadNotifications} unread`, tone: 'error' }]
+              ? [{ label: t('cmdk.act_notifications_badge', { count: unreadNotifications }), tone: 'error' }]
               : undefined,
           icon: <Bell size={15} />,
           searchText: 'notifications inbox reports alerts bell unread',
@@ -601,8 +593,8 @@ export function CommandPaletteModal({
         },
         {
           id: 'act:inspector-diff',
-          title: 'Toggle Git Diff Inspector',
-          subtitle: 'Inspect uncommitted working tree changes for the active session',
+          title: t('cmdk.act_diff'),
+          subtitle: t('cmdk.act_diff_sub'),
           shortcut: '⌘J',
           icon: <FileDiff size={15} />,
           searchText: 'git diff inspector changes panel',
@@ -616,8 +608,8 @@ export function CommandPaletteModal({
           ? [
               {
                 id: 'act:inspector-tree',
-                title: 'Toggle WAL DAG Tree',
-                subtitle: 'Inspect conversation branches, fork, or rewind',
+                title: t('cmdk.act_tree'),
+                subtitle: t('cmdk.act_tree_sub'),
                 icon: <GitBranch size={15} />,
                 searchText: 'wal dag tree branch fork rewind history',
                 onSelect: () =>
@@ -630,8 +622,8 @@ export function CommandPaletteModal({
           : []),
         {
           id: 'act:sidebar',
-          title: 'Toggle Sidebar',
-          subtitle: 'Collapse or expand the left navigation sidebar',
+          title: t('cmdk.act_sidebar'),
+          subtitle: t('cmdk.act_sidebar_sub'),
           shortcut: '⌘B',
           icon: <PanelLeft size={15} />,
           searchText: 'sidebar toggle collapse expand layout',
@@ -639,10 +631,8 @@ export function CommandPaletteModal({
         },
         {
           id: 'act:compact-mode',
-          title: isCompactMode ? 'Exit Compact Mode (Standard View)' : 'Enable Compact Mode (Focus on Results)',
-          subtitle: isCompactMode
-            ? 'Restore step previews, telemetry pills, and developer inspector controls'
-            : 'Fold work steps, hide noisy telemetry pills, and simplify header chrome',
+          title: isCompactMode ? t('cmdk.act_compact_off') : t('cmdk.act_compact_on'),
+          subtitle: isCompactMode ? t('cmdk.act_compact_off_sub') : t('cmdk.act_compact_on_sub'),
           icon: <ListCollapse size={15} />,
           searchText: 'compact mode minimal focus results clean fold hide steps',
           onSelect: () => runAndClose(onToggleCompactMode),
@@ -651,8 +641,8 @@ export function CommandPaletteModal({
           ? [
               {
                 id: 'act:transcript-detailed',
-                title: 'Work Steps: Detailed (Show All Inline)',
-                subtitle: `Current view: ${transcriptMode} — show every thinking block and tool call flat`,
+                title: t('cmdk.act_steps_detailed'),
+                subtitle: t('cmdk.act_steps_detailed_sub', { mode: transcriptMode }),
                 icon: <ListCollapse size={15} />,
                 searchText: 'transcript detailed verbose steps tools thinking inline debug',
                 onSelect: () => runAndClose(() => onChangeTranscriptMode('detailed')),
@@ -661,8 +651,8 @@ export function CommandPaletteModal({
           : [
               {
                 id: 'act:transcript-standard',
-                title: 'Work Steps: Standard (Grouped & Folded)',
-                subtitle: 'Group contiguous steps with previews and fold completed turns',
+                title: t('cmdk.act_steps_standard'),
+                subtitle: t('cmdk.act_steps_standard_sub'),
                 icon: <ListCollapse size={15} />,
                 searchText: 'transcript standard grouped fold steps',
                 onSelect: () => runAndClose(() => onChangeTranscriptMode('standard')),
@@ -670,8 +660,8 @@ export function CommandPaletteModal({
             ]),
         {
           id: 'act:theme',
-          title: `Switch Theme to ${nextTheme === 'dark' ? 'Dark' : 'Light'} Mode`,
-          subtitle: `Current preference: ${themePref}`,
+          title: nextTheme === 'dark' ? t('cmdk.act_theme_dark') : t('cmdk.act_theme_light'),
+          subtitle: t('cmdk.act_theme_sub', { theme: themePref }),
           icon: nextTheme === 'dark' ? <Moon size={15} /> : <Sun size={15} />,
           searchText: 'theme dark light appearance mode color',
           onSelect: () => runAndClose(() => onChangeTheme(nextTheme)),
@@ -841,7 +831,7 @@ export function CommandPaletteModal({
             spellCheck={false}
           />
           {syncProgress && (
-            <span className="anix-cmdk-sync-pill" title="Syncing remote Hive node sessions">
+            <span className="anix-cmdk-sync-pill" title={t('cmdk.syncing_tip')}>
               <Loader2 size={12} className="anix-spin" />
               {syncProgress.done}/{syncProgress.total}
             </span>
@@ -850,7 +840,7 @@ export function CommandPaletteModal({
             <button
               type="button"
               className="anix-icon-btn quiet"
-              title="Clear"
+              title={t('settings.clear_search')}
               onClick={() => {
                 setRawQuery('');
                 inputRef.current?.focus();
@@ -866,8 +856,8 @@ export function CommandPaletteModal({
           {renderedRows.length === 0 ? (
             <div className="anix-cmdk-empty">
               {effectiveScope === 'attention' && !queryText
-                ? 'All clear — no agents awaiting approval, unread, or busy across online nodes.'
-                : `No matches for "${queryText || rawQuery}".`}
+                ? t('cmdk.empty_attention')
+                : t('cmdk.empty_matches', { query: queryText || rawQuery })}
             </div>
           ) : (
             renderedRows.map((row) => {

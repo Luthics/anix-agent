@@ -1631,6 +1631,9 @@ export function App() {
           setSecurityModalOpen(true);
         }}
         displayPrefs={displayPrefs}
+        onChangeSidebarPinnedNavIds={(ids) =>
+          updateDisplayPrefs({ sidebarPinnedNavIds: ids })
+        }
         activeLightNodeId={activeLightNode?.id ?? null}
         onSelectLightNode={(nid) => {
           setActiveLightNodeId(nid);

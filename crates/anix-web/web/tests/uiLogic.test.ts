@@ -303,7 +303,7 @@ describe('HiveCanvas topology helpers', () => {
     expect(isPublicAdvertise('127.0.0.1:19001')).toBe(false);
 
     expect(isPublicAdvertise('172.32.0.1:19001')).toBe(true);
-    expect(isPublicAdvertise('49.234.221.216:39777')).toBe(true);
+    expect(isPublicAdvertise('1.1.1.1:39777')).toBe(true);
     expect(isPublicAdvertise('anixh://relay.example.com:19001')).toBe(true);
   });
 
@@ -342,7 +342,7 @@ describe('HiveCanvas topology helpers', () => {
           kind: 'gateway',
           is_local: false,
           online: true,
-          advertise: '49.234.221.216:39777',
+          advertise: '1.1.1.1:39777',
           capabilities: [],
           labels: {},
         },

@@ -27,7 +27,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::{SinkExt, StreamExt};
 use hive_auth::{
-    Action, CertVerifier, EnrollRequest, NodeCert, PqServerConfig, RelayChallenge,
+    Action, CertVerifier, EnrollRequest, IdentityStore, NodeCert, PqServerConfig, RelayChallenge,
     RelayRegisterProof, RelaySealedEnvelope, RelaySessionCache, SignedCrl, SignedPolicy,
     SignedTrustRing, VerifiedCaller, ct_eq,
 };
@@ -192,6 +192,7 @@ const RELAY_CONN_QUEUE_CAP: usize = 256;
 #[derive(Debug)]
 struct ConnectedNode {
     conn_id: u64,
+    cluster_fp: String,
     info: RelayPeerInfo,
     tx: tokio_mpsc::Sender<RelayFrame>,
 }
@@ -202,9 +203,12 @@ pub struct RelayHub {
     pub token: Option<String>,
     pub advertise_url: String,
     /// Optional Cluster CA verifier if the Relay is dedicated to a single cluster.
-    pub verifier: Option<Arc<CertVerifier>>,
+    verifier: RwLock<Option<Arc<CertVerifier>>>,
+    /// Optional disk IdentityStore to live-reload TrustChain & CRL revocations on `RegisterAuth`.
+    verifier_store: Option<IdentityStore>,
     next_conn_id: AtomicU64,
-    nodes: RwLock<HashMap<String, ConnectedNode>>,
+    /// Connected nodes partitioned strictly by `(cluster_fp, node_id)`.
+    nodes: RwLock<HashMap<(String, String), ConnectedNode>>,
     pending_enrolls: Mutex<HashMap<String, oneshot::Sender<(u16, String)>>>,
 }
 
@@ -222,11 +226,47 @@ impl RelayHub {
         Arc::new(Self {
             token,
             advertise_url,
-            verifier,
+            verifier: RwLock::new(verifier),
+            verifier_store: None,
             next_conn_id: AtomicU64::new(1),
             nodes: RwLock::new(HashMap::new()),
             pending_enrolls: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Create a cluster-dedicated RelayHub backed by a local [`IdentityStore`] that live-reloads
+    /// TrustRing & CRL updates on every new `RegisterAuth` handshake.
+    pub fn new_with_store(
+        token: Option<String>,
+        advertise_url: String,
+        store: IdentityStore,
+        initial_verifier: Arc<CertVerifier>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            advertise_url,
+            verifier: RwLock::new(Some(initial_verifier)),
+            verifier_store: Some(store),
+            next_conn_id: AtomicU64::new(1),
+            nodes: RwLock::new(HashMap::new()),
+            pending_enrolls: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Return the active cluster [`CertVerifier`], refreshing from disk on initial handshakes
+    /// so admin revocations and trust-ring rotations apply immediately without restarting Relay.
+    fn active_verifier(&self, refresh_from_disk: bool) -> Option<Arc<CertVerifier>> {
+        if refresh_from_disk
+            && let Some(ref store) = self.verifier_store
+            && let Ok(fresh) = store.load_verifier()
+        {
+            let arc = Arc::new(fresh);
+            if let Ok(mut guard) = self.verifier.write() {
+                *guard = Some(arc.clone());
+            }
+            return Some(arc);
+        }
+        self.verifier.read().ok().and_then(|g| g.clone())
     }
 
     pub fn snapshot_peers(&self) -> Vec<RelayPeerInfo> {
@@ -238,11 +278,29 @@ impl RelayHub {
         peers
     }
 
+    pub fn snapshot_peers_for_cluster(&self, cluster_fp: &str) -> Vec<RelayPeerInfo> {
+        let Ok(guard) = self.nodes.read() else {
+            return Vec::new();
+        };
+        let mut peers: Vec<RelayPeerInfo> = guard
+            .values()
+            .filter(|n| n.cluster_fp == cluster_fp)
+            .map(|n| n.info.clone())
+            .collect();
+        peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        peers
+    }
+
     fn register_node(&self, conn_id: u64, info: RelayPeerInfo, tx: tokio_mpsc::Sender<RelayFrame>) {
-        let node_id = info.node_id.clone();
+        let cluster_fp = info
+            .cert
+            .as_ref()
+            .map(|c| c.payload.cluster_fp.clone())
+            .unwrap_or_default();
+        let key = (cluster_fp.clone(), info.node_id.clone());
         let mut directory_changed = true;
         if let Ok(mut guard) = self.nodes.write() {
-            if let Some(existing) = guard.get_mut(&node_id)
+            if let Some(existing) = guard.get_mut(&key)
                 && existing.conn_id == conn_id
                 && existing.info.metadata_eq(&info)
             {
@@ -251,42 +309,76 @@ impl RelayHub {
                 existing.info.last_seen_sec = info.last_seen_sec;
                 directory_changed = false;
             } else {
-                guard.insert(node_id, ConnectedNode { conn_id, info, tx });
+                guard.insert(
+                    key,
+                    ConnectedNode {
+                        conn_id,
+                        cluster_fp: cluster_fp.clone(),
+                        info,
+                        tx,
+                    },
+                );
             }
         }
         if directory_changed {
-            self.broadcast_directory();
+            self.broadcast_directory_for_cluster(&cluster_fp);
         }
     }
 
-    fn unregister_conn(&self, node_id: &str, conn_id: u64) {
+    fn unregister_conn(&self, cluster_fp: &str, node_id: &str, conn_id: u64) {
         let mut removed = false;
+        let key = (cluster_fp.to_owned(), node_id.to_owned());
         if let Ok(mut guard) = self.nodes.write()
-            && guard.get(node_id).is_some_and(|n| n.conn_id == conn_id)
+            && guard.get(&key).is_some_and(|n| n.conn_id == conn_id)
         {
-            guard.remove(node_id);
+            guard.remove(&key);
             removed = true;
         }
         if removed {
-            self.broadcast_directory();
+            self.broadcast_directory_for_cluster(cluster_fp);
         }
     }
 
-    fn broadcast_directory(&self) {
-        let peers = self.snapshot_peers();
+    fn broadcast_directory_for_cluster(&self, cluster_fp: &str) {
+        let peers = self.snapshot_peers_for_cluster(cluster_fp);
         let frame = RelayFrame::Directory { peers };
         if let Ok(guard) = self.nodes.read() {
             for node in guard.values() {
-                let _ = node.tx.try_send(frame.clone());
+                if node.cluster_fp == cluster_fp {
+                    let _ = node.tx.try_send(frame.clone());
+                }
             }
         }
     }
 
-    fn forward_to(&self, to_node: &str, frame: RelayFrame) -> Result<(), String> {
+    fn forward_to_in_cluster(
+        &self,
+        cluster_fp: &str,
+        to_node: &str,
+        frame: RelayFrame,
+    ) -> Result<(), String> {
         let Ok(guard) = self.nodes.read() else {
             return Err("relay directory lock poisoned".into());
         };
-        let Some(target) = guard.get(to_node) else {
+        let key = (cluster_fp.to_owned(), to_node.to_owned());
+        let Some(target) = guard.get(&key) else {
+            return Err(format!("node `{to_node}` is not connected to relay"));
+        };
+        target.tx.try_send(frame).map_err(|err| match err {
+            tokio_mpsc::error::TrySendError::Full(_) => {
+                format!("node `{to_node}` relay send queue full (slow or stalled peer)")
+            }
+            tokio_mpsc::error::TrySendError::Closed(_) => {
+                format!("node `{to_node}` connection closed")
+            }
+        })
+    }
+
+    fn forward_enroll_to(&self, to_node: &str, frame: RelayFrame) -> Result<(), String> {
+        let Ok(guard) = self.nodes.read() else {
+            return Err("relay directory lock poisoned".into());
+        };
+        let Some(target) = guard.values().find(|n| n.info.node_id == to_node) else {
             return Err(format!("node `{to_node}` is not connected to relay"));
         };
         target.tx.try_send(frame).map_err(|err| match err {
@@ -367,7 +459,7 @@ async fn relay_enroll_handler(
     if let Ok(mut map) = hub.pending_enrolls.lock() {
         map.insert(req_id.clone(), tx);
     }
-    if let Err(err) = hub.forward_to(
+    if let Err(err) = hub.forward_enroll_to(
         &node_id,
         RelayFrame::EnrollForward {
             req_id: req_id.clone(),
@@ -414,35 +506,19 @@ async fn relay_enroll_handler(
     }
 }
 
-async fn relay_health(State(hub): State<Arc<RelayHub>>) -> Response {
-    let count = hub.snapshot_peers().len();
+async fn relay_health(State(_hub): State<Arc<RelayHub>>) -> Response {
+    // Minimal liveness probe only: never expose connected peer counts or cluster metadata publicly.
     Json(serde_json::json!({
         "ok": true,
         "role": "hive-relay",
-        "connected_nodes": count,
     }))
     .into_response()
 }
 
-async fn relay_join_md(State(hub): State<Arc<RelayHub>>) -> Response {
-    let token_flag = if hub.token.is_some() {
-        " --token <YOUR_HIVE_TOKEN>"
-    } else {
-        ""
-    };
-    let body = format!(
-        "# Anix Hive Relay\n\n\
-         Connect any machine (Mac / Linux / Windows / NAT) into this Hive cluster:\n\n\
-         ```bash\n\
-         anix-agent hive join {url}{token_flag}\n\
-         ```\n\n\
-         Connected nodes: {}\n",
-        hub.snapshot_peers().len(),
-        url = hub.advertise_url,
-    );
+async fn relay_join_md(State(_hub): State<Arc<RelayHub>>) -> Response {
     (
         [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-        body,
+        "# Anix Hive Relay\n",
     )
         .into_response()
 }
@@ -452,6 +528,11 @@ async fn relay_peers(
     headers: HeaderMap,
     Query(q): Query<RelayQuery>,
 ) -> Response {
+    // Fail-closed: `/v1/relay/peers` is an admin-only debug endpoint and MUST NEVER be exposed
+    // without an explicit `--token` secret configured on the Relay server.
+    if hub.token.is_none() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
     if let Err(resp) = check_relay_auth(&hub, &headers, q.token.as_deref()) {
         return resp;
     }
@@ -491,7 +572,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
         }
     });
 
-    let mut registered_node: Option<String> = None;
+    let mut registered_node: Option<(String, String)> = None;
     let challenge = RelayChallenge::generate();
     let _ = out_tx.try_send(RelayFrame::Challenge {
         nonce_b64: challenge.nonce_b64.clone(),
@@ -520,49 +601,55 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 taints,
                 os,
                 arch,
-            } => match hive_auth::verify_relay_register_proof(
-                &proof,
-                &challenge.nonce_b64,
-                hub.verifier.as_deref(),
-            ) {
-                Ok(verified_node_id) => {
-                    registered_node = Some(verified_node_id.clone());
-                    let info = RelayPeerInfo {
-                        node_id: verified_node_id,
-                        advertise_addr,
-                        direct_reachable,
-                        capabilities,
-                        labels,
-                        taints,
-                        os,
-                        arch,
-                        last_seen_sec: now_unix_sec(),
-                        session_epoch: conn_id,
-                        cert: Some(proof.cert),
-                    };
-                    hub.register_node(conn_id, info, out_tx.clone());
+            } => {
+                let verifier = hub.active_verifier(registered_node.is_none());
+                match hive_auth::verify_relay_register_proof(
+                    &proof,
+                    &challenge.nonce_b64,
+                    verifier.as_deref(),
+                ) {
+                    Ok(verified_node_id) => {
+                        let cluster_fp = proof.cert.payload.cluster_fp.clone();
+                        registered_node = Some((cluster_fp, verified_node_id.clone()));
+                        let info = RelayPeerInfo {
+                            node_id: verified_node_id,
+                            advertise_addr,
+                            direct_reachable,
+                            capabilities,
+                            labels,
+                            taints,
+                            os,
+                            arch,
+                            last_seen_sec: now_unix_sec(),
+                            session_epoch: conn_id,
+                            cert: Some(proof.cert),
+                        };
+                        hub.register_node(conn_id, info, out_tx.clone());
+                    }
+                    Err(err) => {
+                        let _ = out_tx.try_send(RelayFrame::Error {
+                            message: format!("relay ML-DSA-65 auth failed: {err}"),
+                        });
+                        break;
+                    }
                 }
-                Err(err) => {
-                    let _ = out_tx.try_send(RelayFrame::Error {
-                        message: format!("relay ML-DSA-65 auth failed: {err}"),
-                    });
-                    break;
-                }
-            },
+            }
             RelayFrame::SealedDeliver {
                 from_node,
                 to_node,
                 sealed,
             } => {
-                let Some(ref authed_from) = registered_node else {
+                let Some((ref cluster_fp, ref authed_from)) = registered_node else {
                     let _ = out_tx.try_send(RelayFrame::Error {
                         message: "must complete RegisterAuth before sending frames".into(),
                     });
                     continue;
                 };
                 let _ = from_node;
-                // Relay is 100% blind: forwards opaque ciphertext while enforcing verified `from_node`.
-                if let Err(err) = hub.forward_to(
+                // Relay is 100% blind: forwards opaque ciphertext while enforcing verified `from_node`
+                // and strict cluster isolation.
+                if let Err(err) = hub.forward_to_in_cluster(
+                    cluster_fp,
                     &to_node,
                     RelayFrame::SealedDeliver {
                         from_node: authed_from.clone(),
@@ -578,14 +665,15 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 to_node,
                 sealed,
             } => {
-                let Some(ref authed_from) = registered_node else {
+                let Some((ref cluster_fp, ref authed_from)) = registered_node else {
                     let _ = out_tx.try_send(RelayFrame::Error {
                         message: "must complete RegisterAuth before sending frames".into(),
                     });
                     continue;
                 };
                 let _ = from_node;
-                if let Err(err) = hub.forward_to(
+                if let Err(err) = hub.forward_to_in_cluster(
+                    cluster_fp,
                     &to_node,
                     RelayFrame::SealedReply {
                         from_node: authed_from.clone(),
@@ -601,14 +689,15 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 to_node,
                 sealed,
             } => {
-                let Some(ref authed_from) = registered_node else {
+                let Some((ref cluster_fp, ref authed_from)) = registered_node else {
                     let _ = out_tx.try_send(RelayFrame::Error {
                         message: "must complete RegisterAuth before sending frames".into(),
                     });
                     continue;
                 };
                 let _ = from_node;
-                if let Err(err) = hub.forward_to(
+                if let Err(err) = hub.forward_to_in_cluster(
+                    cluster_fp,
                     &to_node,
                     RelayFrame::SealedTunnel {
                         from_node: authed_from.clone(),
@@ -620,11 +709,12 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 }
             }
             RelayFrame::RekeyRequest { from_node, to_node } => {
-                let Some(ref authed_from) = registered_node else {
+                let Some((ref cluster_fp, ref authed_from)) = registered_node else {
                     continue;
                 };
                 let _ = from_node;
-                let _ = hub.forward_to(
+                let _ = hub.forward_to_in_cluster(
+                    cluster_fp,
                     &to_node,
                     RelayFrame::RekeyRequest {
                         from_node: authed_from.clone(),
@@ -653,8 +743,8 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
         }
     }
 
-    if let Some(ref node_id) = registered_node {
-        hub.unregister_conn(node_id, conn_id);
+    if let Some((ref cluster_fp, ref node_id)) = registered_node {
+        hub.unregister_conn(cluster_fp, node_id, conn_id);
     }
     writer.abort();
 }
@@ -664,6 +754,17 @@ pub fn run_relay_server(
     bind: SocketAddr,
     advertise: Option<String>,
     token: Option<String>,
+) -> Result<(), String> {
+    run_relay_server_with_options(bind, advertise, token, None, false)
+}
+
+/// Run a standalone `anix-agent hive relay` TCP server with explicit cluster verifier controls.
+pub fn run_relay_server_with_options(
+    bind: SocketAddr,
+    advertise: Option<String>,
+    token: Option<String>,
+    identity_dir: Option<PathBuf>,
+    open_relay: bool,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -678,20 +779,43 @@ pub fn run_relay_server(
             .local_addr()
             .map_err(|e| format!("local_addr failed: {e}"))?;
         let advertise_url = advertise.unwrap_or_else(|| format!("http://{local_addr}"));
-        let hub = RelayHub::new(token.clone(), advertise_url.clone());
+        let (hub, auth_mode) = if open_relay {
+            (
+                RelayHub::new(token.clone(), advertise_url.clone()),
+                "open multi-tenant (cluster_fp isolated)".to_owned(),
+            )
+        } else {
+            let store = identity_dir
+                .map(IdentityStore::new)
+                .unwrap_or_else(IdentityStore::default_store);
+            match store.load_verifier() {
+                Ok(ver) => {
+                    let cluster_fp = ver.cluster_fp().to_owned();
+                    let short_fp = &cluster_fp[..cluster_fp.len().min(12)];
+                    let hub = RelayHub::new_with_store(
+                        token.clone(),
+                        advertise_url.clone(),
+                        store,
+                        Arc::new(ver),
+                    );
+                    (
+                        hub,
+                        format!("strict cluster ML-DSA-65 verifier (cluster={short_fp}…)"),
+                    )
+                }
+                Err(_) => (
+                    RelayHub::new(token.clone(), advertise_url.clone()),
+                    "blind multi-tenant (no local trust_ring found; cluster_fp isolated)"
+                        .to_owned(),
+                ),
+            }
+        };
         let app = build_relay_router(hub);
 
         eprintln!("◈ anix-agent hive relay v{}", env!("CARGO_PKG_VERSION"));
         eprintln!("  listen:    {local_addr}");
         eprintln!("  advertise: {advertise_url}");
-        eprintln!(
-            "  join:      anix-agent hive join {advertise_url}{}",
-            if token.is_some() {
-                " --token <SECRET>"
-            } else {
-                ""
-            }
-        );
+        eprintln!("  auth:      {auth_mode}");
         eprintln!("  press Ctrl+C to stop");
 
         axum::serve(listener, app)
@@ -2564,22 +2688,127 @@ mod tests {
     #[test]
     fn normalize_and_public_relay_url_rules() {
         assert_eq!(
-            normalize_relay_url("ws://anix.agent.1e8d.com/v1/relay/ws/").as_deref(),
-            Some("http://anix.agent.1e8d.com")
+            normalize_relay_url("ws://relay.example.com/v1/relay/ws/").as_deref(),
+            Some("http://relay.example.com")
         );
         assert_eq!(
             normalize_relay_url("https://relay.example.com/v1/relay/").as_deref(),
             Some("https://relay.example.com")
         );
         assert_eq!(
-            normalize_relay_url("http://49.234.221.216:39777/").as_deref(),
-            Some("http://49.234.221.216:39777")
+            normalize_relay_url("http://1.1.1.1:39777/").as_deref(),
+            Some("http://1.1.1.1:39777")
         );
-        assert!(is_public_relay_url("http://anix.agent.1e8d.com"));
-        assert!(is_public_relay_url("http://49.234.221.216:39777"));
+        assert!(is_public_relay_url("http://relay.example.com"));
+        assert!(is_public_relay_url("http://1.1.1.1:39777"));
         assert!(!is_public_relay_url("http://127.0.0.1:39777"));
         assert!(!is_public_relay_url("http://localhost:39777"));
         assert!(!is_public_relay_url("http://0.0.0.0:39777"));
         assert!(!is_public_relay_url("http://[::1]:39777"));
+    }
+
+    #[tokio::test]
+    async fn relay_http_endpoints_fail_closed_and_hide_peer_inventory() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn raw_get(addr: SocketAddr, path: &str, token: Option<&str>) -> String {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if let Some(tok) = token {
+                req.push_str(&format!("X-Hive-Token: {tok}\r\n"));
+            }
+            req.push_str("\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        // 1. Without --token, /v1/relay/peers MUST return 404 (fail-closed) and /v1/health & /
+        //    MUST NOT disclose connected peer counts.
+        let hub = RelayHub::new(None, "http://1.1.1.1:39777".into());
+        let (tx, _rx) = tokio_mpsc::channel(4);
+        hub.register_node(1, peer_info("secret-node", 1, 100, &["exec.secret-node"]), tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_relay_router(hub)).await;
+        });
+
+        let peers_resp = raw_get(addr, "/v1/relay/peers", None).await;
+        assert!(peers_resp.starts_with("HTTP/1.1 404"), "got: {peers_resp}");
+
+        let health_resp = raw_get(addr, "/v1/health", None).await;
+        assert!(health_resp.starts_with("HTTP/1.1 200"), "got: {health_resp}");
+        assert!(!health_resp.contains("connected_nodes"));
+        assert!(!health_resp.contains("secret-node"));
+
+        let root_resp = raw_get(addr, "/", None).await;
+        assert!(root_resp.starts_with("HTTP/1.1 200"), "got: {root_resp}");
+        assert!(!root_resp.contains("Connected nodes"));
+        assert!(!root_resp.contains("secret-node"));
+        srv.abort();
+
+        // 2. With --token configured, /v1/relay/peers requires exact token match.
+        let tok_hub = RelayHub::new(Some("super-secret".into()), "http://127.0.0.1:39777".into());
+        let tok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tok_addr = tok_listener.local_addr().unwrap();
+        let tok_srv = tokio::spawn(async move {
+            let _ = axum::serve(tok_listener, build_relay_router(tok_hub)).await;
+        });
+
+        let unauth = raw_get(tok_addr, "/v1/relay/peers", None).await;
+        assert!(unauth.starts_with("HTTP/1.1 401"), "got: {unauth}");
+
+        let authed = raw_get(tok_addr, "/v1/relay/peers", Some("super-secret")).await;
+        assert!(authed.starts_with("HTTP/1.1 200"), "got: {authed}");
+        tok_srv.abort();
+    }
+
+    #[test]
+    fn relay_hub_isolates_directories_and_routing_by_cluster_fp() {
+        let dir_a = std::env::temp_dir().join(format!("anix-relay-iso-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("anix-relay-iso-b-{}", Uuid::new_v4()));
+        let (_, _, cert_a) = IdentityStore::new(&dir_a)
+            .bootstrap_or_load_admin("shared-name", Some("cluster-a"))
+            .unwrap();
+        let (_, _, cert_b) = IdentityStore::new(&dir_b)
+            .bootstrap_or_load_admin("shared-name", Some("cluster-b"))
+            .unwrap();
+        let fp_a = cert_a.payload.cluster_fp.clone();
+        let fp_b = cert_b.payload.cluster_fp.clone();
+        assert_ne!(fp_a, fp_b);
+
+        let hub = RelayHub::new(None, "http://127.0.0.1:39777".into());
+        let (tx_a, mut rx_a) = tokio_mpsc::channel(8);
+        let (tx_b, mut rx_b) = tokio_mpsc::channel(8);
+
+        let mut info_a = peer_info("shared-name", 1, 100, &["exec.a"]);
+        info_a.cert = Some(cert_a);
+        let mut info_b = peer_info("shared-name", 2, 101, &["exec.b"]);
+        info_b.cert = Some(cert_b);
+
+        hub.register_node(1, info_a, tx_a);
+        hub.register_node(2, info_b, tx_b);
+
+        // Cluster A MUST ONLY receive its own peer list (never cluster B, and never overwritten).
+        let Some(RelayFrame::Directory { peers: peers_a }) = rx_a.try_recv().ok() else {
+            panic!("expected Directory for cluster A");
+        };
+        assert_eq!(peers_a.len(), 1);
+        assert_eq!(peers_a[0].capabilities, vec!["exec.a"]);
+        assert!(
+            rx_a.try_recv().is_err(),
+            "cluster B registration must not broadcast to cluster A"
+        );
+
+        let Some(RelayFrame::Directory { peers: peers_b }) = rx_b.try_recv().ok() else {
+            panic!("expected Directory for cluster B");
+        };
+        assert_eq!(peers_b.len(), 1);
+        assert_eq!(peers_b[0].capabilities, vec!["exec.b"]);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

@@ -39,6 +39,7 @@ pub use reconciler::{
 pub use relay::{
     RelayClientHandle, RelayEndpointStatus, RelayFrame, RelayHttpResponse, RelayHub, RelayPeerInfo,
     RelaySelfInfo, RelayWsClientStream, build_relay_router, run_relay_server,
+    run_relay_server_with_options,
 };
 pub use spawner::{AgentSpawner, ManagedAgentInfo, SpawnerConfig};
 pub use stack::{

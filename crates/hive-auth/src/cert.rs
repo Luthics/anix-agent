@@ -2121,7 +2121,7 @@ mod tests {
         let tkt_b = auth_a
             .issue_ticket(
                 "100.64.0.1:19001",
-                Some("http://49.234.221.216:39777".into()),
+                Some("http://1.1.1.1:39777".into()),
                 NodeRole::Admin,
                 vec!["vps".into()],
                 600,
@@ -2167,7 +2167,7 @@ mod tests {
 
         let tkt_c = auth_b
             .issue_ticket(
-                "49.234.221.216:39778",
+                "1.1.1.1:39778",
                 None,
                 NodeRole::Worker,
                 vec!["gpu".into()],

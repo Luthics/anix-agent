@@ -14,7 +14,8 @@ use crate::maildir::MultiDirWatcher;
 use crate::{
     HiveRouter, HiveStackConfig, LogicalTarget, MaildirEnvelope, MaildirHeaders, RouterConfig,
     RoutingMeta, TopologySnapshot, compute_deployment_plan, install_shutdown_handler, maildir,
-    mesh_http, net, registry, resolve_default_config_path, run_relay_server, starter_config_toml,
+    mesh_http, net, registry, resolve_default_config_path, run_relay_server_with_options,
+    starter_config_toml,
     user_config_path,
 };
 use hive_router::{Endpoint, KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind, PeerCard};
@@ -327,12 +328,18 @@ pub enum HiveDeployAction {
         /// TCP listen address (e.g. `0.0.0.0:3777`).
         #[arg(long, default_value = "0.0.0.0:3777")]
         bind: SocketAddr,
-        /// Public base URL advertised in `/join.md` (e.g. `https://hive.example.com`).
+        /// Public base URL advertised by the relay (e.g. `https://relay.example.com`).
         #[arg(long)]
         advertise: Option<String>,
         /// Optional shared Mesh token (`ANIX_HIVE_TOKEN`).
         #[arg(long, env = "ANIX_HIVE_TOKEN")]
         token: Option<String>,
+        /// Optional identity directory containing `trust_ring.json` + `crl.json` for strict cluster ML-DSA-65 verification.
+        #[arg(long)]
+        identity_dir: Option<PathBuf>,
+        /// Allow any cluster to use this relay as an open multi-tenant blind forwarder (partitioned by `cluster_fp`).
+        #[arg(long)]
+        open_relay: bool,
     },
 }
 
@@ -631,7 +638,15 @@ pub fn run(command: HiveCommand) -> ExitCode {
                 bind,
                 advertise,
                 token,
-            } => match run_relay_server(bind, advertise, token) {
+                identity_dir,
+                open_relay,
+            } => match run_relay_server_with_options(
+                bind,
+                advertise,
+                token,
+                identity_dir,
+                open_relay,
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("anix-agent hive deploy relay: {err}");

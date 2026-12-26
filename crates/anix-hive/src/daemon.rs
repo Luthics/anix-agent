@@ -35,7 +35,7 @@ use crate::spawner::{AgentSpawner, SpawnerConfig};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};
 use crate::{maildir, mesh_http, registry};
 
-const DEFAULT_REPO_URL: &str = "https://git.i.yii.asia/luthics/anix-hive";
+const DEFAULT_REPO_URL: &str = "https://github.com/Luthics/anix-agent";
 const MAX_RECENT_EVENTS: usize = 64;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 512;
 const IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
@@ -3506,7 +3506,7 @@ mod tests {
             select_remote_reply_to(
                 "luthicszhao-mb3",
                 Some("100.64.0.1:19001"),
-                "anixh://49.234.221.216:39778",
+                "anixh://1.1.1.1:39778",
                 false,
                 true,
                 true,
@@ -3520,7 +3520,7 @@ mod tests {
             select_remote_reply_to(
                 "luthics-yii",
                 Some("100.64.0.4:19001"),
-                "anixh://49.234.221.216:39778",
+                "anixh://1.1.1.1:39778",
                 true,
                 true,
                 true,
@@ -3560,7 +3560,7 @@ mod tests {
             select_remote_reply_to(
                 "nat-laptop",
                 Some("local://nat-laptop"),
-                "anixh://49.234.221.216:39778",
+                "anixh://1.1.1.1:39778",
                 false,
                 true,
                 false,
@@ -3572,13 +3572,13 @@ mod tests {
         assert_eq!(
             select_remote_reply_to(
                 "vm-0-2-centos",
-                Some("49.234.221.216:39778"),
+                Some("1.1.1.1:39778"),
                 "anixh://100.64.0.1:19001",
                 true,
                 true,
                 true,
             ),
-            Some("anixh://49.234.221.216:39778".to_owned())
+            Some("anixh://1.1.1.1:39778".to_owned())
         );
     }
 
@@ -3588,18 +3588,18 @@ mod tests {
         assert!(!effective_relay_direct_reachable(
             true,
             Some("100.64.0.4:19001"),
-            Some("http://49.234.221.216:39777"),
+            Some("http://1.1.1.1:39777"),
         ));
         // Public VPS on public VPS Relay -> true.
         assert!(effective_relay_direct_reachable(
             true,
-            Some("49.234.221.216:39778"),
-            Some("http://49.234.221.216:39777"),
+            Some("1.1.1.1:39778"),
+            Some("http://1.1.1.1:39777"),
         ));
         // Public VPS talking to its own loopback Relay -> true.
         assert!(effective_relay_direct_reachable(
             true,
-            Some("49.234.221.216:39778"),
+            Some("1.1.1.1:39778"),
             Some("http://127.0.0.1:39777"),
         ));
         // Private LAN node on private/local test Relay -> true (allows local E2E direct path).
