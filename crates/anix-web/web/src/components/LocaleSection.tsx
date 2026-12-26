@@ -167,7 +167,7 @@ export function LocaleSection({ cardStyle, onToast }: LocaleSectionProps) {
         )}
       </div>
 
-      <div style={{ marginTop: 6, fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', lineHeight: 1.5 }}>
+      <div style={{ marginTop: 6, fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)', lineHeight: 1.5 }}>
         {availableLocales.length === 0 ? (
           <span>{t('locale.empty_hint')}</span>
         ) : (
@@ -183,7 +183,7 @@ export function LocaleSection({ cardStyle, onToast }: LocaleSectionProps) {
           )
         )}
         {localesDir && (
-          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 11, marginTop: 2 }}>
+          <div style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 11, marginTop: 2 }}>
             {t('locale.dir_hint', { dir: localesDir })}
           </div>
         )}

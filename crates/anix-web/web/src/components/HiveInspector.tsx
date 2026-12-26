@@ -382,7 +382,7 @@ export function HiveInspector({
             </button>
           </div>
           {toolMode === 'exec' && selectedNode && (
-            <span style={{ fontSize: 10.5, fontFamily: 'var(--ds-font-family-code)', opacity: 0.75 }}>
+            <span style={{ fontSize: 10.5, fontFamily: 'var(--anix-font-family-code)', opacity: 0.75 }}>
               {selectedNode.kind === 'gateway' ? selectedNode.id : selectedNode.host_gateway}
             </span>
           )}
@@ -426,14 +426,14 @@ export function HiveInspector({
                     alignItems: 'center',
                     gap: 8,
                     fontSize: 11,
-                    fontFamily: 'var(--ds-font-family-code)',
+                    fontFamily: 'var(--anix-font-family-code)',
                   }}
                 >
                   <span
                     style={{
                       color: execResult.ok
-                        ? 'var(--dsw-alias-state-success-primary, #16a34a)'
-                        : 'var(--dsw-alias-state-error-primary)',
+                        ? 'var(--anix-alias-state-success-primary, #16a34a)'
+                        : 'var(--anix-alias-state-error-primary)',
                       fontWeight: 600,
                     }}
                   >

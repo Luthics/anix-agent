@@ -810,7 +810,7 @@ mod light_node_tests {
         })
         .expect("start engine");
         let state = AppState {
-            engine,
+            engine: engine.clone(),
             auth_required: false,
             local_ipc: true,
             web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
@@ -823,6 +823,13 @@ mod light_node_tests {
             delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
             peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
             plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
             cluster_events: Arc::new(ClusterEventHub::new()),
         };
 

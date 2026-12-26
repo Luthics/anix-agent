@@ -112,7 +112,7 @@ export function SpawnAgentModal({
 
         <div className="anix-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {error && (
-            <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-state-error-primary)' }}>
+            <div style={{ fontSize: 12.5, color: 'var(--anix-alias-state-error-primary)' }}>
               {error}
             </div>
           )}

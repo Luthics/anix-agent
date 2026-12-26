@@ -153,4 +153,81 @@ describe('sidebarNav unified registry & customization', () => {
     expect(formatCtrlDigitShortcut(2)).toBe('Ctrl+2');
     expect(formatCtrlDigitShortcut(null)).toBeUndefined();
   });
+
+  test('multi-menu plugins register independent sidebar entries, default_pinned, and shortcuts', () => {
+    const eidren: InstalledPluginDto = {
+      id: 'eidren',
+      name: 'Eidren Suite',
+      version: '2.0.0',
+      description: 'Enterprise suite',
+      icon: 'layers',
+      entry: null,
+      menus: [
+        {
+          id: 'im',
+          label: 'Team IM',
+          icon: 'message-square',
+          entry: 'ui/index.html',
+          route: 'im',
+          default_pinned: true,
+        },
+        {
+          id: 'tickets',
+          label: 'Tickets',
+          icon: 'kanban',
+          entry: 'ui/index.html',
+          route: 'tickets',
+          default_pinned: true,
+        },
+        {
+          id: 'materials',
+          label: 'Materials',
+          icon: 'folder',
+          entry: 'ui/index.html',
+          route: 'materials',
+          default_pinned: false,
+        },
+      ],
+      has_ui: true,
+      has_bin: true,
+      has_service: true,
+      namespaces: [],
+      permissions: [],
+      granted_scopes: [],
+    };
+
+    const reg = buildSidebarNavRegistry([eidren, mkPlugin('board')]);
+    expect(reg.map((i) => i.id)).toEqual([
+      'core:hive',
+      'core:tasks',
+      'core:workflows',
+      'core:usage',
+      'plugin:eidren:im',
+      'plugin:eidren:tickets',
+      'plugin:eidren:materials',
+      'plugin:board',
+    ]);
+
+    const resolved = resolveSidebarNav([eidren, mkPlugin('board')], null);
+    expect(resolved.pinned.map((i) => i.id)).toEqual([
+      'core:hive',
+      'core:tasks',
+      'core:workflows',
+      'plugin:eidren:im',
+      'plugin:eidren:tickets',
+    ]);
+    expect(resolved.overflow.map((i) => i.id)).toEqual([
+      'core:usage',
+      'plugin:eidren:materials',
+      'plugin:board',
+    ]);
+    expect(sanitizeSidebarPinnedNavIds(['plugin:eidren:im', 'plugin:bad/x:y'])).toEqual([
+      'plugin:eidren:im',
+    ]);
+    expect(resolveCtrlDigitTarget([eidren], null, 5)).toMatchObject({
+      id: 'plugin:eidren:im',
+      pluginId: 'eidren',
+      menuId: 'im',
+    });
+  });
 });

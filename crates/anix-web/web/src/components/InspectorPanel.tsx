@@ -51,12 +51,12 @@ interface InspectorPanelProps {
 }
 
 const LANE_COLORS = [
-  'var(--dsw-static-deepseek-500)',
-  'var(--dsw-static-violet-400)',
-  'var(--dsw-static-green-400)',
-  'var(--dsw-static-amber-400)',
-  'var(--dsw-static-red-400)',
-  'var(--dsw-static-blue-450)',
+  'var(--anix-static-accent-500)',
+  'var(--anix-static-violet-400)',
+  'var(--anix-static-green-400)',
+  'var(--anix-static-amber-400)',
+  'var(--anix-static-red-400)',
+  'var(--anix-static-blue-450)',
 ];
 
 function DeviceTools({ node, onToast }: {
@@ -306,15 +306,15 @@ export function InspectorPanel({
           {tab === 'tree' && (
             <>
               {treeLoading ? (
-                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--anix-alias-label-tertiary)' }}>
                   <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : !tree || !tree.supported ? (
-                <div style={{ padding: 20, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ padding: 20, fontSize: 13, color: 'var(--anix-alias-label-tertiary)' }}>
                   WAL DAG tree is available on native Anix sessions.
                 </div>
               ) : nodes.length === 0 ? (
-                <div style={{ padding: 20, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ padding: 20, fontSize: 13, color: 'var(--anix-alias-label-tertiary)' }}>
                   No WAL nodes recorded yet.
                 </div>
               ) : (
@@ -323,8 +323,8 @@ export function InspectorPanel({
                     style={{
                       padding: '8px 14px',
                       fontSize: 12,
-                      color: 'var(--dsw-alias-label-tertiary)',
-                      borderBottom: '0.5px solid var(--dsw-alias-border-l2)',
+                      color: 'var(--anix-alias-label-tertiary)',
+                      borderBottom: '0.5px solid var(--anix-alias-border-l2)',
                       display: 'flex',
                       justifyContent: 'space-between',
                     }}
@@ -334,7 +334,7 @@ export function InspectorPanel({
                       {tree.branch_count === 1 ? '' : 'es'}
                     </span>
                     {tree.active_leaf != null && (
-                      <span style={{ fontFamily: 'var(--ds-font-family-code)' }}>
+                      <span style={{ fontFamily: 'var(--anix-font-family-code)' }}>
                         HEAD #{tree.active_leaf}
                       </span>
                     )}
@@ -368,15 +368,15 @@ export function InspectorPanel({
                               alignItems: 'center',
                               gap: 8,
                               padding: '0 8px',
-                              borderRadius: 'var(--dsw-radius-sm)',
+                              borderRadius: 'var(--anix-radius-sm)',
                               cursor: 'pointer',
                               fontSize: 12.5,
                               background: isSel
-                                ? 'var(--dsw-alias-interactive-bg-active)'
+                                ? 'var(--anix-alias-interactive-bg-active)'
                                 : 'transparent',
                               color: isSel
-                                ? 'var(--dsw-alias-label-primary)'
-                                : 'var(--dsw-alias-label-secondary)',
+                                ? 'var(--anix-alias-label-primary)'
+                                : 'var(--anix-alias-label-secondary)',
                               opacity: n.on_active_lineage ? 1 : 0.6,
                             }}
                           >
@@ -398,16 +398,16 @@ export function InspectorPanel({
                                 cx={laneX}
                                 cy={15}
                                 r={n.is_head ? 4.5 : n.is_branch_point ? 3.8 : 2.8}
-                                fill={n.is_head ? color : 'var(--dsw-alias-bg-base)'}
+                                fill={n.is_head ? color : 'var(--anix-alias-bg-base)'}
                                 stroke={color}
                                 strokeWidth={1.8}
                               />
                             </svg>
                             <span
                               style={{
-                                fontFamily: 'var(--ds-font-family-code)',
+                                fontFamily: 'var(--anix-font-family-code)',
                                 fontSize: 11,
-                                color: 'var(--dsw-alias-label-tertiary)',
+                                color: 'var(--anix-alias-label-tertiary)',
                                 flexShrink: 0,
                               }}
                             >
@@ -432,9 +432,9 @@ export function InspectorPanel({
                   {selectedNode && (
                     <div
                       style={{
-                        borderTop: '0.5px solid var(--dsw-alias-border-l3)',
+                        borderTop: '0.5px solid var(--anix-alias-border-l3)',
                         padding: '12px 14px',
-                        background: 'var(--dsw-alias-markdown-code-block)',
+                        background: 'var(--anix-alias-markdown-code-block)',
                         maxHeight: 220,
                         display: 'flex',
                         flexDirection: 'column',
@@ -451,7 +451,7 @@ export function InspectorPanel({
                       >
                         <span
                           style={{
-                            fontFamily: 'var(--ds-font-family-code)',
+                            fontFamily: 'var(--anix-font-family-code)',
                             fontSize: 12,
                             fontWeight: 500,
                           }}
@@ -488,12 +488,12 @@ export function InspectorPanel({
                           margin: 0,
                           flex: 1,
                           overflowY: 'auto',
-                          fontFamily: 'var(--ds-font-family-code)',
+                          fontFamily: 'var(--anix-font-family-code)',
                           fontSize: 11.5,
                           lineHeight: '18px',
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',
-                          color: 'var(--dsw-alias-label-secondary)',
+                          color: 'var(--anix-alias-label-secondary)',
                         }}
                       >
                         {selectedNode.full_text || selectedNode.preview}
@@ -508,15 +508,15 @@ export function InspectorPanel({
           {tab === 'diff' && (
             <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
               {diffLoading ? (
-                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--anix-alias-label-tertiary)' }}>
                   <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : !diff || !diff.is_git_repo ? (
-                <div style={{ fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ fontSize: 13, color: 'var(--anix-alias-label-tertiary)' }}>
                   Not a Git repository.
                 </div>
               ) : diff.files.length === 0 ? (
-                <div style={{ fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ fontSize: 13, color: 'var(--anix-alias-label-tertiary)' }}>
                   Working tree is clean ({diff.branch}).
                 </div>
               ) : (
@@ -547,10 +547,10 @@ export function InspectorPanel({
                           </span>
                         </span>
                         <span style={{ flexShrink: 0, display: 'inline-flex', gap: 6 }}>
-                          <span style={{ color: 'var(--dsw-alias-state-success-primary)' }}>
+                          <span style={{ color: 'var(--anix-alias-state-success-primary)' }}>
                             +{f.additions}
                           </span>
-                          <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
+                          <span style={{ color: 'var(--anix-alias-state-error-primary)' }}>
                             -{f.deletions}
                           </span>
                         </span>
@@ -584,7 +584,7 @@ export function InspectorPanel({
           {tab === 'info' && (
             <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
               {ctxLoading ? (
-                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--anix-alias-label-tertiary)' }}>
                   <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : (
@@ -593,16 +593,16 @@ export function InspectorPanel({
                     <div
                       style={{
                         padding: 14,
-                        borderRadius: 'var(--dsw-radius-lg)',
-                        border: '0.5px solid var(--dsw-alias-border-l2)',
-                        background: 'var(--dsw-alias-markdown-code-block)',
+                        borderRadius: 'var(--anix-radius-lg)',
+                        border: '0.5px solid var(--anix-alias-border-l2)',
+                        background: 'var(--anix-alias-markdown-code-block)',
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 500 }}>
                         <span>
                           Context & Usage{ctxInfo.is_estimated ? ' (est.)' : ''}
                         </span>
-                        <span style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}>
+                        <span style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 12 }}>
                           {ctxInfo.context_known !== false && ctxInfo.max_tokens > 0
                             ? `${fmtTokens(ctxInfo.active_tokens)} / ${fmtTokens(ctxInfo.max_tokens)}`
                             : '—'}
@@ -613,13 +613,13 @@ export function InspectorPanel({
                         ctxInfo.supported ? (
                           <div className="anix-ctx-bar">
                             {[
-                              ['var(--dsw-alias-chart-system)', ctxInfo.system_tokens],
+                              ['var(--anix-alias-chart-system)', ctxInfo.system_tokens],
                               [
-                                'var(--dsw-alias-chart-messages)',
+                                'var(--anix-alias-chart-messages)',
                                 ctxInfo.user_tokens + ctxInfo.assistant_tokens,
                               ],
                               [
-                                'var(--dsw-alias-chart-tools)',
+                                'var(--anix-alias-chart-tools)',
                                 ctxInfo.tool_call_tokens + ctxInfo.tool_output_tokens,
                               ],
                             ].map(([bg, val], i) => {
@@ -634,7 +634,7 @@ export function InspectorPanel({
                             <div
                               style={{
                                 width: `${Math.min(100, (ctxInfo.active_tokens / ctxInfo.max_tokens) * 100)}%`,
-                                background: 'var(--dsw-alias-chart-messages)',
+                                background: 'var(--anix-alias-chart-messages)',
                                 minWidth: ctxInfo.active_tokens > 0 ? 3 : 0,
                               }}
                             />
@@ -652,26 +652,26 @@ export function InspectorPanel({
                         }}
                       >
                         <div>
-                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Input / Output</div>
-                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
+                          <div style={{ color: 'var(--anix-alias-label-tertiary)' }}>Input / Output</div>
+                          <div style={{ fontFamily: 'var(--anix-font-family-code)', fontWeight: 500 }}>
                             {fmtTokens(ctxInfo.input_tokens)} / {fmtTokens(ctxInfo.output_tokens)}
                           </div>
                         </div>
                         <div>
-                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Cached</div>
-                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
+                          <div style={{ color: 'var(--anix-alias-label-tertiary)' }}>Cached</div>
+                          <div style={{ fontFamily: 'var(--anix-font-family-code)', fontWeight: 500 }}>
                             {fmtTokens(ctxInfo.cache_read_tokens)}
                           </div>
                         </div>
                         <div>
-                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Turns</div>
-                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
+                          <div style={{ color: 'var(--anix-alias-label-tertiary)' }}>Turns</div>
+                          <div style={{ fontFamily: 'var(--anix-font-family-code)', fontWeight: 500 }}>
                             {ctxInfo.turns}
                           </div>
                         </div>
                         <div>
-                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Cost</div>
-                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
+                          <div style={{ color: 'var(--anix-alias-label-tertiary)' }}>Cost</div>
+                          <div style={{ fontFamily: 'var(--anix-font-family-code)', fontWeight: 500 }}>
                             {ctxInfo.cost_display || '—'}
                           </div>
                         </div>
@@ -683,16 +683,16 @@ export function InspectorPanel({
                     <div
                       style={{
                         padding: 14,
-                        borderRadius: 'var(--dsw-radius-lg)',
-                        border: '0.5px solid var(--dsw-alias-border-l2)',
-                        background: 'var(--dsw-alias-markdown-code-block)',
+                        borderRadius: 'var(--anix-radius-lg)',
+                        border: '0.5px solid var(--anix-alias-border-l2)',
+                        background: 'var(--anix-alias-markdown-code-block)',
                       }}
                     >
                       <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8 }}>
                         Workers ({snapshot.workers.length})
                       </div>
                       {snapshot.workers.length === 0 ? (
-                        <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)' }}>
                           Worker starts automatically on first prompt.
                         </div>
                       ) : (
@@ -704,11 +704,11 @@ export function InspectorPanel({
                               alignItems: 'center',
                               justifyContent: 'space-between',
                               padding: '6px 0',
-                              borderTop: '0.5px solid var(--dsw-alias-border-l1)',
+                              borderTop: '0.5px solid var(--anix-alias-border-l1)',
                               fontSize: 12.5,
                             }}
                           >
-                            <span style={{ fontFamily: 'var(--ds-font-family-code)' }}>
+                            <span style={{ fontFamily: 'var(--anix-font-family-code)' }}>
                               {w.worker_id} · {w.model || w.provider || 'booting'}
                             </span>
                             <span
@@ -716,10 +716,10 @@ export function InspectorPanel({
                                 fontSize: 11,
                                 fontWeight: 500,
                                 color: w.busy
-                                  ? 'var(--dsw-alias-state-business-primary)'
+                                  ? 'var(--anix-alias-state-business-primary)'
                                   : w.alive
-                                    ? 'var(--dsw-alias-state-success-primary)'
-                                    : 'var(--dsw-alias-state-error-primary)',
+                                    ? 'var(--anix-alias-state-success-primary)'
+                                    : 'var(--anix-alias-state-error-primary)',
                               }}
                             >
                               {w.busy ? 'busy' : w.alive ? 'idle' : 'exited'}
@@ -743,9 +743,9 @@ export function InspectorPanel({
                       <div
                         style={{
                           padding: 14,
-                          borderRadius: 'var(--dsw-radius-lg)',
-                          border: '0.5px solid var(--dsw-alias-border-l2)',
-                          background: 'var(--dsw-alias-markdown-code-block)',
+                          borderRadius: 'var(--anix-radius-lg)',
+                          border: '0.5px solid var(--anix-alias-border-l2)',
+                          background: 'var(--anix-alias-markdown-code-block)',
                           display: 'flex',
                           flexDirection: 'column',
                           gap: 8,
@@ -768,8 +768,8 @@ export function InspectorPanel({
                           <div
                             style={{
                               fontSize: 11.5,
-                              fontFamily: 'var(--ds-font-family-code)',
-                              color: 'var(--dsw-alias-label-secondary)',
+                              fontFamily: 'var(--anix-font-family-code)',
+                              color: 'var(--anix-alias-label-secondary)',
                             }}
                           >
                             worktree: {snapshot.worktree_branch}
@@ -786,10 +786,10 @@ export function InspectorPanel({
                               justifyContent: 'space-between',
                               gap: 8,
                               padding: '6px 8px',
-                              borderRadius: 'var(--dsw-radius-sm)',
-                              border: '0.5px solid var(--dsw-alias-border-l2)',
-                              background: 'var(--dsw-alias-bg-base)',
-                              color: 'var(--dsw-alias-label-primary)',
+                              borderRadius: 'var(--anix-radius-sm)',
+                              border: '0.5px solid var(--anix-alias-border-l2)',
+                              background: 'var(--anix-alias-bg-base)',
+                              color: 'var(--anix-alias-label-primary)',
                               textAlign: 'left',
                               cursor: 'pointer',
                               fontSize: 12,
@@ -807,10 +807,10 @@ export function InspectorPanel({
                             <span
                               style={{
                                 fontSize: 11,
-                                fontFamily: 'var(--ds-font-family-code)',
+                                fontFamily: 'var(--anix-font-family-code)',
                                 color: c.is_busy
-                                  ? 'var(--dsw-alias-state-business-primary)'
-                                  : 'var(--dsw-alias-label-tertiary)',
+                                  ? 'var(--anix-alias-state-business-primary)'
+                                  : 'var(--anix-alias-label-tertiary)',
                                 flexShrink: 0,
                               }}
                             >
@@ -826,9 +826,9 @@ export function InspectorPanel({
                               flexDirection: 'column',
                               gap: 2,
                               padding: '6px 8px',
-                              borderRadius: 'var(--dsw-radius-sm)',
-                              border: '0.5px solid var(--dsw-alias-border-l2)',
-                              background: 'var(--dsw-alias-bg-base)',
+                              borderRadius: 'var(--anix-radius-sm)',
+                              border: '0.5px solid var(--anix-alias-border-l2)',
+                              background: 'var(--anix-alias-bg-base)',
                               fontSize: 12,
                             }}
                           >
@@ -836,21 +836,21 @@ export function InspectorPanel({
                               style={{
                                 display: 'flex',
                                 justifyContent: 'space-between',
-                                fontFamily: 'var(--ds-font-family-code)',
+                                fontFamily: 'var(--anix-font-family-code)',
                                 fontSize: 11.5,
                               }}
                             >
                               <span>
                                 {sub.id} · {sub.agent}
                               </span>
-                              <span style={{ color: 'var(--dsw-alias-state-business-primary)' }}>
+                              <span style={{ color: 'var(--anix-alias-state-business-primary)' }}>
                                 {Math.round(sub.elapsed_ms / 1000)}s
                               </span>
                             </div>
                             <div
                               style={{
                                 fontSize: 11.5,
-                                color: 'var(--dsw-alias-label-secondary)',
+                                color: 'var(--anix-alias-label-secondary)',
                                 overflow: 'hidden',
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap',
@@ -868,9 +868,9 @@ export function InspectorPanel({
                     <div
                       style={{
                         padding: 14,
-                        borderRadius: 'var(--dsw-radius-lg)',
-                        border: '0.5px solid var(--dsw-alias-border-l2)',
-                        background: 'var(--dsw-alias-markdown-code-block)',
+                        borderRadius: 'var(--anix-radius-lg)',
+                        border: '0.5px solid var(--anix-alias-border-l2)',
+                        background: 'var(--anix-alias-markdown-code-block)',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 10,
@@ -880,12 +880,12 @@ export function InspectorPanel({
                       <input
                         type="text"
                         className="anix-modal-input"
-                        style={{ height: 34, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12.5 }}
+                        style={{ height: 34, borderRadius: 'var(--anix-radius-sm)', fontSize: 12.5 }}
                         placeholder="Optional initial task prompt…"
                         value={spawnPrompt}
                         onChange={(e) => setSpawnPrompt(e.target.value)}
                       />
-                      <div style={{ display: 'flex', gap: 14, fontSize: 12.5, color: 'var(--dsw-alias-label-secondary)' }}>
+                      <div style={{ display: 'flex', gap: 14, fontSize: 12.5, color: 'var(--anix-alias-label-secondary)' }}>
                         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <input
                             type="checkbox"
@@ -925,22 +925,22 @@ export function InspectorPanel({
           {tab === 'hive' && (
             <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
               {hiveLoading && !hiveStatus ? (
-                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--anix-alias-label-tertiary)' }}>
                   <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : !hiveStatus?.enabled ? (
                 <div
                   style={{
                     padding: 14,
-                    borderRadius: 'var(--dsw-radius-lg)',
-                    border: '0.5px solid var(--dsw-alias-border-l2)',
-                    background: 'var(--dsw-alias-markdown-code-block)',
+                    borderRadius: 'var(--anix-radius-lg)',
+                    border: '0.5px solid var(--anix-alias-border-l2)',
+                    background: 'var(--anix-alias-markdown-code-block)',
                     fontSize: 12.5,
-                    color: 'var(--dsw-alias-label-secondary)',
+                    color: 'var(--anix-alias-label-secondary)',
                     lineHeight: 1.5,
                   }}
                 >
-                  <div style={{ fontWeight: 500, marginBottom: 6, color: 'var(--dsw-alias-label-primary)' }}>
+                  <div style={{ fontWeight: 500, marginBottom: 6, color: 'var(--anix-alias-label-primary)' }}>
                     Hive Mesh Not Enabled
                   </div>
                   <div>
@@ -953,9 +953,9 @@ export function InspectorPanel({
                   <div
                     style={{
                       padding: 12,
-                      borderRadius: 'var(--dsw-radius-lg)',
-                      border: '0.5px solid var(--dsw-alias-border-l2)',
-                      background: 'var(--dsw-alias-markdown-code-block)',
+                      borderRadius: 'var(--anix-radius-lg)',
+                      border: '0.5px solid var(--anix-alias-border-l2)',
+                      background: 'var(--anix-alias-markdown-code-block)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 4,
@@ -975,7 +975,7 @@ export function InspectorPanel({
                         </button>
                       )}
                     </div>
-                    <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}>
+                    <div style={{ color: 'var(--anix-alias-label-secondary)', fontFamily: 'var(--anix-font-family-code)', fontSize: 11.5 }}>
                       {(() => {
                         const adv = hiveStatus.advertise || hiveStatus.topology?.advertise || '';
                         if (!adv || adv.startsWith('local://')) {
@@ -1000,8 +1000,8 @@ export function InspectorPanel({
                                     justifyContent: 'space-between',
                                     gap: 6,
                                     fontSize: 11,
-                                    fontFamily: 'var(--ds-font-family-code)',
-                                    color: 'var(--dsw-alias-label-tertiary)',
+                                    fontFamily: 'var(--anix-font-family-code)',
+                                    color: 'var(--anix-alias-label-tertiary)',
                                   }}
                                   title={r.advertise_url ? `${r.url} → ${r.advertise_url}` : r.url}
                                 >
@@ -1013,8 +1013,8 @@ export function InspectorPanel({
                                         borderRadius: 999,
                                         flex: 'none',
                                         background: r.connected
-                                          ? 'var(--dsw-alias-state-success-primary)'
-                                          : 'var(--dsw-alias-state-error-primary)',
+                                          ? 'var(--anix-alias-state-success-primary)'
+                                          : 'var(--anix-alias-state-error-primary)',
                                       }}
                                     />
                                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -1036,7 +1036,7 @@ export function InspectorPanel({
                       }
                       if (hiveStatus.topology?.relay_url) {
                         return (
-                          <div style={{ color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'var(--ds-font-family-code)', fontSize: 11 }}>
+                          <div style={{ color: 'var(--anix-alias-label-tertiary)', fontFamily: 'var(--anix-font-family-code)', fontSize: 11 }}>
                             relay: {hiveStatus.topology.relay_url}{' '}
                             ({hiveStatus.topology.relay_connected ? 'connected' : 'offline'})
                           </div>
@@ -1044,7 +1044,7 @@ export function InspectorPanel({
                       }
                       return null;
                     })()}
-                    <div style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5 }}>
+                    <div style={{ color: 'var(--anix-alias-label-tertiary)', fontSize: 11.5 }}>
                       peers: {hiveStatus.topology?.peers.length ?? 0} · inflight: {hiveStatus.topology?.inflight ?? 0} · caps: {(hiveStatus.topology?.capabilities ?? []).join(', ') || 'none'}
                     </div>
                   </div>
@@ -1052,9 +1052,9 @@ export function InspectorPanel({
                   <div
                     style={{
                       padding: 12,
-                      borderRadius: 'var(--dsw-radius-lg)',
-                      border: '0.5px solid var(--dsw-alias-border-l2)',
-                      background: 'var(--dsw-alias-markdown-code-block)',
+                      borderRadius: 'var(--anix-radius-lg)',
+                      border: '0.5px solid var(--anix-alias-border-l2)',
+                      background: 'var(--anix-alias-markdown-code-block)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 8,
@@ -1062,7 +1062,7 @@ export function InspectorPanel({
                   >
                     <div style={{ fontSize: 12.5, fontWeight: 500 }}>Peers ({hiveStatus.topology?.peers.length ?? 0})</div>
                     {(hiveStatus.topology?.peers ?? []).length === 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                      <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
                         No remote or local peers discovered yet.
                       </div>
                     ) : (
@@ -1071,8 +1071,8 @@ export function InspectorPanel({
                           key={p.id}
                           style={{
                             padding: 8,
-                            borderRadius: 'var(--dsw-radius-sm)',
-                            border: '0.5px solid var(--dsw-alias-border-l2)',
+                            borderRadius: 'var(--anix-radius-sm)',
+                            border: '0.5px solid var(--anix-alias-border-l2)',
                             fontSize: 11.5,
                             display: 'flex',
                             flexDirection: 'column',
@@ -1081,7 +1081,7 @@ export function InspectorPanel({
                         >
                           <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 500 }}>
                             <span>{p.id}</span>
-                            <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>
+                            <span style={{ color: 'var(--anix-alias-label-tertiary)' }}>
                               {p.scheme}
                               {p.ewma_latency_ms > 0 &&
                               (p.successes > 0 || Math.abs(p.ewma_latency_ms - 500) > 0.5)
@@ -1089,10 +1089,10 @@ export function InspectorPanel({
                                 : ''}
                             </span>
                           </div>
-                          <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          <div style={{ color: 'var(--anix-alias-label-secondary)', fontFamily: 'var(--anix-font-family-code)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {p.capabilities.join(', ') || p.endpoint}
                           </div>
-                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>
+                          <div style={{ color: 'var(--anix-alias-label-tertiary)' }}>
                             ok:{p.successes} err:{p.failures} inflight:{p.inflight}/{p.max_concurrency}
                           </div>
                         </div>
@@ -1103,9 +1103,9 @@ export function InspectorPanel({
                   <div
                     style={{
                       padding: 12,
-                      borderRadius: 'var(--dsw-radius-lg)',
-                      border: '0.5px solid var(--dsw-alias-border-l2)',
-                      background: 'var(--dsw-alias-markdown-code-block)',
+                      borderRadius: 'var(--anix-radius-lg)',
+                      border: '0.5px solid var(--anix-alias-border-l2)',
+                      background: 'var(--anix-alias-markdown-code-block)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 8,
@@ -1115,7 +1115,7 @@ export function InspectorPanel({
                     <input
                       type="text"
                       className="anix-modal-input"
-                      style={{ height: 32, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12 }}
+                      style={{ height: 32, borderRadius: 'var(--anix-radius-sm)', fontSize: 12 }}
                       placeholder={`peer://${hiveStatus.node_id} or cap://...`}
                       value={hiveTarget}
                       onChange={(e) => setHiveTarget(e.target.value)}
@@ -1123,7 +1123,7 @@ export function InspectorPanel({
                     <input
                       type="text"
                       className="anix-modal-input"
-                      style={{ height: 32, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12 }}
+                      style={{ height: 32, borderRadius: 'var(--anix-radius-sm)', fontSize: 12 }}
                       placeholder="Message body…"
                       value={hiveMessage}
                       onChange={(e) => setHiveMessage(e.target.value)}
@@ -1153,8 +1153,8 @@ export function InspectorPanel({
                         style={{
                           margin: 0,
                           padding: 8,
-                          borderRadius: 'var(--dsw-radius-sm)',
-                          background: 'var(--dsw-alias-surface-primary)',
+                          borderRadius: 'var(--anix-radius-sm)',
+                          background: 'var(--anix-alias-surface-primary)',
                           fontSize: 11.5,
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',

@@ -44,43 +44,43 @@ export function resolveSceneColor(raw: unknown, fallback = 'none'): string {
     case 'primary':
     case 'brand':
     case 'blue':
-      return 'var(--dsw-alias-state-business-primary)';
+      return 'var(--anix-alias-state-business-primary)';
     case 'success':
     case 'green':
-      return 'var(--dsw-alias-state-success-primary)';
+      return 'var(--anix-alias-state-success-primary)';
     case 'warn':
     case 'warning':
     case 'amber':
     case 'gold':
     case 'yellow':
-      return 'var(--dsw-alias-state-warn-primary)';
+      return 'var(--anix-alias-state-warn-primary)';
     case 'danger':
     case 'error':
     case 'red':
-      return 'var(--dsw-alias-state-error-primary)';
+      return 'var(--anix-alias-state-error-primary)';
     case 'violet':
     case 'purple':
-      return 'var(--dsw-static-violet-400)';
+      return 'var(--anix-static-violet-400)';
     case 'cyan':
     case 'teal':
       return '#06b6d4';
     case 'surface':
     case 'bg':
-      return 'var(--dsw-alias-bg-layer-1)';
+      return 'var(--anix-alias-bg-layer-1)';
     case 'panel':
     case 'card':
-      return 'var(--dsw-alias-bg-layer-2)';
+      return 'var(--anix-alias-bg-layer-2)';
     case 'border':
-      return 'var(--dsw-alias-border-l3)';
+      return 'var(--anix-alias-border-l3)';
     case 'muted':
     case 'subtle':
     case 'gray':
     case 'grey':
-      return 'var(--dsw-alias-label-tertiary)';
+      return 'var(--anix-alias-label-tertiary)';
     case 'ink':
     case 'text':
     case 'fg':
-      return 'var(--dsw-alias-label-primary)';
+      return 'var(--anix-alias-label-primary)';
     case 'shadow':
       return 'rgba(0, 0, 0, 0.34)';
     case 'white':
@@ -312,17 +312,17 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const w = Math.max(0, asNum(ev(pickArg(parsed, ['w', 'width'], 2)), 40));
         const h = Math.max(0, asNum(ev(pickArg(parsed, ['h', 'height'], 3)), 24));
         const rx = Math.max(0, asNum(ev(pickArg(parsed, ['rx', 'radius'])), 4));
-        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--dsw-alias-bg-layer-1)');
+        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--anix-alias-bg-layer-1)');
         const stroke = resolveSceneColor(
           ev(pickArg(parsed, ['stroke'])),
-          active ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-border-l3)',
+          active ? 'var(--anix-alias-state-business-primary)' : 'var(--anix-alias-border-l3)',
         );
         const strokeWidth = asNum(ev(pickArg(parsed, ['strokewidth', 'stroke_width', 'sw'])), active ? 2 : 1.25);
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), 1);
         const dash = sanitizeDash(ev(pickArg(parsed, ['dash'])));
         const rotate = asNum(ev(pickArg(parsed, ['rotate', 'angle'])), 0);
         const label = asStr(ev(pickArg(parsed, ['label', 'text'])));
-        const labelColor = resolveSceneColor(ev(pickArg(parsed, ['labelcolor', 'textcolor'])), 'var(--dsw-alias-label-primary)');
+        const labelColor = resolveSceneColor(ev(pickArg(parsed, ['labelcolor', 'textcolor'])), 'var(--anix-alias-label-primary)');
         const cx = x + w / 2;
         const cy = y + h / 2;
 
@@ -363,16 +363,16 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const cx = asNum(ev(pickArg(parsed, ['cx', 'x'], 0)), 0);
         const cy = asNum(ev(pickArg(parsed, ['cy', 'y'], 1)), 0);
         const r = Math.max(0.5, asNum(ev(pickArg(parsed, ['r', 'radius'], 2)), 12));
-        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--dsw-alias-state-business-primary)');
+        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--anix-alias-state-business-primary)');
         const stroke = resolveSceneColor(
           ev(pickArg(parsed, ['stroke'])),
-          active ? 'var(--dsw-alias-label-primary)' : 'none',
+          active ? 'var(--anix-alias-label-primary)' : 'none',
         );
         const strokeWidth = asNum(ev(pickArg(parsed, ['strokewidth', 'stroke_width', 'sw'])), active ? 2 : 1.5);
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), 1);
         const dash = sanitizeDash(ev(pickArg(parsed, ['dash'])));
         const label = asStr(ev(pickArg(parsed, ['label', 'text'])));
-        const labelColor = resolveSceneColor(ev(pickArg(parsed, ['labelcolor', 'textcolor'])), 'var(--dsw-alias-label-primary)');
+        const labelColor = resolveSceneColor(ev(pickArg(parsed, ['labelcolor', 'textcolor'])), 'var(--anix-alias-label-primary)');
 
         return (
           <g key={key} {...interactiveProps}>
@@ -382,7 +382,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                 cy={cy}
                 r={r + 5}
                 fill="none"
-                stroke={fill !== 'none' ? fill : 'var(--dsw-alias-state-business-primary)'}
+                stroke={fill !== 'none' ? fill : 'var(--anix-alias-state-business-primary)'}
                 strokeWidth={1.5}
                 opacity={0.45}
               />
@@ -417,7 +417,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const cy = asNum(ev(pickArg(parsed, ['cy', 'y'], 1)), 0);
         const rx = Math.max(0.5, asNum(ev(pickArg(parsed, ['rx'], 2)), 20));
         const ry = Math.max(0.5, asNum(ev(pickArg(parsed, ['ry'], 3)), 12));
-        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--dsw-alias-state-business-primary)');
+        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--anix-alias-state-business-primary)');
         const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke'])), 'none');
         const strokeWidth = asNum(ev(pickArg(parsed, ['strokewidth', 'stroke_width', 'sw'])), 1.5);
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), 1);
@@ -450,7 +450,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const y1 = asNum(ev(pickArg(parsed, ['y1'], 1)), 0);
         const x2 = asNum(ev(pickArg(parsed, ['x2'], 2)), 0);
         const y2 = asNum(ev(pickArg(parsed, ['y2'], 3)), 0);
-        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), 'var(--dsw-alias-label-tertiary)');
+        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), 'var(--anix-alias-label-tertiary)');
         const sw = asNum(ev(pickArg(parsed, ['width', 'strokewidth', 'stroke_width'])), 1.5);
         const dash = sanitizeDash(ev(pickArg(parsed, ['dash'])));
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), 1);
@@ -490,8 +490,8 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                   width={pillW}
                   height={18}
                   rx={5}
-                  fill="var(--dsw-alias-bg-layer-1)"
-                  stroke="var(--dsw-alias-border-l2)"
+                  fill="var(--anix-alias-bg-layer-1)"
+                  stroke="var(--anix-alias-border-l2)"
                   strokeWidth={0.75}
                 />
                 <text
@@ -499,7 +499,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                   y={my + 3.5}
                   textAnchor="middle"
                   className="anix-lui-scene-pill-text"
-                  fill={stroke === 'none' ? 'var(--dsw-alias-label-secondary)' : stroke}
+                  fill={stroke === 'none' ? 'var(--anix-alias-label-secondary)' : stroke}
                 >
                   {label}
                 </text>
@@ -513,7 +513,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const pts = parsePoints(ev(pickArg(parsed, ['points', 'pts'], 0)));
         if (pts.length < 3) return null;
         const ptsStr = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--dsw-alias-state-business-primary)');
+        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'var(--anix-alias-state-business-primary)');
         const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke'])), 'none');
         const sw = asNum(ev(pickArg(parsed, ['strokewidth', 'stroke_width', 'width'])), 1.5);
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), 0.22);
@@ -538,7 +538,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const pts = parsePoints(ev(pickArg(parsed, ['points', 'pts'], 0)));
         if (pts.length < 2) return null;
         const ptsStr = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), 'var(--dsw-alias-state-business-primary)');
+        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), 'var(--anix-alias-state-business-primary)');
         const sw = asNum(ev(pickArg(parsed, ['width', 'strokewidth', 'stroke_width'])), 2);
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), 1);
         const dash = sanitizeDash(ev(pickArg(parsed, ['dash'])));
@@ -575,8 +575,8 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const start = asNum(ev(pickArg(parsed, ['start'], 3)), 0);
         const end = asNum(ev(pickArg(parsed, ['end'], 4)), 90);
         const pie = asBool(ev(pickArg(parsed, ['pie', 'sector'])), false);
-        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), pie ? 'var(--dsw-alias-state-business-primary)' : 'none');
-        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), pie ? 'none' : 'var(--dsw-alias-state-warn-primary)');
+        const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), pie ? 'var(--anix-alias-state-business-primary)' : 'none');
+        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), pie ? 'none' : 'var(--anix-alias-state-warn-primary)');
         const sw = asNum(ev(pickArg(parsed, ['width', 'strokewidth', 'stroke_width'])), 1.5);
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), pie ? 0.2 : 0.9);
         const dash = sanitizeDash(ev(pickArg(parsed, ['dash'])));
@@ -603,7 +603,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                 y={ly + 3.5}
                 textAnchor="middle"
                 className="anix-lui-scene-pill-text"
-                fill={stroke !== 'none' ? stroke : 'var(--dsw-alias-label-secondary)'}
+                fill={stroke !== 'none' ? stroke : 'var(--anix-alias-label-secondary)'}
               >
                 {label}
               </text>
@@ -616,7 +616,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const d = asStr(ev(pickArg(parsed, ['d'], 0)));
         if (!isSafeSvgPath(d)) return null;
         const fill = resolveSceneColor(ev(pickArg(parsed, ['fill'])), 'none');
-        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), 'var(--dsw-alias-state-business-primary)');
+        const stroke = resolveSceneColor(ev(pickArg(parsed, ['stroke', 'color'])), 'var(--anix-alias-state-business-primary)');
         const sw = asNum(ev(pickArg(parsed, ['width', 'strokewidth', 'stroke_width'])), 2);
         const opacity = asNum(ev(pickArg(parsed, ['opacity'])), 1);
         const dash = sanitizeDash(ev(pickArg(parsed, ['dash'])));
@@ -646,7 +646,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const size = Math.max(8, Math.min(28, asNum(ev(pickArg(parsed, ['size'])), 11)));
         const alignRaw = asStr(ev(pickArg(parsed, ['align', 'anchor'])), 'middle').toLowerCase();
         const anchor = alignRaw === 'left' || alignRaw === 'start' ? 'start' : alignRaw === 'right' || alignRaw === 'end' ? 'end' : 'middle';
-        const color = resolveSceneColor(ev(pickArg(parsed, ['color', 'tone', 'fill'])), 'var(--dsw-alias-label-primary)');
+        const color = resolveSceneColor(ev(pickArg(parsed, ['color', 'tone', 'fill'])), 'var(--anix-alias-label-primary)');
         const bold = asBool(ev(pickArg(parsed, ['bold'])), false);
         const bgPill = asBool(ev(pickArg(parsed, ['bg', 'pill'])), false);
         const pillW = bgPill ? estimateTextPillWidth(text, size) : 0;
@@ -661,8 +661,8 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                 width={pillW}
                 height={size + 8}
                 rx={5}
-                fill="var(--dsw-alias-bg-layer-1)"
-                stroke="var(--dsw-alias-border-l2)"
+                fill="var(--anix-alias-bg-layer-1)"
+                stroke="var(--anix-alias-border-l2)"
                 strokeWidth={0.75}
                 opacity={0.92}
               />
@@ -687,7 +687,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
         const y = asNum(ev(pickArg(parsed, ['y', 'cy'], 1)), 0);
         const label = asStr(ev(pickArg(parsed, ['label', 'text'], 2)));
         const sub = asStr(ev(pickArg(parsed, ['sub', 'note'])));
-        const color = resolveSceneColor(ev(pickArg(parsed, ['color', 'tone'])), 'var(--dsw-alias-state-business-primary)');
+        const color = resolveSceneColor(ev(pickArg(parsed, ['color', 'tone'])), 'var(--anix-alias-state-business-primary)');
         const pillW = label ? estimateTextPillWidth(label, 11) : 0;
 
         return (
@@ -698,7 +698,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
               cy={y}
               r={active ? 6 : 5}
               fill={color}
-              stroke="var(--dsw-alias-bg-layer-1)"
+              stroke="var(--anix-alias-bg-layer-1)"
               strokeWidth={2}
             />
             {label && (
@@ -709,7 +709,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                   width={pillW}
                   height={19}
                   rx={6}
-                  fill={active ? color : 'var(--dsw-alias-bg-layer-1)'}
+                  fill={active ? color : 'var(--anix-alias-bg-layer-1)'}
                   stroke={color}
                   strokeWidth={active ? 1.2 : 0.9}
                 />
@@ -718,7 +718,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                   y={y - 18}
                   textAnchor="middle"
                   className="anix-lui-scene-pill-text"
-                  fill={active ? 'var(--dsw-alias-label-on-color)' : 'var(--dsw-alias-label-primary)'}
+                  fill={active ? 'var(--anix-alias-label-on-color)' : 'var(--anix-alias-label-primary)'}
                 >
                   {label}
                 </text>
@@ -768,7 +768,7 @@ export const LiveScene: React.FC<LiveSceneProps> = function LiveScene({
                 <span key={idx} className="anix-lui-chart-legend-item">
                   <span
                     className="anix-lui-legend-dot"
-                    style={{ background: resolveSceneColor(item.color, 'var(--dsw-alias-state-business-primary)') }}
+                    style={{ background: resolveSceneColor(item.color, 'var(--anix-alias-state-business-primary)') }}
                   />
                   <span>{item.label}</span>
                 </span>

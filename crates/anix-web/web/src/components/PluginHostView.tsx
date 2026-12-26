@@ -1,58 +1,160 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Menu, Puzzle, RefreshCw } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
-import type { InstalledPluginDto } from '../types';
+import {
+  detectHostTheme,
+  injectThemeIntoPluginDocument,
+  readHostPluginThemeTokens,
+} from '../lib/pluginTheme';
+import type {
+  InstalledPluginDto,
+  PluginBadgeDto,
+  PluginNotifyDto,
+} from '../types';
+
+export interface PluginNavigateTarget {
+  view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage' | 'plugin';
+  pluginId?: string | null;
+  menuId?: string | null;
+  subpath?: string | null;
+}
+
+export interface PluginCreateSessionPayload {
+  nodeId?: string | null;
+  cwd?: string;
+  title?: string;
+  acpProfile?: string;
+  prompt?: string;
+}
 
 interface PluginHostViewProps {
   pluginId: string;
+  menuId?: string | null;
+  subpath?: string | null;
   plugin: InstalledPluginDto | null;
+  activeNodeId?: string | null;
+  activeSessionId?: string | null;
   isMobile: boolean;
   onOpenMobileMenu: () => void;
   onRefreshPlugins: () => void;
   onOpenSession?: (hostNodeId: string | null, sessionId: string) => void;
+  onCreateSession?: (payload: PluginCreateSessionPayload) => void;
   onComposePrompt?: (text: string) => void;
+  onSetSubpath?: (subpath: string | null) => void;
+  onBadge?: (pluginId: string, menuId: string | null, badge: PluginBadgeDto | null) => void;
+  onNotify?: (pluginId: string, notify: PluginNotifyDto) => void;
+  onNavigate?: (target: PluginNavigateTarget) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
-}
-
-function detectEffectiveTheme(): 'dark' | 'light' {
-  return document.body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light';
 }
 
 export function PluginHostView({
   pluginId,
+  menuId = null,
+  subpath = null,
   plugin,
+  activeNodeId = null,
+  activeSessionId = null,
   isMobile,
   onOpenMobileMenu,
   onRefreshPlugins,
   onOpenSession,
+  onCreateSession,
   onComposePrompt,
+  onSetSubpath,
+  onBadge,
+  onNotify,
+  onNavigate,
   onToast,
 }: PluginHostViewProps) {
   const { t, resolvedLocale: locale } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  const resolvedView = useMemo(() => {
+    if (!plugin || !plugin.has_ui) return null;
+    const menus = Array.isArray(plugin.menus) && plugin.menus.length > 0 ? plugin.menus : null;
+    if (menus) {
+      const activeMenu = (menuId ? menus.find((m) => m.id === menuId) : null) ?? menus[0];
+      return {
+        entry: activeMenu.entry,
+        menuId: activeMenu.id,
+        menuRoute: activeMenu.route ?? activeMenu.id,
+        title: activeMenu.label || plugin.name,
+        effectiveSubpath: subpath ?? null,
+      };
+    }
+    if (!plugin.entry) return null;
+    // For single-entry plugins, allow `/p/<pluginId>/<rest...>` deep links.
+    const combinedSubpath =
+      menuId && subpath ? `${menuId}/${subpath}` : menuId || subpath || null;
+    return {
+      entry: plugin.entry,
+      menuId: null,
+      menuRoute: null,
+      title: plugin.name,
+      effectiveSubpath: combinedSubpath,
+    };
+  }, [plugin, menuId, subpath]);
+
+  // Freeze initial menu/subpath per iframe instance so in-SPA menu or subpath switches push over
+  // `postMessage` instead of tearing down and reloading the iframe when sharing one HTML entrypoint.
+  const iframeKey = resolvedView
+    ? `${plugin?.id ?? pluginId}:${resolvedView.entry}:${reloadNonce}`
+    : `${pluginId}:empty`;
+  const initialQueryRef = useRef<{ key: string; menuId: string | null; subpath: string | null }>({
+    key: '',
+    menuId: null,
+    subpath: null,
+  });
+  if (initialQueryRef.current.key !== iframeKey) {
+    initialQueryRef.current = {
+      key: iframeKey,
+      menuId: resolvedView?.menuId ?? null,
+      subpath: resolvedView?.effectiveSubpath ?? null,
+    };
+  }
+
   const postHostContext = useCallback(() => {
-    const win = iframeRef.current?.contentWindow;
-    if (!win || !plugin) return;
+    const iframe = iframeRef.current;
+    const win = iframe?.contentWindow;
+    if (!win || !plugin || !resolvedView) return;
+    const theme = detectHostTheme();
+    const themeTokens = readHostPluginThemeTokens(theme);
+    try {
+      const doc = iframe?.contentDocument;
+      if (doc && doc.documentElement) {
+        injectThemeIntoPluginDocument(doc, theme, themeTokens);
+      }
+    } catch {
+      // Ignore cross-origin frame access errors if any.
+    }
     win.postMessage(
       {
         type: 'anix:host-context',
-        theme: detectEffectiveTheme(),
+        theme,
+        themeTokens,
         locale,
         isMobile,
         pluginId: plugin.id,
+        menuId: resolvedView.menuId,
+        menuRoute: resolvedView.menuRoute,
+        subpath: resolvedView.effectiveSubpath,
         namespaces: plugin.namespaces,
+        activeNodeId,
+        activeSessionId,
       },
       window.location.origin,
     );
-  }, [locale, isMobile, plugin]);
+  }, [activeNodeId, activeSessionId, isMobile, locale, plugin, resolvedView]);
 
-  // Propagate live theme toggles (`body[data-ds-dark-theme]`) and locale changes into the plugin iframe.
+  // Propagate live theme toggles (`body[data-anix-dark]` & `data-anix-theme-id`), locale, and route/menu changes.
   useEffect(() => {
     postHostContext();
     const obs = new MutationObserver(() => postHostContext());
-    obs.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
+    obs.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['data-anix-dark', 'data-anix-theme-id'],
+    });
     return () => obs.disconnect();
   }, [postHostContext]);
 
@@ -63,30 +165,113 @@ export function PluginHostView({
       if (iframeRef.current && ev.source !== iframeRef.current.contentWindow) return;
       const data = ev.data;
       if (!data || typeof data !== 'object') return;
-      const type = (data as { type?: unknown }).type;
+      const payload = data as Record<string, unknown>;
+      const type = payload.type;
+
       if (type === 'anix:ready') {
         postHostContext();
       } else if (type === 'anix:toast') {
-        const text = typeof data.text === 'string' ? data.text : '';
+        const text = typeof payload.text === 'string' ? payload.text : '';
         const kind =
-          data.kind === 'error' || data.kind === 'success' || data.kind === 'info'
-            ? data.kind
+          payload.kind === 'error' || payload.kind === 'success' || payload.kind === 'info'
+            ? payload.kind
             : 'info';
         if (text) onToast?.(text, kind);
-      } else if (type === 'anix:open-session' && typeof data.sessionId === 'string') {
-        const nodeId = typeof data.nodeId === 'string' ? data.nodeId : null;
-        onOpenSession?.(nodeId, data.sessionId);
-      } else if (type === 'anix:compose' && typeof data.text === 'string') {
-        if (data.text.trim()) onComposePrompt?.(data.text);
+      } else if (type === 'anix:open-session' && typeof payload.sessionId === 'string') {
+        const nodeId = typeof payload.nodeId === 'string' ? payload.nodeId : null;
+        onOpenSession?.(nodeId, payload.sessionId);
+      } else if (type === 'anix:create-session') {
+        onCreateSession?.({
+          nodeId: typeof payload.nodeId === 'string' ? payload.nodeId : null,
+          cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined,
+          title: typeof payload.title === 'string' ? payload.title : undefined,
+          acpProfile: typeof payload.acpProfile === 'string' ? payload.acpProfile : undefined,
+          prompt: typeof payload.prompt === 'string' ? payload.prompt : undefined,
+        });
+      } else if (type === 'anix:compose' && typeof payload.text === 'string') {
+        if (payload.text.trim()) onComposePrompt?.(payload.text);
       } else if (type === 'anix:open-mobile-menu') {
         onOpenMobileMenu();
+      } else if (type === 'anix:set-path') {
+        const rawSub = typeof payload.subpath === 'string' ? payload.subpath.trim() : '';
+        const cleanSub = rawSub.replace(/^\/+/, '');
+        if (!cleanSub.includes('..')) {
+          onSetSubpath?.(cleanSub || null);
+        }
+      } else if (type === 'anix:badge' && plugin) {
+        const targetMenuId =
+          typeof payload.menuId === 'string'
+            ? payload.menuId
+            : (resolvedView?.menuId ?? null);
+        const count =
+          typeof payload.count === 'number' && Number.isFinite(payload.count)
+            ? Math.max(0, Math.floor(payload.count))
+            : null;
+        const dot = payload.dot === true;
+        const label = typeof payload.label === 'string' ? payload.label : null;
+        const tone = typeof payload.tone === 'string' ? payload.tone : null;
+        const active = (count !== null && count > 0) || dot || Boolean(label?.trim());
+        onBadge?.(plugin.id, targetMenuId, active ? { count, dot, tone, label } : null);
+      } else if (type === 'anix:notify' && plugin && typeof payload.title === 'string') {
+        const title = payload.title.trim();
+        if (title) {
+          onNotify?.(plugin.id, {
+            plugin_id: plugin.id,
+            title,
+            body: typeof payload.body === 'string' ? payload.body : null,
+            menu_id:
+              typeof payload.menuId === 'string'
+                ? payload.menuId
+                : typeof payload.menu_id === 'string'
+                  ? payload.menu_id
+                  : (resolvedView?.menuId ?? null),
+            subpath: typeof payload.subpath === 'string' ? payload.subpath : null,
+            tone: typeof payload.tone === 'string' ? payload.tone : null,
+          });
+        }
+      } else if (type === 'anix:navigate' && typeof payload.view === 'string') {
+        const v = payload.view;
+        if (
+          v === 'chat' ||
+          v === 'hive' ||
+          v === 'workflows' ||
+          v === 'tasks' ||
+          v === 'usage' ||
+          v === 'plugin'
+        ) {
+          onNavigate?.({
+            view: v,
+            pluginId:
+              typeof payload.pluginId === 'string'
+                ? payload.pluginId
+                : v === 'plugin'
+                  ? (plugin?.id ?? pluginId)
+                  : null,
+            menuId: typeof payload.menuId === 'string' ? payload.menuId : null,
+            subpath: typeof payload.subpath === 'string' ? payload.subpath : null,
+          });
+        }
       }
     };
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
-  }, [onComposePrompt, onOpenMobileMenu, onOpenSession, onToast, postHostContext]);
+  }, [
+    onBadge,
+    onComposePrompt,
+    onCreateSession,
+    onNavigate,
+    onNotify,
+    onOpenMobileMenu,
+    onOpenSession,
+    onSetSubpath,
+    onToast,
+    plugin,
+    pluginId,
+    postHostContext,
+    resolvedView?.menuId,
+  ]);
 
-  if (!plugin || !plugin.has_ui || !plugin.entry) {
+  if (!plugin || !resolvedView) {
     return (
       <div className="anix-plugin-empty-wrap">
         {isMobile && (
@@ -117,11 +302,21 @@ export function PluginHostView({
     );
   }
 
-  const entryPath = plugin.entry
+  const entryPath = resolvedView.entry
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
-  const src = `/plugins/${encodeURIComponent(plugin.id)}/${entryPath}?v=${encodeURIComponent(plugin.version)}&r=${reloadNonce}`;
+  const qs = new URLSearchParams();
+  qs.set('v', plugin.version);
+  qs.set('r', String(reloadNonce));
+  qs.set('theme', detectHostTheme());
+  if (initialQueryRef.current.menuId) {
+    qs.set('menu', initialQueryRef.current.menuId);
+  }
+  if (initialQueryRef.current.subpath) {
+    qs.set('subpath', initialQueryRef.current.subpath);
+  }
+  const src = `/plugins/${encodeURIComponent(plugin.id)}/${entryPath}?${qs.toString()}`;
 
   return (
     <div className="anix-plugin-host">
@@ -135,7 +330,7 @@ export function PluginHostView({
           >
             <Menu size={18} />
           </button>
-          <span className="anix-plugin-mobile-title">{plugin.name}</span>
+          <span className="anix-plugin-mobile-title">{resolvedView.title}</span>
           <button
             type="button"
             className="anix-icon-btn"
@@ -148,10 +343,10 @@ export function PluginHostView({
       )}
       <iframe
         ref={iframeRef}
-        key={`${plugin.id}:${reloadNonce}`}
+        key={iframeKey}
         className="anix-plugin-iframe"
         src={src}
-        title={plugin.name}
+        title={resolvedView.title}
         onLoad={postHostContext}
       />
     </div>

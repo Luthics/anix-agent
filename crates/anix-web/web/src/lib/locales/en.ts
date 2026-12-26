@@ -375,6 +375,23 @@ export const EN_MESSAGES = {
   'locale.remove_failed_toast': 'Failed to remove locale pack: {error}',
   'locale.exported_toast': 'Exported English template ({count} keys)',
 
+  // External Color Themes (Plugin & User JSON Packs)
+  'theme.dark_label': 'Default dark theme',
+  'theme.dark_desc': 'Color theme applied when Dark mode is active (plugin or JSON theme)',
+  'theme.light_label': 'Default light theme',
+  'theme.light_desc': 'Color theme applied when Light mode is active (plugin or JSON theme)',
+  'theme.default_dark': 'Default Dark (built-in)',
+  'theme.default_light': 'Default Light (built-in)',
+  'theme.import_btn': 'Import theme .json',
+  'theme.export_template_btn': 'Export theme template',
+  'theme.remove_btn': 'Remove theme',
+  'theme.dir_hint': 'Themes directory: {dir}',
+  'theme.imported_toast': 'Installed {base} theme "{label}"',
+  'theme.import_failed_toast': 'Failed to import theme: {error}',
+  'theme.removed_toast': 'Removed theme "{label}"',
+  'theme.remove_failed_toast': 'Failed to remove theme: {error}',
+  'theme.exported_toast': 'Exported {base} theme JSON template',
+
   // Command Palette & Notifications & Auth
   'cmdk.placeholder': 'Search Anix…',
   'cmdk.scope_all': 'All',

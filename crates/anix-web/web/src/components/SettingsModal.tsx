@@ -33,6 +33,7 @@ import { useI18n } from '../lib/i18n';
 import { playNotificationChime } from '../lib/notifySound';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import { LocaleSection } from './LocaleSection';
+import { ThemeSection, type ThemeController } from './ThemeSection';
 import {
   applyClusterBaselineToNode,
   deleteNodeAgentFile,
@@ -79,6 +80,7 @@ interface SettingsModalProps {
   onResetDisplayPrefs: () => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
+  themeController?: ThemeController;
   onClose: () => void;
   onOpenSecurity?: () => void;
   onConfigChanged?: (nodeId: string | null) => void;
@@ -95,9 +97,9 @@ const INPUT_STYLE: React.CSSProperties = {
   width: '100%',
   padding: '7px 10px',
   borderRadius: 8,
-  border: '0.5px solid var(--dsw-alias-border-l2)',
-  background: 'var(--dsw-alias-bg-base)',
-  color: 'var(--dsw-alias-label-primary)',
+  border: '0.5px solid var(--anix-alias-border-l2)',
+  background: 'var(--anix-alias-bg-base)',
+  color: 'var(--anix-alias-label-primary)',
   fontSize: 12.5,
   fontFamily: 'inherit',
   boxSizing: 'border-box',
@@ -106,8 +108,8 @@ const INPUT_STYLE: React.CSSProperties = {
 const CARD_STYLE: React.CSSProperties = {
   padding: '16px 18px',
   borderRadius: 12,
-  border: '0.5px solid var(--dsw-alias-border-l1)',
-  background: 'color-mix(in srgb, var(--dsw-alias-bg-layer-1) 55%, transparent)',
+  border: '0.5px solid var(--anix-alias-border-l1)',
+  background: 'color-mix(in srgb, var(--anix-alias-bg-layer-1) 55%, transparent)',
   display: 'flex',
   flexDirection: 'column',
   gap: 12,
@@ -162,6 +164,7 @@ export function SettingsModal({
   onResetDisplayPrefs,
   themePref,
   onChangeTheme,
+  themeController,
   onClose,
   onOpenSecurity,
   onConfigChanged,
@@ -979,6 +982,10 @@ export function SettingsModal({
                   </div>
                 </div>
 
+                {themeController && (
+                  <ThemeSection theme={themeController} onToast={onToast} />
+                )}
+
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
                     <span className="anix-disp-row-label">{t('settings.disp_font_size')}</span>
@@ -1522,7 +1529,7 @@ export function SettingsModal({
               </div>
             </div>
           ) : loading && !snap ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 24, color: 'var(--dsw-alias-label-secondary)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 24, color: 'var(--anix-alias-label-secondary)' }}>
               <Loader2 size={16} className="anix-spin" />
               {t('settings.loading_config', { node: targetLabel })}
             </div>
@@ -1530,8 +1537,8 @@ export function SettingsModal({
             <div
               style={{
                 ...CARD_STYLE,
-                borderColor: 'var(--dsw-alias-state-error-primary)',
-                color: 'var(--dsw-alias-state-error-primary)',
+                borderColor: 'var(--anix-alias-state-error-primary)',
+                color: 'var(--anix-alias-state-error-primary)',
               }}
             >
               <div style={{ fontWeight: 600 }}>{t('settings.load_failed')}</div>
@@ -1579,7 +1586,7 @@ export function SettingsModal({
                     </label>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       {snap.sync_state.applied_cluster_rev > 0 && (
-                        <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)' }}>
                           {t('settings.prov_applied_rev', { rev: snap.sync_state.applied_cluster_rev })}
                         </span>
                       )}
@@ -1611,13 +1618,13 @@ export function SettingsModal({
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
                         {t('settings.prov_list_title', { count: snap.providers.length })}
                       </div>
-                      <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)' }}>
                         {snap.config_path}
                       </span>
                     </div>
 
                     {snap.providers.length === 0 && !addingProvider && (
-                      <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)', padding: '6px 0' }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)', padding: '6px 0' }}>
                         {t('settings.prov_empty')}
                       </div>
                     )}
@@ -1630,8 +1637,8 @@ export function SettingsModal({
                           style={{
                             padding: '10px 12px',
                             borderRadius: 8,
-                            border: '1px solid var(--dsw-alias-border-l2)',
-                            background: 'var(--dsw-alias-bg-layer-1)',
+                            border: '1px solid var(--anix-alias-border-l2)',
+                            background: 'var(--anix-alias-bg-layer-1)',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'space-between',
@@ -1642,7 +1649,7 @@ export function SettingsModal({
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                               <span style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</span>
-                              <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'var(--ds-font-family-code)' }}>
+                              <span style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)', fontFamily: 'var(--anix-font-family-code)' }}>
                                 {p.bin}
                               </span>
                               {pinned && (
@@ -1651,8 +1658,8 @@ export function SettingsModal({
                                     fontSize: 10.5,
                                     padding: '1px 6px',
                                     borderRadius: 99,
-                                    background: 'var(--dsw-alias-state-warn-tertiary)',
-                                    color: 'var(--dsw-alias-state-warn-primary)',
+                                    background: 'var(--anix-alias-state-warn-tertiary)',
+                                    color: 'var(--anix-alias-state-warn-primary)',
                                     fontWeight: 600,
                                   }}
                                 >
@@ -1665,9 +1672,9 @@ export function SettingsModal({
                                     fontSize: 10.5,
                                     padding: '1px 6px',
                                     borderRadius: 99,
-                                    background: 'var(--dsw-alias-state-success-tertiary)',
-                                    color: 'var(--dsw-alias-state-success-primary)',
-                                    fontFamily: 'var(--ds-font-family-code)',
+                                    background: 'var(--anix-alias-state-success-tertiary)',
+                                    color: 'var(--anix-alias-state-success-primary)',
+                                    fontFamily: 'var(--anix-font-family-code)',
                                   }}
                                 >
                                   key {p.api_key_hint || 'set'}
@@ -1678,9 +1685,9 @@ export function SettingsModal({
                                     fontSize: 10.5,
                                     padding: '1px 6px',
                                     borderRadius: 99,
-                                    background: 'var(--dsw-alias-bg-layer-2)',
-                                    color: 'var(--dsw-alias-label-secondary)',
-                                    fontFamily: 'var(--ds-font-family-code)',
+                                    background: 'var(--anix-alias-bg-layer-2)',
+                                    color: 'var(--anix-alias-label-secondary)',
+                                    fontFamily: 'var(--anix-font-family-code)',
                                   }}
                                 >
                                   env:${p.api_key_env}
@@ -1691,15 +1698,15 @@ export function SettingsModal({
                                     fontSize: 10.5,
                                     padding: '1px 6px',
                                     borderRadius: 99,
-                                    background: 'var(--dsw-alias-state-warn-tertiary)',
-                                    color: 'var(--dsw-alias-state-warn-primary)',
+                                    background: 'var(--anix-alias-state-warn-tertiary)',
+                                    color: 'var(--anix-alias-state-warn-primary)',
                                   }}
                                 >
                                   {t('settings.prov_no_key')}
                                 </span>
                               )}
                             </div>
-                            <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginTop: 2 }}>
+                            <div style={{ fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)', marginTop: 2 }}>
                               {p.base_url || t('settings.prov_default_endpoint')}
                               {p.timeout_sec ? ` · ${p.timeout_sec}s` : ''}
                             </div>
@@ -1741,8 +1748,8 @@ export function SettingsModal({
                         style={{
                           padding: 12,
                           borderRadius: 8,
-                          border: '0.5px solid var(--dsw-alias-border-l2)',
-                          background: 'var(--dsw-alias-bg-layer-1)',
+                          border: '0.5px solid var(--anix-alias-border-l2)',
+                          background: 'var(--anix-alias-bg-layer-1)',
                           display: 'flex',
                           flexDirection: 'column',
                           gap: 9,
@@ -2009,7 +2016,7 @@ export function SettingsModal({
                   <div style={CARD_STYLE}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.anix_models_toml_title')}</div>
-                      <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)' }}>
                         {t('settings.anix_models_validated')}
                       </span>
                     </div>
@@ -2017,7 +2024,7 @@ export function SettingsModal({
                       style={{
                         ...INPUT_STYLE,
                         minHeight: 120,
-                        fontFamily: 'var(--ds-font-family-code)',
+                        fontFamily: 'var(--anix-font-family-code)',
                         fontSize: 12,
                         resize: 'vertical',
                       }}
@@ -2163,7 +2170,7 @@ export function SettingsModal({
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
                         <span>{t('settings.agent_status_bar')}</span>
                         <input
-                          style={{ ...INPUT_STYLE, fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}
+                          style={{ ...INPUT_STYLE, fontFamily: 'var(--anix-font-family-code)', fontSize: 11.5 }}
                           value={agentStatusBar}
                           onChange={(e) => setAgentStatusBar(e.target.value)}
                         />
@@ -2201,7 +2208,7 @@ export function SettingsModal({
                     </div>
 
                     {(snap.agents ?? []).length === 0 && !addingAgentFile && (
-                      <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)' }}>
                         {t('settings.agent_files_empty')}
                       </div>
                     )}
@@ -2214,8 +2221,8 @@ export function SettingsModal({
                           style={{
                             padding: '8px 10px',
                             borderRadius: 8,
-                            border: '1px solid var(--dsw-alias-border-l2)',
-                            background: 'var(--dsw-alias-bg-layer-1)',
+                            border: '1px solid var(--anix-alias-border-l2)',
+                            background: 'var(--anix-alias-bg-layer-1)',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'space-between',
@@ -2223,10 +2230,10 @@ export function SettingsModal({
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <span style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5, fontWeight: 600 }}>
+                            <span style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 12.5, fontWeight: 600 }}>
                               {f.name}
                             </span>
-                            <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' }}>
+                            <span style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
                               {f.bytes} B
                             </span>
                             {pinned && (
@@ -2235,8 +2242,8 @@ export function SettingsModal({
                                   fontSize: 10.5,
                                   padding: '1px 6px',
                                   borderRadius: 99,
-                                  background: 'var(--dsw-alias-state-warn-tertiary)',
-                                  color: 'var(--dsw-alias-state-warn-primary)',
+                                  background: 'var(--anix-alias-state-warn-tertiary)',
+                                  color: 'var(--anix-alias-state-warn-primary)',
                                   fontWeight: 600,
                                 }}
                               >
@@ -2279,15 +2286,15 @@ export function SettingsModal({
                         style={{
                           padding: 10,
                           borderRadius: 8,
-                          border: '0.5px solid var(--dsw-alias-border-l2)',
-                          background: 'var(--dsw-alias-bg-layer-1)',
+                          border: '0.5px solid var(--anix-alias-border-l2)',
+                          background: 'var(--anix-alias-bg-layer-1)',
                           display: 'flex',
                           flexDirection: 'column',
                           gap: 8,
                         }}
                       >
                         <input
-                          style={{ ...INPUT_STYLE, fontFamily: 'var(--ds-font-family-code)' }}
+                          style={{ ...INPUT_STYLE, fontFamily: 'var(--anix-font-family-code)' }}
                           value={afName}
                           disabled={!addingAgentFile}
                           onChange={(e) => setAfName(e.target.value)}
@@ -2297,7 +2304,7 @@ export function SettingsModal({
                           style={{
                             ...INPUT_STYLE,
                             minHeight: 140,
-                            fontFamily: 'var(--ds-font-family-code)',
+                            fontFamily: 'var(--anix-font-family-code)',
                             fontSize: 12,
                             resize: 'vertical',
                           }}
@@ -2341,7 +2348,7 @@ export function SettingsModal({
                         <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                           {t('settings.baseline_title')}
                         </div>
-                        <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        <div style={{ fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)' }}>
                           {snap.cluster_baseline
                             ? t('settings.baseline_rev_info', {
                                 rev: snap.cluster_baseline.rev,
@@ -2357,8 +2364,8 @@ export function SettingsModal({
                             fontSize: 11,
                             padding: '2px 8px',
                             borderRadius: 99,
-                            background: 'var(--dsw-alias-state-success-tertiary)',
-                            color: 'var(--dsw-alias-state-success-primary)',
+                            background: 'var(--anix-alias-state-success-tertiary)',
+                            color: 'var(--anix-alias-state-success-primary)',
                             fontWeight: 600,
                           }}
                         >
@@ -2372,13 +2379,13 @@ export function SettingsModal({
                         style={{
                           padding: '8px 10px',
                           borderRadius: 8,
-                          background: 'var(--dsw-alias-bg-layer-1)',
-                          border: '0.5px solid var(--dsw-alias-border-l2)',
+                          background: 'var(--anix-alias-bg-layer-1)',
+                          border: '0.5px solid var(--anix-alias-border-l2)',
                           fontSize: 12,
                           display: 'flex',
                           flexWrap: 'wrap',
                           gap: 12,
-                          color: 'var(--dsw-alias-label-secondary)',
+                          color: 'var(--anix-alias-label-secondary)',
                         }}
                       >
                         <span>
@@ -2427,7 +2434,7 @@ export function SettingsModal({
                         />
                         {t('settings.tab_agent')}
                       </label>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--dsw-alias-label-secondary)' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--anix-alias-label-secondary)' }}>
                         <input
                           type="checkbox"
                           checked={requireProviderTest}
@@ -2471,7 +2478,7 @@ export function SettingsModal({
                       })}
                     </div>
                     {(snap.snapshots ?? []).length === 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                      <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
                         {t('settings.rollback_empty')}
                       </div>
                     ) : (
@@ -2482,8 +2489,8 @@ export function SettingsModal({
                             style={{
                               padding: '7px 10px',
                               borderRadius: 7,
-                              background: 'var(--dsw-alias-bg-layer-1)',
-                              border: '0.5px solid var(--dsw-alias-border-l2)',
+                              background: 'var(--anix-alias-bg-layer-1)',
+                              border: '0.5px solid var(--anix-alias-border-l2)',
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'space-between',
@@ -2493,7 +2500,7 @@ export function SettingsModal({
                           >
                             <div style={{ minWidth: 0 }}>
                               <span style={{ fontWeight: 600 }}>{s.reason}</span>
-                              <span style={{ color: 'var(--dsw-alias-label-tertiary)', marginLeft: 8 }}>
+                              <span style={{ color: 'var(--anix-alias-label-tertiary)', marginLeft: 8 }}>
                                 {s.ts}
                               </span>
                             </div>
@@ -2539,7 +2546,7 @@ export function SettingsModal({
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                           <span>{t('settings.hive_labels')}</span>
                           <textarea
-                            style={{ ...INPUT_STYLE, minHeight: 54, fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}
+                            style={{ ...INPUT_STYLE, minHeight: 54, fontFamily: 'var(--anix-font-family-code)', fontSize: 11.5 }}
                             value={hiveLabelsText}
                             onChange={(e) => setHiveLabelsText(e.target.value)}
                           />
@@ -2591,11 +2598,11 @@ export function SettingsModal({
                   {snap.audit_recent.length > 0 && (
                     <div style={CARD_STYLE}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('settings.audit_title')}</div>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, fontFamily: 'var(--ds-font-family-code)' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, fontFamily: 'var(--anix-font-family-code)' }}>
                         {snap.audit_recent.slice(0, 8).map((a, idx) => (
-                          <div key={`${a.ts}-${idx}`} style={{ color: 'var(--dsw-alias-label-secondary)' }}>
-                            <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>{a.ts.slice(11, 19)}</span>{' '}
-                            <b>[{a.section}]</b> {a.summary} <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>({a.caller})</span>
+                          <div key={`${a.ts}-${idx}`} style={{ color: 'var(--anix-alias-label-secondary)' }}>
+                            <span style={{ color: 'var(--anix-alias-label-tertiary)' }}>{a.ts.slice(11, 19)}</span>{' '}
+                            <b>[{a.section}]</b> {a.summary} <span style={{ color: 'var(--anix-alias-label-tertiary)' }}>({a.caller})</span>
                           </div>
                         ))}
                       </div>

@@ -1606,7 +1606,7 @@ export function UsageDashboard({
                         x={heatmap.left + m.week * heatmap.step}
                         y="11"
                         fontSize="10"
-                        fill="var(--dsw-alias-label-tertiary)"
+                        fill="var(--anix-alias-label-tertiary)"
                       >
                         {m.label}
                       </text>
@@ -1621,7 +1621,7 @@ export function UsageDashboard({
                         x="0"
                         y={heatmap.top + Number(d) * heatmap.step + 9.5}
                         fontSize="9.5"
-                        fill="var(--dsw-alias-label-tertiary)"
+                        fill="var(--anix-alias-label-tertiary)"
                       >
                         {lbl}
                       </text>

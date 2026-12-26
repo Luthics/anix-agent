@@ -85,6 +85,8 @@ pub struct AppState {
     pub peer_guard: Arc<StdMutex<PeerMessageGuard>>,
     /// Generic lazy lifecycle manager for plugin local HTTP services (`/api/plugins/{id}/service/*`).
     pub plugin_services: Arc<PluginServiceManager>,
+    /// Live POSIX plugin -> Hive capability/label probe evaluator & publisher.
+    pub plugin_caps: Arc<crate::plugin_caps::PluginCapabilitySync>,
     /// Ref-counted cluster event aggregator (`GET /api/cluster/events` SSE).
     pub cluster_events: Arc<ClusterEventHub>,
 }
@@ -348,6 +350,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/acp/install", post(api_install_acp_profile))
         .route("/api/internal/shutdown", post(api_internal_shutdown))
         .route("/api/hive/status", get(api_hive_status))
+        .route("/api/hive/find", get(api_hive_find))
         .route("/api/hive/mesh", get(api_hive_mesh))
         .route("/api/hive/stream", get(api_hive_stream))
         .route("/api/cluster/events", get(api_cluster_events))
@@ -446,6 +449,13 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(api_delete_locale)
                 .layer(DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route("/api/themes", get(api_list_themes))
+        .route(
+            "/api/themes/{id}",
+            put(api_put_theme)
+                .delete(api_delete_theme)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/store/namespaces", get(api_store_list_namespaces))
         .route("/api/store/policy", put(api_store_update_policy))
         .route("/api/store/sync", post(api_store_sync_now))
@@ -462,6 +472,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/plugins", get(api_list_plugins))
         .route("/api/plugins/{id}/reload", post(api_reload_plugin))
+        .route("/api/plugins/{id}/events", post(api_post_plugin_events))
         .route(
             "/api/plugins/{id}/permissions",
             get(api_get_plugin_permissions).put(api_put_plugin_permissions),
@@ -689,6 +700,7 @@ mod store;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod themes;
 mod wakeup;
 mod workflows;
 
@@ -710,6 +722,7 @@ use remote_transport::*;
 use sessions::*;
 use store::*;
 use tasks::*;
+use themes::*;
 use wakeup::*;
 use workflows::*;
 

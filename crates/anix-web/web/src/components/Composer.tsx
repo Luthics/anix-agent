@@ -140,7 +140,7 @@ function ContextRingSvg({ pct }: { pct: number }) {
         cy="7"
         r={r}
         fill="none"
-        stroke="var(--dsw-alias-border-l3)"
+        stroke="var(--anix-alias-border-l3)"
         strokeWidth="1.8"
       />
       <circle
@@ -150,8 +150,8 @@ function ContextRingSvg({ pct }: { pct: number }) {
         fill="none"
         stroke={
           clamped >= 85
-            ? 'var(--dsw-alias-state-warn-primary)'
-            : 'var(--dsw-alias-label-tertiary)'
+            ? 'var(--anix-alias-state-warn-primary)'
+            : 'var(--anix-alias-label-tertiary)'
         }
         strokeWidth="1.8"
         strokeLinecap="round"
@@ -1225,7 +1225,7 @@ export function Composer({
                                   <CornerDownRight size={13} />
                                   <span>{t('composer.steer_now_long')}</span>
                                 </span>
-                                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                                <span style={{ fontSize: 11, color: 'var(--anix-alias-label-caption)' }}>
                                 ⌥M
                               </span>
                             </button>
@@ -1289,7 +1289,7 @@ export function Composer({
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                   <span className="anix-hive-dot ok" />
                   <span>{t('common.this_computer')}</span>
-                  <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                  <span style={{ fontSize: 11, color: 'var(--anix-alias-label-caption)' }}>
                     {localGw?.id || host?.hostname || 'local'}
                   </span>
                 </span>
@@ -1337,7 +1337,7 @@ export function Composer({
                           gw.ewma_latency_ms > 0 &&
                           (gw.successes > 0 || Math.abs(gw.ewma_latency_ms - 500) > 0.5) &&
                           gw.online && (
-                            <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                            <span style={{ fontSize: 11, color: 'var(--anix-alias-label-caption)' }}>
                               {Math.round(gw.ewma_latency_ms)}ms
                             </span>
                           )}
@@ -1352,7 +1352,7 @@ export function Composer({
                   style={{
                     padding: '6px 10px',
                     fontSize: 11.5,
-                    color: 'var(--dsw-alias-label-caption)',
+                    color: 'var(--anix-alias-label-caption)',
                   }}
                 >
                   {t('composer.no_other_devices')}
@@ -1414,7 +1414,7 @@ export function Composer({
                 <input
                   type="text"
                   className="anix-search-input"
-                  style={{ paddingLeft: 9, fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}
+                  style={{ paddingLeft: 9, fontFamily: 'var(--anix-font-family-code)', fontSize: 12 }}
                   placeholder="/path/to/workspace"
                   autoFocus
                   value={customDir}
@@ -1450,8 +1450,8 @@ export function Composer({
                           <span
                             style={{
                               fontSize: 10.5,
-                              color: 'var(--dsw-alias-label-caption)',
-                              fontFamily: 'var(--ds-font-family-code)',
+                              color: 'var(--anix-alias-label-caption)',
+                              fontFamily: 'var(--anix-font-family-code)',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
@@ -1550,14 +1550,14 @@ export function Composer({
                         style={{
                           flexShrink: 0,
                           color: selected
-                            ? 'var(--dsw-alias-state-business-primary)'
-                            : 'var(--dsw-alias-label-tertiary)',
+                            ? 'var(--anix-alias-state-business-primary)'
+                            : 'var(--anix-alias-label-tertiary)',
                         }}
                       />
                     ) : cand.kind === 'file' ? (
                       <FileText
                         size={14}
-                        style={{ flexShrink: 0, color: 'var(--dsw-alias-label-tertiary)' }}
+                        style={{ flexShrink: 0, color: 'var(--anix-alias-label-tertiary)' }}
                       />
                     ) : (
                       <Terminal
@@ -1565,8 +1565,8 @@ export function Composer({
                         style={{
                           flexShrink: 0,
                           color: selected
-                            ? 'var(--dsw-alias-state-business-primary)'
-                            : 'var(--dsw-alias-label-tertiary)',
+                            ? 'var(--anix-alias-state-business-primary)'
+                            : 'var(--anix-alias-label-tertiary)',
                         }}
                       />
                     )}
@@ -1823,7 +1823,7 @@ export function Composer({
                   >
                     <Shield size={13} style={{ flexShrink: 0 }} />
                     <span className="anix-ghost-trigger-label">{triggerLabel}</span>
-                    <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--dsw-alias-label-caption)' }} />
+                    <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--anix-alias-label-caption)' }} />
                   </button>
                   {openMenu === 'policy' && (
                     <div
@@ -1871,7 +1871,7 @@ export function Composer({
                                           style={{
                                             fontSize: 11,
                                             lineHeight: 1.35,
-                                            color: 'var(--dsw-alias-label-tertiary)',
+                                            color: 'var(--anix-alias-label-tertiary)',
                                             whiteSpace: 'normal',
                                           }}
                                         >
@@ -1932,7 +1932,7 @@ export function Composer({
                   <span className="anix-ghost-trigger-label">
                     {currentEffort.toLowerCase() === 'persistent' ? `∞ ${currentEffort}` : currentEffort}
                   </span>
-                  <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--dsw-alias-label-caption)' }} />
+                  <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--anix-alias-label-caption)' }} />
                 </button>
                 {openMenu === 'effort' && (
                   <div className="anix-menu-surface" style={{ minWidth: 140 }}>
@@ -1979,12 +1979,12 @@ export function Composer({
                   <Loader2
                     size={12}
                     className="anix-spin"
-                    style={{ color: 'var(--dsw-alias-state-business-primary)' }}
+                    style={{ color: 'var(--anix-alias-state-business-primary)' }}
                   />
                 )}
                 <span className="anix-ghost-trigger-label">{currentModelDisplay}</span>
                 {snapshot && !isBootingAcp && (
-                  <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                  <ChevronDown size={12} style={{ color: 'var(--anix-alias-label-caption)' }} />
                 )}
               </button>
               {openMenu === 'model' && snapshot && (() => {
@@ -2074,7 +2074,7 @@ export function Composer({
                                     overflow: 'hidden',
                                     textOverflow: 'ellipsis',
                                     whiteSpace: 'nowrap',
-                                    fontFamily: 'var(--ds-font-family-code)',
+                                    fontFamily: 'var(--anix-font-family-code)',
                                     fontSize: 12,
                                   }}
                                   title={opt?.group ? `${displayLabel} · ${opt.group}` : displayLabel}
@@ -2083,12 +2083,12 @@ export function Composer({
                                 </span>
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                                   {opt?.group && (
-                                    <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                    <span style={{ fontSize: 10.5, color: 'var(--anix-alias-label-caption)' }}>
                                       {opt.group}
                                     </span>
                                   )}
                                   {rememberedEffort && (
-                                    <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                    <span style={{ fontSize: 10.5, color: 'var(--anix-alias-label-caption)' }}>
                                       {rememberedEffort}
                                     </span>
                                   )}
@@ -2120,7 +2120,7 @@ export function Composer({
                                 overflow: 'hidden',
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap',
-                                fontFamily: 'var(--ds-font-family-code)',
+                                fontFamily: 'var(--anix-font-family-code)',
                                 fontSize: 12,
                               }}
                               title={opt?.group ? `${displayLabel} · ${opt.group}` : displayLabel}
@@ -2129,12 +2129,12 @@ export function Composer({
                             </span>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                               {opt?.group && (
-                                <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                <span style={{ fontSize: 10.5, color: 'var(--anix-alias-label-caption)' }}>
                                   {opt.group}
                                 </span>
                               )}
                               {rememberedEffort && (
-                                <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                <span style={{ fontSize: 10.5, color: 'var(--anix-alias-label-caption)' }}>
                                   {rememberedEffort}
                                 </span>
                               )}
@@ -2154,13 +2154,13 @@ export function Composer({
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
-                              fontFamily: 'var(--ds-font-family-code)',
+                              fontFamily: 'var(--anix-font-family-code)',
                               fontSize: 12,
                             }}
                           >
                             Use “{typedQuery}”
                           </span>
-                          <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)', flexShrink: 0 }}>
+                          <span style={{ fontSize: 10.5, color: 'var(--anix-alias-label-caption)', flexShrink: 0 }}>
                             Enter
                           </span>
                         </button>
@@ -2170,7 +2170,7 @@ export function Composer({
                           style={{
                             padding: '10px 10px 8px',
                             fontSize: 12,
-                            color: 'var(--dsw-alias-label-tertiary)',
+                            color: 'var(--anix-alias-label-tertiary)',
                             display: 'flex',
                             flexDirection: 'column',
                             gap: 8,
@@ -2408,13 +2408,13 @@ export function Composer({
                     <>
                       <div className="anix-ctx-bar">
                         {[
-                          ['var(--dsw-alias-chart-system)', ctxBreakdown.system_tokens],
+                          ['var(--anix-alias-chart-system)', ctxBreakdown.system_tokens],
                           [
-                            'var(--dsw-alias-chart-messages)',
+                            'var(--anix-alias-chart-messages)',
                             ctxBreakdown.user_tokens + ctxBreakdown.assistant_tokens,
                           ],
                           [
-                            'var(--dsw-alias-chart-tools)',
+                            'var(--anix-alias-chart-tools)',
                             ctxBreakdown.tool_call_tokens + ctxBreakdown.tool_output_tokens,
                           ],
                         ].map(([color, val], i) => {
@@ -2433,7 +2433,7 @@ export function Composer({
                         <span>
                           <span
                             className="anix-ctx-swatch"
-                            style={{ background: 'var(--dsw-alias-chart-system)' }}
+                            style={{ background: 'var(--anix-alias-chart-system)' }}
                           />
                           System
                         </span>
@@ -2443,7 +2443,7 @@ export function Composer({
                         <span>
                           <span
                             className="anix-ctx-swatch"
-                            style={{ background: 'var(--dsw-alias-chart-messages)' }}
+                            style={{ background: 'var(--anix-alias-chart-messages)' }}
                           />
                           Messages
                         </span>
@@ -2455,7 +2455,7 @@ export function Composer({
                         <span>
                           <span
                             className="anix-ctx-swatch"
-                            style={{ background: 'var(--dsw-alias-chart-tools)' }}
+                            style={{ background: 'var(--anix-alias-chart-tools)' }}
                           />
                           Tools
                         </span>
@@ -2473,8 +2473,8 @@ export function Composer({
                           width: `${Math.min(100, (ctxTokens / ctxMax) * 100)}%`,
                           background:
                             ctxPct >= 85
-                              ? 'var(--dsw-alias-state-warn-primary)'
-                              : 'var(--dsw-alias-chart-messages)',
+                              ? 'var(--anix-alias-state-warn-primary)'
+                              : 'var(--anix-alias-chart-messages)',
                           minWidth: ctxTokens > 0 ? 3 : 0,
                         }}
                       />
@@ -2495,7 +2495,7 @@ export function Composer({
                         }}
                       >
                         <span>Compact context</span>
-                        <span style={{ color: 'var(--dsw-alias-label-caption)', fontSize: 11 }}>
+                        <span style={{ color: 'var(--anix-alias-label-caption)', fontSize: 11 }}>
                           /compact
                         </span>
                       </button>

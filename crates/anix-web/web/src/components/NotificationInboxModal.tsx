@@ -56,7 +56,7 @@ export function NotificationInboxModal({
                   fontSize: 11,
                   padding: '1px 7px',
                   borderRadius: 999,
-                  background: 'var(--dsw-alias-state-error-primary)',
+                  background: 'var(--anix-alias-state-error-primary)',
                   color: '#fff',
                   fontWeight: 600,
                 }}
@@ -97,11 +97,11 @@ export function NotificationInboxModal({
             style={{
               margin: 0,
               fontSize: 12,
-              color: 'var(--dsw-alias-label-tertiary)',
+              color: 'var(--anix-alias-label-tertiary)',
               lineHeight: 1.45,
             }}
           >
-            Passive inbox for <code style={{ fontFamily: 'var(--ds-font-family-code)' }}>cap://notify</code>{' '}
+            Passive inbox for <code style={{ fontFamily: 'var(--anix-font-family-code)' }}>cap://notify</code>{' '}
             reports. Sender identity is cryptographically verified via APQT/1; reports never execute
             automatically until you explicitly hand one to a dev agent.
           </p>
@@ -112,7 +112,7 @@ export function NotificationInboxModal({
                 padding: '28px 12px',
                 textAlign: 'center',
                 fontSize: 13,
-                color: 'var(--dsw-alias-label-tertiary)',
+                color: 'var(--anix-alias-label-tertiary)',
               }}
             >
               No notifications yet.
@@ -126,10 +126,10 @@ export function NotificationInboxModal({
                   style={{
                     padding: '11px 12px',
                     borderRadius: 10,
-                    border: '1px solid var(--dsw-alias-border-primary)',
+                    border: '1px solid var(--anix-alias-border-primary)',
                     background: rec.read
                       ? 'transparent'
-                      : 'var(--dsw-alias-bg-secondary)',
+                      : 'var(--anix-alias-bg-secondary)',
                     opacity: rec.read ? 0.78 : 1,
                     display: 'flex',
                     flexDirection: 'column',
@@ -149,11 +149,11 @@ export function NotificationInboxModal({
                       <span style={{ fontWeight: 600, fontSize: 13 }}>{rec.title}</span>
                       <span
                         style={{
-                          fontFamily: 'var(--ds-font-family-code)',
+                          fontFamily: 'var(--anix-font-family-code)',
                           fontSize: 11,
                           padding: '1px 6px',
                           borderRadius: 6,
-                          background: 'var(--dsw-alias-bg-tertiary)',
+                          background: 'var(--anix-alias-bg-tertiary)',
                         }}
                       >
                         from:{rec.from_node}
@@ -177,7 +177,7 @@ export function NotificationInboxModal({
                         </span>
                       )}
                     </div>
-                    <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' }}>
+                    <span style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
                       {formatTime(rec.created_at_ms)}
                     </span>
                   </div>
@@ -188,10 +188,10 @@ export function NotificationInboxModal({
                         margin: 0,
                         whiteSpace: 'pre-wrap',
                         wordBreak: 'break-word',
-                        fontFamily: 'var(--ds-font-family-code)',
+                        fontFamily: 'var(--anix-font-family-code)',
                         fontSize: 12,
                         lineHeight: 1.45,
-                        color: 'var(--dsw-alias-label-secondary)',
+                        color: 'var(--anix-alias-label-secondary)',
                       }}
                     >
                       {rec.body}

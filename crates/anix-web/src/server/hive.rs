@@ -217,6 +217,42 @@ pub(super) async fn api_hive_status(
     hive_status_response(state.hive.as_ref())
 }
 
+pub(super) async fn api_hive_find(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let raw_query = uri.query().unwrap_or("");
+    let (query, token, refresh) = match anix_hive::parse_find_query_string(raw_query) {
+        Ok(parsed) => parsed,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    if let Err(resp) = check_auth(&state, &headers, token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Hive Mesh is not active on this host",
+        );
+    };
+    if refresh && !is_remote_hive_caller(&headers) {
+        let caps = Arc::clone(&state.plugin_caps);
+        let _ = tokio::task::spawn_blocking(move || caps.evaluate_now(true)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let topo = hive.mesh_shared.topology_snapshot();
+    let matches = anix_hive::find_in_topology(&topo, &query);
+    Json(serde_json::json!({
+        "ok": true,
+        "node_id": topo.node_id,
+        "query": query,
+        "count": matches.len(),
+        "matches": matches,
+    }))
+    .into_response()
+}
+
 pub(super) async fn api_hive_send(
     State(state): State<AppState>,
     headers: HeaderMap,

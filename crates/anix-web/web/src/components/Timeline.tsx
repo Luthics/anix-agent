@@ -227,7 +227,7 @@ const TurnSummaryRow = memo(function TurnSummaryRow({
           <span>{stepLabel}</span>
           {row.durationMs > 0 && <span>{fmtDuration(row.durationMs)}</span>}
           {row.failedCount > 0 && (
-            <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
+            <span style={{ color: 'var(--anix-alias-state-error-primary)' }}>
               {row.failedCount} failed
             </span>
           )}
@@ -271,7 +271,7 @@ const ProcessGroupRow = memo(function ProcessGroupRow({
               <Loader2
                 size={14}
                 className="anix-spin"
-                style={{ color: 'var(--dsw-alias-state-business-primary)' }}
+                style={{ color: 'var(--anix-alias-state-business-primary)' }}
               />
             ) : (
               <ProcessCategoryIcon category={row.category} />
@@ -297,12 +297,12 @@ const ProcessGroupRow = memo(function ProcessGroupRow({
 
         <span className="anix-disclosure-meta">
           {row.waiting && (
-            <span style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>waiting for input</span>
+            <span style={{ color: 'var(--anix-alias-state-warn-primary)' }}>waiting for input</span>
           )}
           {row.toolCount > 1 && <span>{row.toolCount} steps</span>}
           {!row.running && row.durationMs > 0 && <span>{fmtDuration(row.durationMs)}</span>}
           {row.failedCount > 0 && (
-            <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
+            <span style={{ color: 'var(--anix-alias-state-error-primary)' }}>
               {row.failedCount} failed
             </span>
           )}
@@ -381,7 +381,7 @@ const ReasoningRow = memo(function ReasoningRow({
               <Loader2
                 size={14}
                 className="anix-spin"
-                style={{ color: 'var(--dsw-alias-state-business-primary)' }}
+                style={{ color: 'var(--anix-alias-state-business-primary)' }}
               />
             ) : (
               <Lightbulb size={14} />
@@ -414,7 +414,7 @@ const ReasoningRow = memo(function ReasoningRow({
                 gap: 6,
                 marginTop: 8,
                 fontSize: 12,
-                color: 'var(--dsw-alias-label-tertiary)',
+                color: 'var(--anix-alias-label-tertiary)',
               }}
             >
               <Loader2 size={12} className="anix-spin" />
@@ -631,7 +631,7 @@ const ToolCallRow = memo(function ToolCallRow({
               <Loader2
                 size={14}
                 className="anix-spin"
-                style={{ color: 'var(--dsw-alias-state-business-primary)' }}
+                style={{ color: 'var(--anix-alias-state-business-primary)' }}
               />
             ) : (
               <ProcessCategoryIcon category={toolCategory} size={14} />
@@ -673,13 +673,13 @@ const ToolCallRow = memo(function ToolCallRow({
             <span className="anix-tool-inline-flag accent">{shellDetail.background_label}</span>
           )}
           {item.waiting && (
-            <span style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>
+            <span style={{ color: 'var(--anix-alias-state-warn-primary)' }}>
               waiting for input
             </span>
           )}
           {item.duration_ms != null && <span>{fmtDuration(item.duration_ms)}</span>}
           {failed && (
-            <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
+            <span style={{ color: 'var(--anix-alias-state-error-primary)' }}>
               exit {item.exit_code}
             </span>
           )}
@@ -809,7 +809,7 @@ const ToolCallRow = memo(function ToolCallRow({
                 alignItems: 'center',
                 gap: 6,
                 fontSize: 12,
-                color: 'var(--dsw-alias-label-tertiary)',
+                color: 'var(--anix-alias-label-tertiary)',
               }}
             >
               <Loader2 size={12} className="anix-spin" />

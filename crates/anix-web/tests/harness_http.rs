@@ -116,6 +116,13 @@ impl IsolatedHarness {
             delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
             peer_guard: Arc::new(StdMutex::new(anix_web::server::PeerMessageGuard::default())),
             plugin_services: Arc::new(anix_web::server::PluginServiceManager::new()),
+            plugin_caps: Arc::new(anix_web::plugin_caps::PluginCapabilitySync::new(
+                self.engine.plugins_dir(),
+                self.engine.plugin_permissions_path(),
+                self.engine.peer_store_dir(),
+                None,
+                None,
+            )),
             cluster_events: Arc::new(anix_web::server::ClusterEventHub::new()),
         }
     }
@@ -218,6 +225,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/host", Method::GET, true),
     ("/api/internal/shutdown", Method::POST, true),
     ("/api/hive/status", Method::GET, true),
+    ("/api/hive/find", Method::GET, true),
     ("/api/hive/mesh", Method::GET, true),
     ("/api/hive/stream", Method::GET, true),
     ("/api/cluster/events", Method::GET, true),
@@ -265,6 +273,9 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/locales/{code}", Method::GET, true),
     ("/api/locales/{code}", Method::PUT, false),
     ("/api/locales/{code}", Method::DELETE, true),
+    ("/api/themes", Method::GET, true),
+    ("/api/themes/{id}", Method::PUT, false),
+    ("/api/themes/{id}", Method::DELETE, true),
     ("/api/store/namespaces", Method::GET, true),
     ("/api/store/policy", Method::PUT, false),
     ("/api/store/sync", Method::POST, false),
@@ -276,6 +287,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/store/peer/merge", Method::POST, false),
     ("/api/plugins", Method::GET, true),
     ("/api/plugins/{id}/reload", Method::POST, true),
+    ("/api/plugins/{id}/events", Method::POST, false),
     ("/api/plugins/{id}/permissions", Method::GET, true),
     ("/api/plugins/{id}/permissions", Method::PUT, false),
     ("/api/plugins/{id}/service", Method::GET, true),
@@ -2678,4 +2690,342 @@ async fn runtime_cluster_and_session_tasks_enforce_scoped_kill_boundary() {
             "PID {forbidden_pid} must be rejected by scoped kill"
         );
     }
+}
+
+#[tokio::test]
+async fn hive_find_endpoint_enforces_auth_validates_query_and_discovers_plugin_capabilities() {
+    let harness = IsolatedHarness::new();
+
+    // 1. Auth gate: unauthenticated caller on auth_required=true must get 401.
+    let auth_app = build_router(harness.state(true, false));
+    let unauth = auth_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/hive/find?cap=update.source")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Malformed label selector returns 400 Bad Request even before Hive lookup.
+    let local_app = build_router(harness.state(false, true));
+    let bad_q = local_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/hive/find?label=missing_equals")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_q.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Real embedded HiveGateway + installed capability plugin end-to-end discovery.
+    let inbox_dir = harness.root.join("hive-inbox");
+    let mut gw = anix_hive::HiveGateway::open(anix_hive::DaemonConfig {
+        node_id: "mirror-node".into(),
+        inbox_dir: inbox_dir.clone(),
+        labels: std::collections::BTreeMap::from([("region".into(), "tokyo".into())]),
+        ..Default::default()
+    })
+    .unwrap();
+    let mesh_shared = gw.mesh_shared().unwrap();
+
+    let plugin_dir = harness.engine.plugins_dir().join("update-source");
+    fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+    fs::write(plugin_dir.join("bin/svc"), "#!/bin/sh\n").unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        r#"{
+          "id": "update-source",
+          "name": "Update Source",
+          "permissions": [
+            { "scope": "serve", "label": "Serve releases", "access": "read" }
+          ],
+          "service": { "bin": "bin/svc", "default_scopes": ["serve"] },
+          "provides": {
+            "capabilities": ["update.source"],
+            "labels": { "mirror": "github" },
+            "required_scope": "serve"
+          }
+        }"#,
+    )
+    .unwrap();
+
+    let plugin_caps = Arc::new(anix_web::plugin_caps::PluginCapabilitySync::new(
+        harness.engine.plugins_dir(),
+        harness.engine.plugin_permissions_path(),
+        harness.engine.peer_store_dir(),
+        None,
+        Some(Arc::clone(&mesh_shared)),
+    ));
+    plugin_caps.evaluate_now(true);
+    gw.step_once();
+
+    let mut state = harness.state(false, true);
+    state.hive = Some(anix_web::server::HiveWebState {
+        mesh_shared,
+        gateway_inbox: inbox_dir,
+        reconcile_tx: None,
+    });
+    state.plugin_caps = plugin_caps;
+    let app = build_router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/hive/find?cap=update.source&label=region=tokyo&label=mirror=github")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["matches"][0]["node_id"], "mirror-node");
+    assert_eq!(body["matches"][0]["plugin_id"], "update-source");
+    assert_eq!(body["matches"][0]["provider_kind"], "service");
+    assert_eq!(
+        body["matches"][0]["service_path"],
+        "/api/plugins/update-source/service"
+    );
+
+    // `/api/plugins` exposes both declared `provides` and live `provides_status`.
+    let plist = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/plugins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plist.status(), StatusCode::OK);
+    let pbytes = plist.into_body().collect().await.unwrap().to_bytes();
+    let pjson: serde_json::Value = serde_json::from_slice(&pbytes).unwrap();
+    assert_eq!(pjson["plugins"][0]["provides_status"]["healthy"], true);
+    assert_eq!(
+        pjson["plugins"][0]["provides_status"]["advertised_capabilities"][0],
+        "update.source"
+    );
+}
+
+#[tokio::test]
+async fn plugin_host_v2_multi_menu_and_events_badges_work_end_to_end() {
+    let harness = IsolatedHarness::new();
+    let plugin_dir = harness.engine.plugins_dir().join("eidren");
+    fs::create_dir_all(plugin_dir.join("ui")).unwrap();
+    fs::write(plugin_dir.join("ui/index.html"), "<h1>Eidren</h1>").unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        r#"{
+          "id": "eidren",
+          "name": "Eidren Suite",
+          "menus": [
+            { "id": "im", "label": "Team IM", "icon": "message-square", "entry": "ui/index.html", "route": "im", "default_pinned": true },
+            { "id": "tickets", "label": "Tickets", "icon": "kanban", "entry": "ui/index.html", "route": "tickets", "default_pinned": true }
+          ],
+          "status": { "path": "/eidren-api/status", "interval_secs": 20 }
+        }"#,
+    )
+    .unwrap();
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. `POST /api/plugins/eidren/events` rejects remote Hive callers, accepts local callers,
+    //    and persists active sidebar badges into `/api/plugins`.
+    let remote_forged = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/eidren/events")
+                .header("x-anix-verified-caller", "peer-evil")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"badges":{"im":{"count":9}}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote_forged.status(), StatusCode::FORBIDDEN);
+
+    let ev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/eidren/events")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"badges":{"im":{"count":3,"tone":"danger"},"tickets":{"count":0,"dot":false}},"notify":{"title":"Alice @you","menu_id":"im","subpath":"ch-509"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), StatusCode::OK);
+
+    let list_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/plugins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let p0 = &list_json["plugins"][0];
+    assert_eq!(p0["has_ui"], true);
+    assert_eq!(p0["menus"].as_array().unwrap().len(), 2);
+    assert_eq!(p0["status"]["path"], "/eidren-api/status");
+    assert_eq!(p0["badges"]["im"]["count"], 3);
+    assert_eq!(p0["badges"]["im"]["tone"], "danger");
+    assert!(p0["badges"].get("tickets").is_none());
+}
+
+#[tokio::test]
+async fn themes_api_aggregates_plugin_and_user_themes_and_blocks_css_injection() {
+    let harness = IsolatedHarness::new();
+    let plugin_dir = harness.engine.plugins_dir().join("tokyo-theme");
+    fs::create_dir_all(plugin_dir.join("themes")).unwrap();
+    fs::write(
+        plugin_dir.join("themes/tokyo-night.json"),
+        r##"{"label":"Tokyo Night","base":"dark","tokens":{"bg":"#1a1b26","surface":"#1f2335","text":"#c0caf5","accent":"#7aa2f7"}}"##,
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        r#"{
+          "id": "tokyo-theme",
+          "name": "Tokyo Theme",
+          "themes": [
+            { "id": "tokyo-night", "label": "Tokyo Night", "base": "dark", "file": "themes/tokyo-night.json" }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. Rejects CSS injection payload.
+    let bad_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/themes/evil")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"label":"Evil","base":"dark","tokens":{"bg":"url(https://evil.example/x)"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_put.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Accepts valid user light theme.
+    let ok_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/themes/paper-light")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r##"{"label":"Paper Light","base":"light","tokens":{"bg":"#fbfaf7","surface":"#ffffff","text":"#1f2328","accent":"#2563eb"}}"##,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_put.status(), StatusCode::OK);
+
+    // 3. `GET /api/themes` returns both plugin theme and user theme.
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/themes")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let themes = list_json["themes"].as_array().unwrap();
+    assert_eq!(themes.len(), 2);
+    assert_eq!(themes[0]["id"], "plugin:tokyo-theme:tokyo-night");
+    assert_eq!(themes[0]["removable"], false);
+    assert_eq!(themes[1]["id"], "user:paper-light");
+    assert_eq!(themes[1]["removable"], true);
+
+    // 4. Accepts adaptive `base: "both"` and mode-agnostic `base: "common"` themes.
+    let both_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/themes/eidren-brand")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r##"{"label":"Eidren Brand","base":"both","common":{"radius-md":"10px"},"dark":{"bg":"#101114","accent":"#6366f1"},"light":{"bg":"#ffffff","accent":"#4f46e5"}}"##,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(both_put.status(), StatusCode::OK);
+    let both_json: serde_json::Value =
+        serde_json::from_slice(&both_put.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(both_json["theme"]["base"], "both");
+    assert_eq!(both_json["theme"]["tokens"]["radius-md"], "10px");
+    assert_eq!(both_json["theme"]["dark_tokens"]["bg"], "#101114");
+    assert_eq!(both_json["theme"]["light_tokens"]["bg"], "#ffffff");
+
+    let common_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/themes/indigo-accent")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r##"{"label":"Indigo Accent","base":"common","tokens":{"accent":"#6366f1","radius-md":"14px"}}"##,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(common_put.status(), StatusCode::OK);
+
+    // 5. `DELETE /api/themes/paper-light` removes user theme cleanly.
+    let del_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/themes/paper-light")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
 }

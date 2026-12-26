@@ -647,7 +647,7 @@ function NewSessionModalInner({
             <div className="anix-ns-section">
               <div className="anix-ns-label-row">
                 <label className="anix-ns-label">{t('new_session.target_node')}</label>
-                {hostLoading && <Loader2 size={12} className="anix-spin" style={{ color: 'var(--dsw-alias-label-tertiary)' }} />}
+                {hostLoading && <Loader2 size={12} className="anix-spin" style={{ color: 'var(--anix-alias-label-tertiary)' }} />}
               </div>
               <div className="anix-ns-nodes" role="radiogroup" aria-label={t('new_session.target_node')}>
                 {workbenchNodes.map((gw) => {

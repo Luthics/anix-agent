@@ -47,7 +47,24 @@ describe('parseAppRoute & formatAppRoute', () => {
       view: 'tasks',
       tasksNodeId: 'luthics-yii',
     });
-    expect(parseAppRoute('/p/tech-tree')).toEqual({ view: 'plugin', pluginId: 'tech-tree' });
+    expect(parseAppRoute('/p/tech-tree')).toEqual({
+      view: 'plugin',
+      pluginId: 'tech-tree',
+      menuId: null,
+      subpath: null,
+    });
+    expect(parseAppRoute('/p/eidren/im')).toEqual({
+      view: 'plugin',
+      pluginId: 'eidren',
+      menuId: 'im',
+      subpath: null,
+    });
+    expect(parseAppRoute('/p/eidren/tickets/T-42/comments')).toEqual({
+      view: 'plugin',
+      pluginId: 'eidren',
+      menuId: 'tickets',
+      subpath: 'T-42/comments',
+    });
     expect(parseAppRoute('/iot/esp32-s3-desk')).toEqual({
       view: 'iot',
       lightNodeId: 'esp32-s3-desk',
@@ -64,7 +81,9 @@ describe('parseAppRoute & formatAppRoute', () => {
       { view: 'hive', selectedHiveNodeId: 'cdn-01' },
       { view: 'usage', usageNodeId: null },
       { view: 'usage', usageNodeId: 'luthics-yii' },
-      { view: 'plugin', pluginId: 'tech-tree' },
+      { view: 'plugin', pluginId: 'tech-tree', menuId: null, subpath: null },
+      { view: 'plugin', pluginId: 'eidren', menuId: 'im', subpath: null },
+      { view: 'plugin', pluginId: 'eidren', menuId: 'tickets', subpath: 'T-42/review' },
       { view: 'workflows', workflowRunId: null },
       { view: 'workflows', workflowRunId: 'wfr-abc123' },
       { view: 'tasks', tasksNodeId: null },

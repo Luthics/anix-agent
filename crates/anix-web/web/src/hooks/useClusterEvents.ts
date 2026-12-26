@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { buildClusterEventsUrl, type NotificationRecordDto } from '../api';
-import type { SessionListItem } from '../types';
+import type { PluginBadgeDto, PluginNotifyDto, SessionListItem } from '../types';
 
 export type ClusterEventsStatus = 'connecting' | 'live' | 'reconnecting' | 'unsupported';
 
@@ -11,6 +11,7 @@ interface ClusterInitEvent {
   notifications?: NotificationRecordDto[];
   unread_notifications?: number;
   plugins_rev?: number;
+  plugin_badges?: Record<string, Record<string, PluginBadgeDto>>;
 }
 
 interface NodeSessionsEvent {
@@ -35,12 +36,20 @@ interface PluginsChangedEvent {
   rev: number;
 }
 
+interface PluginEventFrame {
+  type: 'plugin_event';
+  plugin_id: string;
+  badges?: Record<string, PluginBadgeDto>;
+  notify?: PluginNotifyDto | null;
+}
+
 type ClusterEventFrame =
   | ClusterInitEvent
   | NodeSessionsEvent
   | NodeOfflineEvent
   | NotificationsEvent
-  | PluginsChangedEvent;
+  | PluginsChangedEvent
+  | PluginEventFrame;
 
 /**
  * Persistent SSE subscription to local `GET /api/cluster/events`.
@@ -56,6 +65,15 @@ export function useClusterEvents(enabled = true) {
   const [notifications, setNotifications] = useState<NotificationRecordDto[] | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState<number>(0);
   const [pluginsRev, setPluginsRev] = useState<number>(0);
+  const [pluginBadges, setPluginBadges] = useState<
+    Record<string, Record<string, PluginBadgeDto>>
+  >({});
+  const [lastPluginNotify, setLastPluginNotify] = useState<{
+    seq: number;
+    pluginId: string;
+    notify: PluginNotifyDto;
+  } | null>(null);
+  const notifySeqRef = useRef(0);
   const hasEverOpenedRef = useRef(false);
 
   useEffect(() => {
@@ -108,6 +126,9 @@ export function useClusterEvents(enabled = true) {
             if (typeof parsed.plugins_rev === 'number') {
               setPluginsRev(parsed.plugins_rev);
             }
+            if (parsed.plugin_badges && typeof parsed.plugin_badges === 'object') {
+              setPluginBadges(parsed.plugin_badges);
+            }
             setStatus('live');
             break;
           }
@@ -145,6 +166,30 @@ export function useClusterEvents(enabled = true) {
           case 'plugins_changed': {
             if (typeof parsed.rev === 'number') {
               setPluginsRev(parsed.rev);
+            }
+            break;
+          }
+          case 'plugin_event': {
+            if (parsed.plugin_id) {
+              if (parsed.badges && typeof parsed.badges === 'object') {
+                setPluginBadges((prev) => {
+                  const next = { ...prev };
+                  if (Object.keys(parsed.badges!).length === 0) {
+                    delete next[parsed.plugin_id];
+                  } else {
+                    next[parsed.plugin_id] = parsed.badges!;
+                  }
+                  return next;
+                });
+              }
+              if (parsed.notify && typeof parsed.notify.title === 'string') {
+                notifySeqRef.current += 1;
+                setLastPluginNotify({
+                  seq: notifySeqRef.current,
+                  pluginId: parsed.plugin_id,
+                  notify: parsed.notify,
+                });
+              }
             }
             break;
           }
@@ -187,5 +232,7 @@ export function useClusterEvents(enabled = true) {
     notifications,
     unreadNotifications,
     pluginsRev,
+    pluginBadges,
+    lastPluginNotify,
   };
 }

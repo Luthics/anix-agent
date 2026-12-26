@@ -1229,6 +1229,65 @@ export interface PluginPermissionSpecDto {
   access: 'read' | 'write';
 }
 
+export interface PluginMenuSpecDto {
+  id: string;
+  label: string;
+  icon?: string | null;
+  entry: string;
+  route?: string | null;
+  description?: string;
+  default_pinned?: boolean;
+}
+
+export interface PluginStatusSpecDto {
+  path: string;
+  interval_secs: number;
+}
+
+export interface PluginBadgeDto {
+  count?: number | null;
+  dot?: boolean;
+  tone?: 'danger' | 'accent' | 'warn' | 'success' | 'neutral' | string | null;
+  label?: string | null;
+}
+
+export interface PluginNotifyDto {
+  plugin_id?: string;
+  title: string;
+  body?: string | null;
+  menu_id?: string | null;
+  subpath?: string | null;
+  tone?: 'info' | 'success' | 'error' | string | null;
+}
+
+export interface PluginProvidesStatusDto {
+  advertised_capabilities: string[];
+  advertised_labels: Record<string, string>;
+  healthy: boolean;
+  reasons?: string[];
+}
+
+export type ThemeBaseKind = 'dark' | 'light' | 'both' | 'common';
+
+export interface ColorThemeDto {
+  id: string;
+  slug: string;
+  label: string;
+  base: ThemeBaseKind;
+  source: 'plugin' | 'user';
+  plugin_id?: string | null;
+  removable: boolean;
+  tokens: Record<string, string>;
+  dark_tokens?: Record<string, string>;
+  light_tokens?: Record<string, string>;
+}
+
+export interface ThemesListResponseDto {
+  ok: boolean;
+  themes_dir: string;
+  themes: ColorThemeDto[];
+}
+
 export interface InstalledPluginDto {
   id: string;
   name: string;
@@ -1236,15 +1295,27 @@ export interface InstalledPluginDto {
   description: string;
   icon?: string | null;
   entry?: string | null;
+  menus?: PluginMenuSpecDto[];
+  themes?: Array<{ id: string; label: string; base: ThemeBaseKind; file: string }>;
+  default_pinned?: boolean;
+  status?: PluginStatusSpecDto | null;
   bin?: string | null;
   context?: string | null;
   mention?: PluginMentionSpecDto | null;
   namespaces: string[];
-  synced_namespaces: string[];
+  synced_namespaces?: string[];
   permissions?: PluginPermissionSpecDto[];
   granted_scopes?: string[];
+  provides?: Array<{
+    capabilities: string[];
+    labels?: Record<string, string>;
+    required_scope?: string | null;
+  }>;
+  provides_status?: PluginProvidesStatusDto | null;
+  badges?: Record<string, PluginBadgeDto> | null;
+  service_autostart?: boolean;
   has_ui: boolean;
-  has_bin: boolean;
+  has_bin?: boolean;
   has_service?: boolean;
   local_can_edit_permissions?: boolean;
 }

@@ -4,6 +4,7 @@ import type {
   AttentionReportDto,
   CancelSessionTaskRequestDto,
   ClusterTasksResponseDto,
+  ColorThemeDto,
   ContextBreakdownDto,
   CreateSessionRequest,
   DiffResponse,
@@ -26,6 +27,7 @@ import type {
   SessionListItem,
   SessionSnapshot,
   SessionTasksResponseDto,
+  ThemesListResponseDto,
   TimelineHistoryPage,
   TimelineItem,
   UploadedMediaDto,
@@ -1528,6 +1530,39 @@ export function fetchInstalledPlugins(): Promise<PluginsListResponseDto> {
   return requestJson<PluginsListResponseDto>('/api/plugins', {
     timeoutMs: 8_000,
   });
+}
+
+export function fetchThemes(): Promise<ThemesListResponseDto> {
+  return requestJson<ThemesListResponseDto>('/api/themes', {
+    timeoutMs: 8_000,
+  });
+}
+
+export function saveUserTheme(
+  slug: string,
+  rawJson: string,
+): Promise<{ ok: boolean; theme: ColorThemeDto }> {
+  return requestJson<{ ok: boolean; theme: ColorThemeDto }>(
+    `/api/themes/${encodeURIComponent(slug)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: rawJson,
+      timeoutMs: 8_000,
+    },
+  );
+}
+
+export function deleteUserTheme(
+  slug: string,
+): Promise<{ ok: boolean; id: string; removed: boolean }> {
+  return requestJson<{ ok: boolean; id: string; removed: boolean }>(
+    `/api/themes/${encodeURIComponent(slug)}`,
+    {
+      method: 'DELETE',
+      timeoutMs: 8_000,
+    },
+  );
 }
 
 export function fetchMentionCandidates(

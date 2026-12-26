@@ -163,12 +163,12 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
             style={{
               margin: 0,
               fontSize: 13,
-              color: 'var(--dsw-alias-label-secondary)',
+              color: 'var(--anix-alias-label-secondary)',
               lineHeight: 1.5,
             }}
           >
             Approve this browser in your host terminal to receive a revocable{' '}
-            <code style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}>HttpOnly</code>{' '}
+            <code style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 12 }}>HttpOnly</code>{' '}
             session cookie (zero tokens in URLs).
           </p>
 
@@ -182,17 +182,17 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
                   gap: 8,
                   padding: '16px 12px',
                   borderRadius: 10,
-                  background: 'var(--dsw-alias-bg-secondary)',
-                  border: '1px solid var(--dsw-alias-border-primary)',
+                  background: 'var(--anix-alias-bg-secondary)',
+                  border: '1px solid var(--anix-alias-border-primary)',
                 }}
               >
                 <div
                   style={{
-                    fontFamily: 'var(--ds-font-family-code)',
+                    fontFamily: 'var(--anix-font-family-code)',
                     fontSize: 30,
                     fontWeight: 700,
                     letterSpacing: '0.16em',
-                    color: 'var(--dsw-alias-label-primary)',
+                    color: 'var(--anix-alias-label-primary)',
                   }}
                 >
                   {challenge.code}
@@ -203,7 +203,7 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
                     alignItems: 'center',
                     gap: 6,
                     fontSize: 12,
-                    color: 'var(--dsw-alias-label-tertiary)',
+                    color: 'var(--anix-alias-label-tertiary)',
                   }}
                 >
                   <Loader2 size={12} className="spin" />
@@ -219,13 +219,13 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
                   gap: 8,
                   padding: '8px 10px',
                   borderRadius: 8,
-                  background: 'var(--dsw-alias-bg-secondary)',
-                  border: '1px solid var(--dsw-alias-border-primary)',
+                  background: 'var(--anix-alias-bg-secondary)',
+                  border: '1px solid var(--anix-alias-border-primary)',
                 }}
               >
                 <code
                   style={{
-                    fontFamily: 'var(--ds-font-family-code)',
+                    fontFamily: 'var(--anix-font-family-code)',
                     fontSize: 12,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
@@ -249,7 +249,7 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
 
           {challenge && challenge.status !== 'pending' && (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <span style={{ fontSize: 12.5, color: 'var(--dsw-alias-state-error-primary)' }}>
+              <span style={{ fontSize: 12.5, color: 'var(--anix-alias-state-error-primary)' }}>
                 Pairing code {challenge.status}. Request a new code.
               </span>
               <button
@@ -265,7 +265,7 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
           )}
 
           {pairError && (
-            <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-state-error-primary)' }}>
+            <div style={{ fontSize: 12.5, color: 'var(--anix-alias-state-error-primary)' }}>
               {pairError}
             </div>
           )}

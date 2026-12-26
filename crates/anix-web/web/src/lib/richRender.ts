@@ -178,7 +178,7 @@ function isDarkThemeActive(): boolean {
   if (typeof document === 'undefined') return false;
   return (
     document.documentElement.dataset.theme === 'dark' ||
-    document.body.hasAttribute('data-ds-dark-theme')
+    document.body.hasAttribute('data-anix-dark')
   );
 }
 

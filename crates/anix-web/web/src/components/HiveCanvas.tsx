@@ -1138,7 +1138,7 @@ export function HiveCanvas({
                   height: 14,
                   padding: '0 3px',
                   borderRadius: 999,
-                  background: 'var(--dsw-alias-state-error-primary)',
+                  background: 'var(--anix-alias-state-error-primary)',
                   color: '#fff',
                   fontSize: 9.5,
                   fontWeight: 700,
@@ -1716,14 +1716,14 @@ export function HiveCanvas({
                               <polygon
                                 points={hexPoints(13)}
                                 fill="var(--anix-hive-node-bg)"
-                                stroke="var(--dsw-alias-border-l3)"
+                                stroke="var(--anix-alias-border-l3)"
                                 strokeWidth="1.2"
                               />
                               <text
                                 y="3.2"
                                 textAnchor="middle"
                                 className="anix-hive-agent-glyph"
-                                fill="var(--dsw-alias-label-secondary)"
+                                fill="var(--anix-alias-label-secondary)"
                               >
                                 +{overflowAgents}
                               </text>
@@ -1808,7 +1808,7 @@ export function HiveCanvas({
                             rx="9"
                             fill="var(--anix-hive-node-bg)"
                             fillOpacity="0.92"
-                            stroke={isSelected ? stroke : 'var(--dsw-alias-border-l2)'}
+                            stroke={isSelected ? stroke : 'var(--anix-alias-border-l2)'}
                             strokeWidth={isSelected ? '1.2' : '0.7'}
                           />
                           <text y="0" textAnchor="middle" className="anix-hive-node-title">
@@ -1914,7 +1914,7 @@ export function HiveCanvas({
             <div
               style={{
                 fontSize: 12.5,
-                color: 'var(--dsw-alias-label-secondary)',
+                color: 'var(--anix-alias-label-secondary)',
                 maxWidth: 360,
               }}
             >

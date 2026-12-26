@@ -211,7 +211,7 @@ const URL_REF_ATTRS = new Set([
 
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 const SAFE_COLOR_VALUE_RE =
-  /^(none|transparent|currentcolor|inherit|#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,24}|rgba?\(\s*[0-9.%\s,/]+\)|hsla?\(\s*[0-9.%\s,/degturnrad]+\)|var\(--dsw-[a-zA-Z0-9-]+\))$/i;
+  /^(none|transparent|currentcolor|inherit|#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,24}|rgba?\(\s*[0-9.%\s,/]+\)|hsla?\(\s*[0-9.%\s,/degturnrad]+\)|var\(--anix-[a-zA-Z0-9-]+\))$/i;
 const SAFE_TRANSFORM_FN_RE =
   /^\s*((translate|scale|rotate|skewX|skewY|matrix)\(\s*[0-9eE.+\-,\s]+\)\s*)+$/;
 const SAFE_STYLE_PROPS = new Map<string, string>([

@@ -71,7 +71,7 @@ import {
   reorderProjects,
   sessionCompositeId,
 } from '../lib/sidebarTree';
-import type { GlobalMeshNode, HostInfo, InstalledPluginDto } from '../types';
+import type { GlobalMeshNode, HostInfo, InstalledPluginDto, PluginBadgeDto } from '../types';
 
 export type SidebarViewMode = 'projects' | 'priority';
 
@@ -87,7 +87,9 @@ interface SidebarProps {
   onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
   installedPlugins?: InstalledPluginDto[];
   activePluginId?: string | null;
-  onSelectPlugin?: (pluginId: string) => void;
+  activePluginMenuId?: string | null;
+  pluginBadges?: Record<string, PluginBadgeDto>;
+  onSelectPlugin?: (pluginId: string, menuId?: string | null) => void;
   hiveOnlineCount: number;
   activeNodeId: string | null;
   localGatewayId: string;
@@ -169,7 +171,7 @@ function AnixMark({ size = 20 }: { size?: number }) {
       <rect width="24" height="24" rx="6.5" fill="currentColor" />
       <path
         d="M12 5.4L17.9 18.2H14.95L13.7 15.35H10.3L9.05 18.2H6.1L12 5.4ZM12 10.4L10.95 13.15H13.05L12 10.4Z"
-        fill="var(--dsw-alias-label-primary-inverted)"
+        fill="var(--anix-alias-label-primary-inverted)"
       />
     </svg>
   );
@@ -206,6 +208,8 @@ export function Sidebar({
   onChangeView,
   installedPlugins = [],
   activePluginId = null,
+  activePluginMenuId = null,
+  pluginBadges = {},
   onSelectPlugin,
   hiveOnlineCount,
   activeNodeId,
@@ -261,15 +265,31 @@ export function Sidebar({
     const shortcut = formatCtrlDigitShortcut(pinnedIdx >= 0 && pinnedIdx < 8 ? pinnedIdx + 2 : null);
     const withShortcut = (base: string) => (shortcut ? `${base} (${shortcut})` : base);
     if (item.kind === 'plugin') {
-      const p = item.plugin;
+      const rawBadge = pluginBadges[item.id];
+      const badgeText = rawBadge?.label
+        ? rawBadge.label
+        : typeof rawBadge?.count === 'number' && rawBadge.count > 0
+          ? rawBadge.count > 99
+            ? '99+'
+            : String(rawBadge.count)
+          : null;
+      const badgeDot = Boolean(rawBadge?.dot && !badgeText);
+      const badgeTone = rawBadge?.tone || 'danger';
+      const defaultMenuId = item.plugin.menus?.[0]?.id ?? null;
+      const menuMatches =
+        item.menuId === null ||
+        activePluginMenuId === item.menuId ||
+        (!activePluginMenuId && item.menuId === defaultMenuId);
       return {
-        label: p.name,
-        title: withShortcut(p.description || t('plugins.open_tip', { name: p.name })),
-        icon: renderPluginIcon(p.icon, iconSize),
-        isActive: activeView === 'plugin' && activePluginId === p.id,
-        badge: null as number | null,
+        label: item.label,
+        title: withShortcut(item.description || t('plugins.open_tip', { name: item.label })),
+        icon: renderPluginIcon(item.icon, iconSize),
+        isActive: activeView === 'plugin' && activePluginId === item.pluginId && menuMatches,
+        badge: badgeText,
+        badgeDot,
+        badgeTone: badgeText || badgeDot ? badgeTone : null,
         onActivate: () => {
-          onSelectPlugin?.(p.id);
+          onSelectPlugin?.(item.pluginId, item.menuId);
           if (isMobile) onCloseMobile();
         },
       };
@@ -281,7 +301,9 @@ export function Sidebar({
           title: withShortcut(t('sidebar.hive_topology_tip', { count: hiveOnlineCount })),
           icon: <Network size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'hive',
-          badge: hiveOnlineCount > 0 ? hiveOnlineCount : null,
+          badge: hiveOnlineCount > 0 ? String(hiveOnlineCount) : null,
+          badgeDot: false,
+          badgeTone: null as string | null,
           onActivate: () => {
             onChangeView(activeView === 'hive' ? 'chat' : 'hive');
             if (isMobile) onCloseMobile();
@@ -293,7 +315,9 @@ export function Sidebar({
           title: withShortcut(t('sidebar.tasks_tip')),
           icon: <Activity size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'tasks',
-          badge: null as number | null,
+          badge: null as string | null,
+          badgeDot: false,
+          badgeTone: null as string | null,
           onActivate: () => {
             onChangeView(activeView === 'tasks' ? 'chat' : 'tasks');
             if (isMobile) onCloseMobile();
@@ -305,7 +329,9 @@ export function Sidebar({
           title: withShortcut(t('sidebar.workflows_tip')),
           icon: <Workflow size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'workflows',
-          badge: null as number | null,
+          badge: null as string | null,
+          badgeDot: false,
+          badgeTone: null as string | null,
           onActivate: () => {
             onChangeView(activeView === 'workflows' ? 'chat' : 'workflows');
             if (isMobile) onCloseMobile();
@@ -317,7 +343,9 @@ export function Sidebar({
           title: withShortcut(t('sidebar.usage_analytics_tip')),
           icon: <BarChart3 size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'usage',
-          badge: null as number | null,
+          badge: null as string | null,
+          badgeDot: false,
+          badgeTone: null as string | null,
           onActivate: () => {
             onChangeView(activeView === 'usage' ? 'chat' : 'usage');
             if (isMobile) onCloseMobile();
@@ -1208,10 +1236,13 @@ export function Sidebar({
               type="button"
               className={`anix-rail-btn${meta.isActive ? ' active' : ''}`}
               title={meta.title}
-              style={{ marginTop: 4 }}
+              style={{ marginTop: 4, position: 'relative' }}
               onClick={meta.onActivate}
             >
               {meta.icon}
+              {(meta.badgeTone !== null) && (
+                <span className={`anix-rail-badge-dot tone-${meta.badgeTone}`} aria-hidden="true" />
+              )}
             </button>
           );
         })}
@@ -1313,6 +1344,9 @@ export function Sidebar({
   }
 
   const moreHasActive = resolvedNav.overflow.some((item) => describeNavItem(item, 14).isActive);
+  const moreHasAlert = resolvedNav.overflow.some(
+    (item) => describeNavItem(item, 14).badgeTone !== null,
+  );
   const scopeTitle =
     !showNodeScopeBar || isAllNodesScope
       ? 'Anix'
@@ -1531,9 +1565,22 @@ export function Sidebar({
                 >
                   <span className="anix-nav-row-ico">{meta.icon}</span>
                   <span className="anix-nav-row-label">{meta.label}</span>
-                  {meta.badge !== null && (
-                    <span className="anix-nav-row-meta">{meta.badge}</span>
-                  )}
+                  {meta.badge !== null ? (
+                    <span
+                      className={
+                        meta.badgeTone
+                          ? `anix-nav-row-meta anix-nav-badge-pill tone-${meta.badgeTone}`
+                          : 'anix-nav-row-meta'
+                      }
+                    >
+                      {meta.badge}
+                    </span>
+                  ) : meta.badgeDot && meta.badgeTone ? (
+                    <span
+                      className={`anix-nav-row-meta anix-nav-badge-dot tone-${meta.badgeTone}`}
+                      aria-hidden="true"
+                    />
+                  ) : null}
                 </button>
                 {onChangeSidebarPinnedNavIds && (
                   <button
@@ -1563,6 +1610,9 @@ export function Sidebar({
             >
               <LayoutGrid size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
               <span className="anix-nav-row-label">{t('sidebar.more_nav')}</span>
+              {moreHasAlert && (
+                <span className="anix-nav-row-meta anix-nav-badge-dot tone-danger" aria-hidden="true" />
+              )}
             </button>
 
             {moreMenuOpen && (
@@ -1583,9 +1633,22 @@ export function Sidebar({
                       >
                         {meta.icon}
                         <span>{meta.label}</span>
-                        {meta.badge !== null && (
-                          <em className="anix-sidebar-pop-meta">{meta.badge}</em>
-                        )}
+                        {meta.badge !== null ? (
+                          <em
+                            className={
+                              meta.badgeTone
+                                ? `anix-sidebar-pop-meta anix-nav-badge-pill tone-${meta.badgeTone}`
+                                : 'anix-sidebar-pop-meta'
+                            }
+                          >
+                            {meta.badge}
+                          </em>
+                        ) : meta.badgeDot && meta.badgeTone ? (
+                          <span
+                            className={`anix-sidebar-pop-meta anix-nav-badge-dot tone-${meta.badgeTone}`}
+                            aria-hidden="true"
+                          />
+                        ) : null}
                       </button>
                       {onChangeSidebarPinnedNavIds && (
                         <button
@@ -1710,7 +1773,7 @@ export function Sidebar({
                     padding: '28px 12px',
                     textAlign: 'center',
                     fontSize: 12.5,
-                    color: 'var(--dsw-alias-label-tertiary)',
+                    color: 'var(--anix-alias-label-tertiary)',
                   }}
                 >
                   {query ? t('sidebar.no_sessions') : t('sidebar.priority_empty')}
@@ -1784,7 +1847,7 @@ export function Sidebar({
                 padding: '28px 12px',
                 textAlign: 'center',
                 fontSize: 12.5,
-                color: 'var(--dsw-alias-label-tertiary)',
+                color: 'var(--anix-alias-label-tertiary)',
               }}
             >
               {query ? 'No matching sessions' : 'No sessions yet'}

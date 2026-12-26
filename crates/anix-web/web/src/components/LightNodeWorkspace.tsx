@@ -597,8 +597,8 @@ function LightNodeView({
                 className="anix-header-badge-dot"
                 style={{
                   background: node.online
-                    ? 'var(--dsw-alias-state-success-primary)'
-                    : 'var(--dsw-alias-state-warn-primary)',
+                    ? 'var(--anix-alias-state-success-primary)'
+                    : 'var(--anix-alias-state-warn-primary)',
                 }}
               />
               <span>{(schema?.kind || 'iot').toLowerCase()}</span>
@@ -882,7 +882,7 @@ function LightNodeView({
                         {supportsSetModel && (
                           <ChevronDown
                             size={12}
-                            style={{ color: 'var(--dsw-alias-label-caption)' }}
+                            style={{ color: 'var(--anix-alias-label-caption)' }}
                           />
                         )}
                       </button>
@@ -945,7 +945,7 @@ function LightNodeView({
                                         overflow: 'hidden',
                                         textOverflow: 'ellipsis',
                                         whiteSpace: 'nowrap',
-                                        fontFamily: 'var(--ds-font-family-code)',
+                                        fontFamily: 'var(--anix-font-family-code)',
                                         fontSize: 12,
                                       }}
                                     >

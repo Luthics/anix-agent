@@ -155,6 +155,11 @@ pub enum LocalPeerCmd {
     },
     Unregister(String),
     ReloadNetwork(Box<NetworkReloadConfig>),
+    /// Replace locally provided dynamic capabilities & labels (e.g. from permitted healthy POSIX plugins).
+    UpdateDynamicProvides {
+        capabilities: Vec<String>,
+        labels: BTreeMap<String, String>,
+    },
 }
 
 /// JSON payload accepted by `POST /v1/register` and `POST /api/hive/register`.
@@ -702,6 +707,21 @@ impl MeshSharedState {
         let _ = self
             .local_peer_tx
             .send(LocalPeerCmd::Unregister(peer_id.into()));
+        self.wakeup.notify();
+    }
+
+    /// Replace dynamic capabilities & labels contributed by local permitted healthy plugins.
+    pub fn update_dynamic_provides(
+        &self,
+        capabilities: Vec<String>,
+        labels: BTreeMap<String, String>,
+    ) {
+        let _ = self
+            .local_peer_tx
+            .send(LocalPeerCmd::UpdateDynamicProvides {
+                capabilities,
+                labels,
+            });
         self.wakeup.notify();
     }
 

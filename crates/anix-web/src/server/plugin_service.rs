@@ -21,7 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -33,7 +33,8 @@ use workbench_core::plugins::{InstalledPlugin, resolve_contained_plugin_exe};
 use super::{Http1Sender, HyperKeepAlivePool, is_hop_by_hop_hdr, wrap_pooled_http_response};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_PLUGIN_REQ_BODY_BYTES: usize = 8 * 1024 * 1024;
+const PLUGIN_HTTP_IDEMPOTENT_TIMEOUT: Duration = Duration::from_secs(20);
+const PLUGIN_HTTP_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
 const PLUGIN_HTTP_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
 const PLUGIN_HTTP_POOL_MAX_PER_PORT: usize = 4;
 
@@ -319,6 +320,49 @@ impl PluginServiceManager {
         }
         Ok((port, token))
     }
+
+    /// Constant-time check verifying whether `token` matches the currently running local service
+    /// instance's ephemeral `ANIX_PLUGIN_TOKEN` for `plugin_id`.
+    pub fn verify_service_token(&self, plugin_id: &str, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let Ok(map) = self.running.lock() else {
+            return false;
+        };
+        let Some(svc) = map.get(plugin_id) else {
+            return false;
+        };
+        let a = svc.token.as_bytes();
+        let b = token.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    /// Spawn every installed plugin service declaring `service.autostart = true` that is locally
+    /// permitted by `PluginPermissionStore` (fail-closed for unpermitted write-only services).
+    pub fn start_autostart_plugins(&self, plugins_dir: &Path, perms_path: &Path) {
+        let plugins = workbench_core::plugins::discover_plugins(plugins_dir);
+        let perm_store =
+            workbench_core::plugins::PluginPermissionStore::open(perms_path.to_path_buf());
+        for plugin in plugins {
+            if !plugin.has_service || !perm_store.allows_service_autostart(&plugin.manifest) {
+                continue;
+            }
+            if let Err(err) = self.ensure_running(&plugin) {
+                eprintln!(
+                    "  warn: autostart plugin service `{}` failed: {err}",
+                    plugin.manifest.id
+                );
+            }
+        }
+    }
 }
 
 fn generate_ephemeral_token() -> String {
@@ -520,7 +564,7 @@ fn build_plugin_http_request(
     method: hyper::Method,
     upstream_uri: Uri,
     src_headers: &HeaderMap,
-    body_bytes: Bytes,
+    body: Body,
 ) -> Option<hyper::Request<Body>> {
     let addr = format!("127.0.0.1:{}", target.port);
     let mut req_builder = hyper::Request::builder().method(method).uri(upstream_uri);
@@ -552,11 +596,11 @@ fn build_plugin_http_request(
         }
         hdrs.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     }
-    req_builder.body(Body::from(body_bytes)).ok()
+    req_builder.body(body).ok()
 }
 
 /// Forward an authenticated HTTP request to a running local plugin service over pooled loopback
-/// HTTP/1.1 keep-alive connections.
+/// HTTP/1.1 keep-alive connections with true zero-copy request body streaming (no 8 MiB cap).
 pub(super) async fn proxy_http_to_plugin_service(
     target: PluginProxyTarget<'_>,
     method: hyper::Method,
@@ -565,17 +609,6 @@ pub(super) async fn proxy_http_to_plugin_service(
     src_headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    let body_bytes = match axum::body::to_bytes(body, MAX_PLUGIN_REQ_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(err) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("plugin service request body too large: {err}"),
-            )
-                .into_response();
-        }
-    };
-
     let clean_sub = subpath.trim_start_matches('/');
     let upstream_pq = match query {
         Some(q) if !q.is_empty() => format!("/{clean_sub}?{q}"),
@@ -587,6 +620,11 @@ pub(super) async fn proxy_http_to_plugin_service(
 
     let pool = plugin_http_pool();
     let is_idempotent = method == hyper::Method::GET || method == hyper::Method::HEAD;
+    let req_timeout = if is_idempotent {
+        PLUGIN_HTTP_IDEMPOTENT_TIMEOUT
+    } else {
+        PLUGIN_HTTP_STREAM_TIMEOUT
+    };
     let pooled = pool.checkout(&target.port).await;
     let used_pooled = pooled.is_some();
     let mut sender = match pooled {
@@ -597,12 +635,13 @@ pub(super) async fn proxy_http_to_plugin_service(
         },
     };
 
+    let first_body = if is_idempotent { Body::empty() } else { body };
     let Some(out_req) = build_plugin_http_request(
         &target,
         method.clone(),
         upstream_uri.clone(),
         src_headers,
-        body_bytes.clone(),
+        first_body,
     ) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -611,8 +650,7 @@ pub(super) async fn proxy_http_to_plugin_service(
             .into_response();
     };
 
-    let first_res =
-        tokio::time::timeout(Duration::from_secs(20), sender.send_request(out_req)).await;
+    let first_res = tokio::time::timeout(req_timeout, sender.send_request(out_req)).await;
     let (active_sender, resp_res) = match first_res {
         Ok(Ok(resp)) => (sender, Ok(resp)),
         Ok(Err(_)) if used_pooled && is_idempotent => {
@@ -620,17 +658,24 @@ pub(super) async fn proxy_http_to_plugin_service(
                 Ok(s) => s,
                 Err(resp) => return resp,
             };
-            let Some(retry_req) =
-                build_plugin_http_request(&target, method, upstream_uri, src_headers, body_bytes)
-            else {
+            let Some(retry_req) = build_plugin_http_request(
+                &target,
+                method,
+                upstream_uri,
+                src_headers,
+                Body::empty(),
+            ) else {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "failed building plugin service request",
                 )
                     .into_response();
             };
-            let retry_res =
-                tokio::time::timeout(Duration::from_secs(20), fresh.send_request(retry_req)).await;
+            let retry_res = tokio::time::timeout(
+                PLUGIN_HTTP_IDEMPOTENT_TIMEOUT,
+                fresh.send_request(retry_req),
+            )
+            .await;
             match retry_res {
                 Ok(r) => (fresh, r),
                 Err(_) => {
@@ -1156,5 +1201,55 @@ srv.serve_forever()
 
         mgr.stop_all();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn plugin_service_streams_request_bodies_larger_than_8mb() {
+        use axum::routing::post;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/upload",
+            post(|req: axum::extract::Request| async move {
+                let mut stream = req.into_body().into_data_stream();
+                let mut total: usize = 0;
+                while let Some(chunk) = stream.next().await {
+                    total += chunk.unwrap().len();
+                }
+                axum::Json(serde_json::json!({ "received": total }))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 10 MiB payload streamed through proxy without hitting legacy 8 MiB buffer limit.
+        let payload_len: usize = 10 * 1024 * 1024;
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = (0..10)
+            .map(|_| Ok(axum::body::Bytes::from(vec![b'x'; 1024 * 1024])))
+            .collect();
+        let stream_body = Body::from_stream(futures_util::stream::iter(chunks));
+
+        let resp = proxy_http_to_plugin_service(
+            PluginProxyTarget {
+                port,
+                secret_token: "test-tok",
+                granted_scopes: &["write".to_owned()],
+                caller_id: "local",
+            },
+            hyper::Method::POST,
+            "upload",
+            None,
+            &HeaderMap::new(),
+            stream_body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let out: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(out["received"], payload_len);
+        server.abort();
     }
 }

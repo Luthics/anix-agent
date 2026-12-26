@@ -1,5 +1,6 @@
 //! `anix-web` — Unified Layer 3 WebUI + optional embedded Layer 4 Hive Mesh Axum server.
 
+pub mod plugin_caps;
 pub mod proxy;
 pub mod server;
 pub mod service;
@@ -2525,6 +2526,17 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             ))));
             let internal_shutdown = Arc::new(tokio::sync::Notify::new());
             let wait_shutdown = Arc::clone(&internal_shutdown);
+            let plugin_caps = Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                web_engine.plugins_dir(),
+                web_engine.plugin_permissions_path(),
+                web_engine.peer_store_dir(),
+                Some(host_sock_display.clone()),
+                daemon_hive_for_web
+                    .as_ref()
+                    .map(|h| Arc::clone(&h.mesh_shared)),
+            ));
+            let _plugin_caps_thread =
+                plugin_caps.spawn_background(Arc::clone(&hive_shutdown_for_sync));
             let internal_state = AppState {
                 engine: web_engine,
                 auth_required: false,
@@ -2543,6 +2555,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                     crate::server::PeerMessageGuard::default(),
                 )),
                 plugin_services: Arc::new(crate::server::PluginServiceManager::new()),
+                plugin_caps,
                 cluster_events: Arc::new(crate::server::ClusterEventHub::new()),
             };
             {
@@ -2561,6 +2574,12 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 let ps_stop = Arc::clone(&hive_shutdown_for_sync);
                 tokio::spawn(async move {
                     crate::server::run_plugin_service_reaper_loop(ps_mgr, ps_stop).await;
+                });
+                let auto_mgr = Arc::clone(&internal_state.plugin_services);
+                let auto_plugins_dir = internal_state.engine.plugins_dir();
+                let auto_perms_path = internal_state.engine.plugin_permissions_path();
+                tokio::task::spawn_blocking(move || {
+                    auto_mgr.start_autostart_plugins(&auto_plugins_dir, &auto_perms_path);
                 });
             }
             if internal_state.hive.is_some() {

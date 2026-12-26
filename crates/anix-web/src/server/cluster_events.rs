@@ -16,7 +16,7 @@
 //!   held open. Opening 1..N browser tabs shares a single ref-counted hub; closing the last tab
 //!   tears down all upstream watchers after a short grace window (`10s`) to absorb page reloads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -37,6 +37,33 @@ const REMOTE_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 const LEGACY_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const LEGACY_REPROBE_INTERVAL: Duration = Duration::from_secs(300);
 
+/// Declarative sidebar badge state published by a plugin (via `POST /api/plugins/{id}/events`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBadgeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default)]
+    pub dot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Optional transient notification pushed by a plugin alongside or without badge updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginNotifyPayload {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct ClusterEventHub {
     broadcast_tx: broadcast::Sender<String>,
@@ -47,6 +74,8 @@ pub struct ClusterEventHub {
     idle_grace: Duration,
     /// `node_id` -> `(canonical_sessions_json, sessions)`
     cached_sessions: RwLock<HashMap<String, (String, Vec<SessionListItem>)>>,
+    /// `plugin_id` -> (`menu_id` or `""` for single-entry root -> badge state).
+    plugin_badges: RwLock<BTreeMap<String, BTreeMap<String, PluginBadgeState>>>,
 }
 
 impl Default for ClusterEventHub {
@@ -70,6 +99,7 @@ impl ClusterEventHub {
             plugins_rev: AtomicU64::new(0),
             idle_grace,
             cached_sessions: RwLock::new(HashMap::new()),
+            plugin_badges: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -99,6 +129,95 @@ impl ClusterEventHub {
             let _ = self.broadcast_tx.send(payload);
         }
         rev
+    }
+
+    /// Snapshot of currently active plugin sidebar badges (`plugin_id -> menu_id -> badge`).
+    pub fn plugin_badges_snapshot(&self) -> BTreeMap<String, BTreeMap<String, PluginBadgeState>> {
+        self.plugin_badges
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Update stored sidebar badge state for `plugin_id` and broadcast `plugin_event` over SSE.
+    pub fn update_plugin_events(
+        &self,
+        plugin_id: &str,
+        badges: Option<BTreeMap<String, PluginBadgeState>>,
+        notify: Option<PluginNotifyPayload>,
+    ) -> BTreeMap<String, PluginBadgeState> {
+        let current = if let Some(raw_badges) = badges {
+            let mut clean = BTreeMap::new();
+            for (raw_key, mut state) in raw_badges.into_iter().take(16) {
+                let key = raw_key.trim().to_ascii_lowercase();
+                if !key.is_empty() && workbench_core::plugins::validate_plugin_scope(&key).is_err()
+                {
+                    continue;
+                }
+                state.tone = state
+                    .tone
+                    .as_deref()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| {
+                        matches!(
+                            t.as_str(),
+                            "danger" | "accent" | "warn" | "success" | "neutral"
+                        )
+                    });
+                state.label = state
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 16)
+                    .map(str::to_owned);
+                let active = state.count.unwrap_or(0) > 0 || state.dot || state.label.is_some();
+                if active {
+                    clean.insert(key, state);
+                }
+            }
+            let mut guard = self
+                .plugin_badges
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if clean.is_empty() {
+                guard.remove(plugin_id);
+            } else {
+                guard.insert(plugin_id.to_owned(), clean.clone());
+            }
+            clean
+        } else {
+            self.plugin_badges
+                .read()
+                .ok()
+                .and_then(|g| g.get(plugin_id).cloned())
+                .unwrap_or_default()
+        };
+
+        if self.subscribers.load(Ordering::Acquire) > 0 {
+            let payload = serde_json::json!({
+                "type": "plugin_event",
+                "plugin_id": plugin_id,
+                "badges": current,
+                "notify": notify,
+            })
+            .to_string();
+            let _ = self.broadcast_tx.send(payload);
+        }
+        current
+    }
+
+    /// Clear stored sidebar badge state when a plugin is removed or all plugins reload.
+    pub fn clear_plugin_badges(&self, plugin_id: Option<&str>) {
+        let mut guard = self
+            .plugin_badges
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match plugin_id {
+            Some(pid) => {
+                guard.remove(pid);
+            }
+            None => guard.clear(),
+        }
     }
 
     /// Update cached session list for `node_id` and broadcast `node_sessions` if it changed.
@@ -224,6 +343,7 @@ impl ClusterEventHub {
             "notifications": notifications,
             "unread_notifications": unread_notifications,
             "plugins_rev": self.plugins_rev(),
+            "plugin_badges": self.plugin_badges_snapshot(),
         })
         .to_string()
     }

@@ -246,6 +246,9 @@ pub struct HiveGateway {
     registered_local_peer_ids: BTreeSet<String>,
     /// Optional TTL lease deadlines for externally registered local peers (auto-evicted on expiry).
     registered_local_peer_deadlines: BTreeMap<String, Instant>,
+    /// Dynamic capabilities & labels contributed by local permitted healthy POSIX plugins.
+    dynamic_capabilities: Vec<String>,
+    dynamic_labels: BTreeMap<String, String>,
     /// Bounded idempotency dedup cache (`scoped_key -> (recorded_at, exit_code, body)`).
     idempotency_cache: BTreeMap<String, (Instant, i32, String)>,
     /// Active primary requests carrying a scoped idempotency key (`orig_msg_id -> scoped_key`).
@@ -501,6 +504,8 @@ impl HiveGateway {
             direct_probe_cooldowns: BTreeMap::new(),
             registered_local_peer_ids: BTreeSet::new(),
             registered_local_peer_deadlines: BTreeMap::new(),
+            dynamic_capabilities: Vec::new(),
+            dynamic_labels: BTreeMap::new(),
             idempotency_cache: BTreeMap::new(),
             inflight_idempotency: BTreeMap::new(),
             inflight_scoped_keys: BTreeMap::new(),
@@ -681,6 +686,24 @@ impl HiveGateway {
                     self.apply_network_reload(*reload);
                     topology_changed = true;
                     local_caps_changed = true;
+                }
+                LocalPeerCmd::UpdateDynamicProvides {
+                    capabilities,
+                    labels,
+                } => {
+                    let mut norm_caps: Vec<String> = capabilities
+                        .into_iter()
+                        .map(|c| c.trim().to_ascii_lowercase())
+                        .filter(|c| !c.is_empty())
+                        .collect();
+                    norm_caps.sort();
+                    norm_caps.dedup();
+                    if self.dynamic_capabilities != norm_caps || self.dynamic_labels != labels {
+                        self.dynamic_capabilities = norm_caps;
+                        self.dynamic_labels = labels;
+                        topology_changed = true;
+                        local_caps_changed = true;
+                    }
                 }
             }
         }
@@ -1738,6 +1761,15 @@ impl HiveGateway {
             .unwrap_or(0)
     }
 
+    fn merged_self_labels(&self) -> BTreeMap<String, String> {
+        // Explicit `hive.toml` labels always take precedence over dynamic plugin-contributed labels.
+        let mut merged = self.dynamic_labels.clone();
+        for (k, v) in &self.cfg.labels {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
+    }
+
     fn current_announcement(&self) -> PeerAnnouncement {
         let mut caps: BTreeSet<String> = BTreeSet::new();
         let node_lower = self.cfg.node_id.to_ascii_lowercase();
@@ -1750,6 +1782,9 @@ impl HiveGateway {
         }
         if self.workflow_trigger.is_some() {
             caps.insert(format!("wf.{node_lower}"));
+        }
+        for c in &self.dynamic_capabilities {
+            caps.insert(c.clone());
         }
         let mut known_peers: Vec<KnownPeerHint> = Vec::new();
         for st in self.router.peer_states() {
@@ -1784,7 +1819,7 @@ impl HiveGateway {
                 .unwrap_or_else(|| self.cfg.node_id.clone()),
             revision: self.self_revision,
             capabilities: caps.into_iter().collect(),
-            labels: self.cfg.labels.clone(),
+            labels: self.merged_self_labels(),
             taints: self.cfg.taints.clone(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -1982,7 +2017,7 @@ impl HiveGateway {
             uptime_ms: self.now_ms(),
             inflight: self.router.inflight_count(),
             capabilities: ann.capabilities,
-            labels: self.cfg.labels.clone(),
+            labels: ann.labels,
             taints: self.cfg.taints.clone(),
             peers,
             recent_events: self.recent_events.iter().cloned().collect(),
@@ -3788,6 +3823,79 @@ mod tests {
             gw.inflight_idempotency.is_empty() && gw.inflight_scoped_keys.is_empty(),
             "canceled exec must clean up inflight idempotency tables"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dynamic_provides_update_announcement_and_preserve_static_label_precedence() {
+        use super::{DaemonConfig, HiveGateway};
+        use std::collections::BTreeMap;
+
+        let tmp = std::env::temp_dir().join(format!("hive-dyn-caps-{}", uuid::Uuid::new_v4()));
+        let inbox = tmp.join("inbox");
+        let mut static_labels = BTreeMap::new();
+        static_labels.insert("egress".into(), "operator-pinned".into());
+        static_labels.insert("region".into(), "tokyo".into());
+        let cfg = DaemonConfig {
+            node_id: "dyn-node".into(),
+            inbox_dir: inbox,
+            labels: static_labels,
+            ..Default::default()
+        };
+        let mut gw = HiveGateway::open(cfg).expect("open gateway");
+        let shared = gw.mesh_shared().expect("mesh shared");
+
+        let mut dyn_labels = BTreeMap::new();
+        dyn_labels.insert("egress".into(), "plugin-guess".into());
+        dyn_labels.insert("artifacts".into(), "linux-x86_64".into());
+        let (pk, pv) = crate::capabilities::encode_cap_provider_label(
+            "update.source",
+            "service",
+            "update-source",
+        );
+        dyn_labels.insert(pk, pv);
+        shared.update_dynamic_provides(vec!["update.source".into()], dyn_labels);
+        gw.step_once();
+
+        let topo = shared.topology_snapshot();
+        assert!(topo.capabilities.iter().any(|c| c == "update.source"));
+        // Explicit `hive.toml` label wins over plugin-contributed label with the same key.
+        assert_eq!(
+            topo.labels.get("egress").map(String::as_str),
+            Some("operator-pinned")
+        );
+        assert_eq!(
+            topo.labels.get("artifacts").map(String::as_str),
+            Some("linux-x86_64")
+        );
+        assert_eq!(topo.labels.get("region").map(String::as_str), Some("tokyo"));
+
+        let hits = crate::capabilities::find_in_topology(
+            &topo,
+            &crate::capabilities::CapabilityQuery {
+                capability: Some("update.source".into()),
+                labels: BTreeMap::from([("region".into(), "tokyo".into())]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].plugin_id.as_deref(), Some("update-source"));
+        assert_eq!(
+            hits[0].service_path.as_deref(),
+            Some("/api/plugins/update-source/service")
+        );
+
+        // Clearing dynamic provides withdraws plugin caps & labels while keeping static labels.
+        shared.update_dynamic_provides(Vec::new(), BTreeMap::new());
+        gw.step_once();
+        let cleared = shared.topology_snapshot();
+        assert!(!cleared.capabilities.iter().any(|c| c == "update.source"));
+        assert!(!cleared.labels.contains_key("artifacts"));
+        assert_eq!(
+            cleared.labels.get("egress").map(String::as_str),
+            Some("operator-pinned")
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

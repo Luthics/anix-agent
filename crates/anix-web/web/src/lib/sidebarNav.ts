@@ -1,4 +1,4 @@
-import type { InstalledPluginDto } from '../types';
+import type { InstalledPluginDto, PluginMenuSpecDto } from '../types';
 
 export type CoreNavView = 'hive' | 'tasks' | 'workflows' | 'usage';
 
@@ -12,7 +12,18 @@ export const DEFAULT_CORE_PINNED_IDS: readonly string[] = [
 
 export type SidebarNavItem =
   | { id: `core:${CoreNavView}`; kind: 'core'; view: CoreNavView }
-  | { id: `plugin:${string}`; kind: 'plugin'; plugin: InstalledPluginDto };
+  | {
+      id: `plugin:${string}`;
+      kind: 'plugin';
+      plugin: InstalledPluginDto;
+      menu: PluginMenuSpecDto | null;
+      pluginId: string;
+      menuId: string | null;
+      label: string;
+      icon: string | null | undefined;
+      description: string;
+      defaultPinned: boolean;
+    };
 
 export interface ResolvedSidebarNav {
   pinned: SidebarNavItem[];
@@ -20,7 +31,12 @@ export interface ResolvedSidebarNav {
   isCustomized: boolean;
 }
 
-const VALID_NAV_ID_RE = /^(core:(hive|tasks|workflows|usage)|plugin:[A-Za-z0-9._-]+)$/;
+const VALID_NAV_ID_RE =
+  /^(core:(hive|tasks|workflows|usage)|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
+
+export function pluginNavId(pluginId: string, menuId?: string | null): `plugin:${string}` {
+  return menuId ? `plugin:${pluginId}:${menuId}` : `plugin:${pluginId}`;
+}
 
 /** Sanitize persisted `sidebarPinnedNavIds` from storage (`null` = smart default). */
 export function sanitizeSidebarPinnedNavIds(raw: unknown): string[] | null {
@@ -37,7 +53,7 @@ export function sanitizeSidebarPinnedNavIds(raw: unknown): string[] | null {
   return out;
 }
 
-/** Build the unified catalog of navigable core views + installed UI plugins. */
+/** Build the unified catalog of navigable core views + installed UI plugins & multi-menus. */
 export function buildSidebarNavRegistry(
   installedPlugins: readonly InstalledPluginDto[],
 ): SidebarNavItem[] {
@@ -46,16 +62,46 @@ export function buildSidebarNavRegistry(
     kind: 'core',
     view,
   }));
-  const seenPlugins = new Set<string>();
+  const seenIds = new Set<string>();
   const pluginItems: SidebarNavItem[] = [];
   for (const plugin of installedPlugins) {
-    if (!plugin.has_ui || seenPlugins.has(plugin.id)) continue;
-    seenPlugins.add(plugin.id);
-    pluginItems.push({
-      id: `plugin:${plugin.id}`,
-      kind: 'plugin',
-      plugin,
-    });
+    if (!plugin.has_ui) continue;
+    const menus = Array.isArray(plugin.menus) && plugin.menus.length > 0 ? plugin.menus : null;
+    if (menus) {
+      for (const menu of menus) {
+        const navId = pluginNavId(plugin.id, menu.id);
+        if (seenIds.has(navId)) continue;
+        seenIds.add(navId);
+        pluginItems.push({
+          id: navId,
+          kind: 'plugin',
+          plugin,
+          menu,
+          pluginId: plugin.id,
+          menuId: menu.id,
+          label: menu.label || menu.id,
+          icon: menu.icon ?? plugin.icon,
+          description: menu.description || plugin.description,
+          defaultPinned: Boolean(menu.default_pinned),
+        });
+      }
+    } else {
+      const navId = pluginNavId(plugin.id);
+      if (seenIds.has(navId)) continue;
+      seenIds.add(navId);
+      pluginItems.push({
+        id: navId,
+        kind: 'plugin',
+        plugin,
+        menu: null,
+        pluginId: plugin.id,
+        menuId: null,
+        label: plugin.name,
+        icon: plugin.icon,
+        description: plugin.description,
+        defaultPinned: Boolean(plugin.default_pinned),
+      });
+    }
   }
   return [...coreItems, ...pluginItems];
 }
@@ -64,9 +110,16 @@ export function buildSidebarNavRegistry(
 export function computeDefaultPinnedNavIds(
   installedPlugins: readonly InstalledPluginDto[],
 ): string[] {
-  const firstUiPlugin = installedPlugins.find((p) => p.has_ui);
-  return firstUiPlugin
-    ? [...DEFAULT_CORE_PINNED_IDS, `plugin:${firstUiPlugin.id}`]
+  const pluginItems = buildSidebarNavRegistry(installedPlugins).filter(
+    (item): item is Extract<SidebarNavItem, { kind: 'plugin' }> => item.kind === 'plugin',
+  );
+  const explicit = pluginItems.filter((item) => item.defaultPinned).slice(0, 5);
+  if (explicit.length > 0) {
+    return [...DEFAULT_CORE_PINNED_IDS, ...explicit.map((item) => item.id)];
+  }
+  const firstUiItem = pluginItems[0];
+  return firstUiItem
+    ? [...DEFAULT_CORE_PINNED_IDS, firstUiItem.id]
     : [...DEFAULT_CORE_PINNED_IDS];
 }
 

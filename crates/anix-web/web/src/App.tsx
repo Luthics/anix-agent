@@ -12,7 +12,11 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { LightNodeWorkspace } from './components/LightNodeWorkspace';
 import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationInboxModal } from './components/NotificationInboxModal';
-import { PluginHostView } from './components/PluginHostView';
+import {
+  PluginHostView,
+  type PluginCreateSessionPayload,
+  type PluginNavigateTarget,
+} from './components/PluginHostView';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
@@ -38,6 +42,7 @@ import {
 import { useAttentionTracker } from './hooks/useAttentionTracker';
 import { useClusterEvents } from './hooks/useClusterEvents';
 import { useClusterSessions } from './hooks/useClusterSessions';
+import { usePluginBadges } from './hooks/usePluginBadges';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
 import { copyTextToClipboard } from './lib/clipboard';
 import { cleanSessionTitle } from './lib/format';
@@ -63,7 +68,7 @@ import { hasDeviceTools } from './lib/deviceTools';
 import { isLightNode, isOnlineWorkbenchGateway } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
 import { resolveCtrlDigitTarget } from './lib/sidebarNav';
-import type { GlobalMeshNode, InstalledPluginDto } from './types';
+import type { GlobalMeshNode, InstalledPluginDto, PluginNotifyDto } from './types';
 
 const STARTERS = [
   'Summarize this repository architecture',
@@ -78,7 +83,7 @@ function HeroBrandMark() {
       <rect width="24" height="24" rx="7" fill="currentColor" />
       <path
         d="M12 5.4L17.9 18.2H14.95L13.7 15.35H10.3L9.05 18.2H6.1L12 5.4ZM12 10.4L10.95 13.15H13.05L12 10.4Z"
-        fill="var(--dsw-alias-label-primary-inverted)"
+        fill="var(--anix-alias-label-primary-inverted)"
       />
     </svg>
   );
@@ -90,7 +95,8 @@ export function App() {
   const restoringFromPopstateRef = useRef(false);
   const lastSyncedPathRef = useRef<string | null>(null);
 
-  const { pref: themePref, setPref: setThemePref } = useTheme();
+  const themeController = useTheme();
+  const { pref: themePref, setPref: setThemePref, refreshThemes } = themeController;
   const {
     prefs: displayPrefs,
     updatePrefs: updateDisplayPrefs,
@@ -114,6 +120,12 @@ export function App() {
   );
   const [activePluginId, setActivePluginId] = useState<string | null>(() =>
     initialRoute.view === 'plugin' ? initialRoute.pluginId : null,
+  );
+  const [activePluginMenuId, setActivePluginMenuId] = useState<string | null>(() =>
+    initialRoute.view === 'plugin' ? initialRoute.menuId : null,
+  );
+  const [activePluginSubpath, setActivePluginSubpath] = useState<string | null>(() =>
+    initialRoute.view === 'plugin' ? initialRoute.subpath : null,
   );
   const [installedPlugins, setInstalledPlugins] = useState<InstalledPluginDto[]>([]);
   const [workflowRunId, setWorkflowRunId] = useState<string | null>(() => {
@@ -684,19 +696,95 @@ export function App() {
     if (clusterEvents.pluginsRev > 0 && clusterEvents.pluginsRev !== lastPluginsRevRef.current) {
       lastPluginsRevRef.current = clusterEvents.pluginsRev;
       void refreshPlugins();
+      void refreshThemes();
     }
-  }, [clusterEvents.pluginsRev, refreshPlugins]);
+  }, [clusterEvents.pluginsRev, refreshPlugins, refreshThemes]);
 
   const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
     setActiveView(view);
     setSettingsModalOpen(false);
   }, []);
 
-  const handleSelectPlugin = useCallback((pluginId: string) => {
-    setActivePluginId(pluginId);
-    setActiveView('plugin');
-    setSettingsModalOpen(false);
-  }, []);
+  const handleSelectPlugin = useCallback(
+    (pluginId: string, menuId: string | null = null, subpath: string | null = null) => {
+      setActivePluginId(pluginId);
+      setActivePluginMenuId(menuId);
+      setActivePluginSubpath(subpath);
+      setActiveView('plugin');
+      setSettingsModalOpen(false);
+    },
+    [],
+  );
+
+  const handlePluginNotify = useCallback(
+    (pluginId: string, notify: PluginNotifyDto) => {
+      const toastKind: 'info' | 'error' | 'success' =
+        notify.tone === 'error' || notify.tone === 'danger'
+          ? 'error'
+          : notify.tone === 'success'
+            ? 'success'
+            : 'info';
+      const summary = notify.body ? `${notify.title}: ${notify.body}` : notify.title;
+      pushToast(summary, toastKind);
+
+      if (
+        displayPrefs.desktopNotifications &&
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted' &&
+        (document.hidden || activeView !== 'plugin' || activePluginId !== pluginId)
+      ) {
+        try {
+          const n = new Notification(notify.title, {
+            body: notify.body || undefined,
+            tag: `anix-plugin:${pluginId}:${notify.menu_id ?? ''}`,
+          });
+          n.onclick = () => {
+            window.focus();
+            handleSelectPlugin(pluginId, notify.menu_id ?? null, notify.subpath ?? null);
+            n.close();
+          };
+          if (displayPrefs.desktopNotifySound) {
+            playNotificationChime(toastKind === 'error' ? 'approval' : 'reply');
+          }
+        } catch {
+          // Ignore browser notification errors in restricted environments.
+        }
+      }
+    },
+    [
+      activePluginId,
+      activeView,
+      displayPrefs.desktopNotifications,
+      displayPrefs.desktopNotifySound,
+      handleSelectPlugin,
+      pushToast,
+    ],
+  );
+
+  const { badgesByNavId: pluginBadges, setLocalBadge: handlePluginBadge } = usePluginBadges(
+    installedPlugins,
+    clusterEvents.pluginBadges,
+    clusterEvents.lastPluginNotify,
+    handlePluginNotify,
+  );
+
+  const handlePluginNavigate = useCallback(
+    (target: PluginNavigateTarget) => {
+      if (target.view === 'plugin') {
+        const pid = target.pluginId || activePluginId;
+        if (pid) {
+          handleSelectPlugin(pid, target.menuId ?? null, target.subpath ?? null);
+        }
+        return;
+      }
+      if (target.view === 'chat') {
+        setActiveLightNodeId(null);
+      }
+      handleChangeView(target.view);
+    },
+    [activePluginId, handleChangeView, handleSelectPlugin],
+  );
 
   // Keep browser URL path synchronized with the current view / node / session / IoT console
   // so page reloads, copied links, PWA reopens, and Back/Forward buttons always restore state.
@@ -705,7 +793,12 @@ export function App() {
       activeView === 'hive'
         ? formatAppRoute({ view: 'hive', selectedHiveNodeId })
         : activeView === 'plugin' && activePluginId
-          ? formatAppRoute({ view: 'plugin', pluginId: activePluginId })
+          ? formatAppRoute({
+              view: 'plugin',
+              pluginId: activePluginId,
+              menuId: activePluginMenuId,
+              subpath: activePluginSubpath,
+            })
           : activeView === 'workflows'
             ? formatAppRoute({ view: 'workflows', workflowRunId })
             : activeView === 'tasks'
@@ -744,7 +837,7 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [activeView, selectedHiveNodeId, activePluginId, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [activeView, selectedHiveNodeId, activePluginId, activePluginMenuId, activePluginSubpath, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
@@ -784,6 +877,8 @@ export function App() {
       if (route.view === 'plugin') {
         setActiveView('plugin');
         setActivePluginId(route.pluginId);
+        setActivePluginMenuId(route.menuId);
+        setActivePluginSubpath(route.subpath);
         return;
       }
       if (route.view === 'iot') {
@@ -898,6 +993,35 @@ export function App() {
     [activeNodeId, selectSession, primeTargetSession, handleSwitchNode, handleChangeView],
   );
 
+  const handlePluginCreateSession = useCallback(
+    async (payload: PluginCreateSessionPayload) => {
+      try {
+        const targetNode = payload.nodeId ?? activeNodeId ?? null;
+        const created = await apiCreateSession(
+          {
+            cwd: payload.cwd,
+            title: payload.title,
+            acp_profile: payload.acpProfile,
+          },
+          targetNode,
+        );
+        handleOpenAgentSession(targetNode, created.session_id);
+        if (payload.prompt && payload.prompt.trim()) {
+          composerInsertSeqRef.current += 1;
+          setComposerExternalInsert({
+            id: composerInsertSeqRef.current,
+            text: payload.prompt,
+            mode: 'replace',
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        pushToast(msg, 'error');
+      }
+    },
+    [activeNodeId, handleOpenAgentSession, pushToast],
+  );
+
   const recentDirs = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -1003,7 +1127,7 @@ export function App() {
             } else if (target.kind === 'core') {
               handleChangeView(target.view);
             } else {
-              handleSelectPlugin(target.plugin.id);
+              handleSelectPlugin(target.pluginId, target.menuId);
             }
             return;
           }
@@ -1621,6 +1745,8 @@ export function App() {
         onChangeView={handleChangeView}
         installedPlugins={installedPlugins}
         activePluginId={activePluginId}
+        activePluginMenuId={activePluginMenuId}
+        pluginBadges={pluginBadges}
         onSelectPlugin={handleSelectPlugin}
         hiveOnlineCount={hiveOnlineCount}
         activeNodeId={activeNodeId}
@@ -1754,11 +1880,16 @@ export function App() {
         <main className="anix-center">
           <PluginHostView
             pluginId={activePluginId}
+            menuId={activePluginMenuId}
+            subpath={activePluginSubpath}
             plugin={installedPlugins.find((p) => p.id === activePluginId) ?? null}
+            activeNodeId={activeNodeId}
+            activeSessionId={snapshot?.session_id ?? null}
             isMobile={isMobile}
             onOpenMobileMenu={() => setMobileSidebarOpen(true)}
             onRefreshPlugins={() => void refreshPlugins()}
             onOpenSession={handleOpenAgentSession}
+            onCreateSession={(payload) => void handlePluginCreateSession(payload)}
             onComposePrompt={(text) => {
               setActiveLightNodeId(null);
               handleChangeView('chat');
@@ -1769,6 +1900,13 @@ export function App() {
                 mode: 'replace',
               });
             }}
+            onSetSubpath={(nextSub) => {
+              restoringFromPopstateRef.current = true;
+              setActivePluginSubpath(nextSub);
+            }}
+            onBadge={handlePluginBadge}
+            onNotify={handlePluginNotify}
+            onNavigate={handlePluginNavigate}
             onToast={pushToast}
           />
         </main>
@@ -1933,8 +2071,8 @@ export function App() {
                       maxWidth: 460,
                       padding: '20px 24px',
                       borderRadius: 14,
-                      border: '1px solid var(--dsw-alias-border-l2)',
-                      background: 'var(--dsw-alias-bg-layer-1)',
+                      border: '1px solid var(--anix-alias-border-l2)',
+                      background: 'var(--anix-alias-bg-layer-1)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 10,
@@ -1944,7 +2082,7 @@ export function App() {
                       style={{
                         fontWeight: 600,
                         fontSize: 15,
-                        color: 'var(--dsw-alias-state-error-primary)',
+                        color: 'var(--anix-alias-state-error-primary)',
                       }}
                     >
                       {nodeError.status === 403
@@ -1954,7 +2092,7 @@ export function App() {
                     <div
                       style={{
                         fontSize: 13,
-                        color: 'var(--dsw-alias-label-secondary)',
+                        color: 'var(--anix-alias-label-secondary)',
                         wordBreak: 'break-word',
                       }}
                     >
@@ -1964,7 +2102,7 @@ export function App() {
                       <div
                         style={{
                           fontSize: 12,
-                          color: 'var(--dsw-alias-label-tertiary)',
+                          color: 'var(--anix-alias-label-tertiary)',
                           lineHeight: 1.5,
                         }}
                       >
@@ -2007,7 +2145,7 @@ export function App() {
                     </div>
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, color: 'var(--dsw-alias-label-tertiary)' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, color: 'var(--anix-alias-label-tertiary)' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                       <Loader2 size={16} className="anix-spin" />
                       <span>
@@ -2225,6 +2363,7 @@ export function App() {
         onResetDisplayPrefs={resetDisplayPrefs}
         themePref={themePref}
         onChangeTheme={setThemePref}
+        themeController={themeController}
         onClose={() => setSettingsModalOpen(false)}
         onOpenSecurity={() => {
           setSecurityInitialTab('nodes');

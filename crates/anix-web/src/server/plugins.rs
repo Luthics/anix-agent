@@ -25,6 +25,14 @@ pub(super) struct PutPluginPermissionsBody {
     scopes: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct PostPluginEventsBody {
+    #[serde(default)]
+    badges: Option<std::collections::BTreeMap<String, PluginBadgeState>>,
+    #[serde(default)]
+    notify: Option<PluginNotifyPayload>,
+}
+
 pub(super) fn is_remote_hive_caller(headers: &HeaderMap) -> bool {
     headers
         .get("x-anix-verified-caller")
@@ -126,6 +134,8 @@ pub(super) async fn api_list_plugins(
     let plugins_dir = state.engine.plugins_dir();
     let store_dir = state.engine.peer_store_dir();
     let perms_path = state.engine.plugin_permissions_path();
+    let provides_status = state.plugin_caps.status_snapshot();
+    let all_badges = state.cluster_events.plugin_badges_snapshot();
     match tokio::task::spawn_blocking(move || {
         let plugins = discover_plugins(&plugins_dir);
         let policy = PeerStore::open(store_dir).load_policy();
@@ -141,6 +151,8 @@ pub(super) async fn api_list_plugins(
                     .cloned()
                     .collect();
                 let granted_scopes = perm_store.effective_scopes(&p.manifest);
+                let prov_status = provides_status.get(&p.manifest.id);
+                let badges = all_badges.get(&p.manifest.id);
                 serde_json::json!({
                     "id": p.manifest.id,
                     "name": p.manifest.name,
@@ -148,6 +160,10 @@ pub(super) async fn api_list_plugins(
                     "description": p.manifest.description,
                     "icon": p.manifest.icon,
                     "entry": p.manifest.entry,
+                    "menus": p.manifest.menus,
+                    "themes": p.manifest.themes,
+                    "default_pinned": p.manifest.default_pinned,
+                    "status": p.manifest.status,
                     "bin": p.manifest.bin,
                     "context": p.manifest.context,
                     "mention": p.manifest.mention,
@@ -155,6 +171,10 @@ pub(super) async fn api_list_plugins(
                     "synced_namespaces": synced_ns,
                     "permissions": p.manifest.permissions,
                     "granted_scopes": granted_scopes,
+                    "provides": p.manifest.provides,
+                    "provides_status": prov_status,
+                    "badges": badges,
+                    "service_autostart": p.manifest.service.as_ref().is_some_and(|s| s.autostart),
                     "has_ui": p.has_ui,
                     "has_bin": p.has_bin,
                     "has_service": p.has_service,
@@ -200,14 +220,103 @@ pub(super) async fn api_reload_plugin(
     }
     if id == "_all" {
         state.plugin_services.stop_all();
+        state.cluster_events.clear_plugin_badges(None);
     } else {
         state.plugin_services.stop_plugin(&id);
+        state.cluster_events.clear_plugin_badges(Some(&id));
+    }
+    state.plugin_caps.trigger_refresh(true);
+    {
+        let mgr = Arc::clone(&state.plugin_services);
+        let plugins_dir = state.engine.plugins_dir();
+        let perms_path = state.engine.plugin_permissions_path();
+        tokio::task::spawn_blocking(move || mgr.start_autostart_plugins(&plugins_dir, &perms_path));
     }
     let rev = state.cluster_events.notify_plugins_changed();
     Json(serde_json::json!({
         "ok": true,
         "plugin_id": id,
         "plugins_rev": rev,
+    }))
+    .into_response()
+}
+
+/// `POST /api/plugins/{id}/events` — push live sidebar badge counts & optional desktop
+/// notifications for plugin `{id}` without keeping any hidden iframe mounted.
+///
+/// Accepts either standard local auth (local IPC / authenticated browser session) OR a valid
+/// `X-Anix-Plugin-Token` belonging to the running local service subprocess for `{id}`.
+/// Remote Hive callers are strictly forbidden so untrusted peers cannot spoof local UI alerts.
+pub(super) async fn api_post_plugin_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<PostPluginEventsBody>,
+) -> Response {
+    if is_remote_hive_caller(&headers) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "plugin events are restricted to local host callers",
+        );
+    }
+    let clean_id = match workbench_core::plugins::validate_plugin_id(&id) {
+        Ok(c) => c,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let service_token_ok = headers
+        .get("x-anix-plugin-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|tok| state.plugin_services.verify_service_token(&clean_id, tok));
+    if !service_token_ok && let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+
+    let plugins_dir = state.engine.plugins_dir();
+    let check_id = clean_id.clone();
+    let exists = tokio::task::spawn_blocking(move || load_plugin(&plugins_dir, &check_id).is_ok())
+        .await
+        .unwrap_or(false);
+    if !exists {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("plugin `{clean_id}` is not installed"),
+        );
+    }
+
+    let notify = body.notify.and_then(|mut n| {
+        n.title = n.title.trim().to_owned();
+        if n.title.is_empty() {
+            return None;
+        }
+        if n.title.len() > 160 {
+            n.title.truncate(160);
+        }
+        n.body = n
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(400).collect());
+        n.menu_id = n
+            .menu_id
+            .as_deref()
+            .and_then(|m| workbench_core::plugins::validate_plugin_scope(m).ok());
+        n.subpath = n
+            .subpath
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('/').to_owned())
+            .filter(|s| !s.is_empty() && s.len() <= 240 && !s.contains(".."));
+        Some(n)
+    });
+
+    let active_badges = state
+        .cluster_events
+        .update_plugin_events(&clean_id, body.badges, notify);
+    Json(serde_json::json!({
+        "ok": true,
+        "plugin_id": clean_id,
+        "badges": active_badges,
     }))
     .into_response()
 }
@@ -273,6 +382,7 @@ pub(super) async fn api_put_plugin_permissions(
     let plugins_dir = state.engine.plugins_dir();
     let perms_path = state.engine.plugin_permissions_path();
     let mgr = Arc::clone(&state.plugin_services);
+    let plugin_caps = Arc::clone(&state.plugin_caps);
     let requested = body.scopes;
     match tokio::task::spawn_blocking(move || {
         let plugin = load_plugin(&plugins_dir, &id)?;
@@ -281,7 +391,10 @@ pub(super) async fn api_put_plugin_permissions(
         mgr.notify_permissions_changed(&plugin.manifest.id);
         if granted.is_empty() {
             mgr.stop_plugin(&plugin.manifest.id);
+        } else if perm_store.allows_service_autostart(&plugin.manifest) {
+            let _ = mgr.ensure_running(&plugin);
         }
+        plugin_caps.trigger_refresh(true);
         Ok::<_, String>((plugin, granted))
     })
     .await
@@ -562,12 +675,17 @@ async fn serve_plugin_asset_inner(
         let plugin = load_plugin(&plugins_dir, &plugin_id)?;
         let rel = match rel_asset {
             Some(r) if !r.trim().is_empty() => r,
-            _ => plugin.manifest.entry.clone().ok_or_else(|| {
-                format!(
-                    "plugin `{}` does not declare a UI `entry`",
-                    plugin.manifest.id
-                )
-            })?,
+            _ => plugin
+                .manifest
+                .entry
+                .clone()
+                .or_else(|| plugin.manifest.menus.first().map(|m| m.entry.clone()))
+                .ok_or_else(|| {
+                    format!(
+                        "plugin `{}` does not declare a UI `entry` or `menus`",
+                        plugin.manifest.id
+                    )
+                })?,
         };
         let resolved = resolve_contained_plugin_path(&plugin.dir, &rel)?;
         let bytes = std::fs::read(&resolved)

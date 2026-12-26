@@ -18,6 +18,8 @@ export type AppRoute =
   | {
       view: 'plugin';
       pluginId: string;
+      menuId: string | null;
+      subpath: string | null;
     }
   | {
       view: 'iot';
@@ -92,9 +94,13 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
   }
 
   if (segs[0] === 'p' && segs[1]) {
+    const menuId = segs[2] || null;
+    const subpath = segs.length > 3 ? segs.slice(3).join('/') : null;
     return {
       view: 'plugin',
       pluginId: segs[1],
+      menuId,
+      subpath,
     };
   }
 
@@ -153,7 +159,16 @@ export function formatAppRoute(route: AppRoute): string {
       : '/tasks';
   }
   if (route.view === 'plugin') {
-    return `/p/${encodeURIComponent(route.pluginId)}`;
+    const base = `/p/${encodeURIComponent(route.pluginId)}`;
+    if (!route.menuId) return base;
+    const withMenu = `${base}/${encodeURIComponent(route.menuId)}`;
+    if (!route.subpath) return withMenu;
+    const encodedSub = route.subpath
+      .split('/')
+      .filter((s) => s.length > 0)
+      .map(encodeURIComponent)
+      .join('/');
+    return encodedSub ? `${withMenu}/${encodedSub}` : withMenu;
   }
   if (route.view === 'iot') {
     return `/iot/${encodeURIComponent(route.lightNodeId)}`;

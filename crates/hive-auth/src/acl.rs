@@ -117,7 +117,7 @@ impl Action {
                 if sub == "permissions" && !method.eq_ignore_ascii_case("GET") {
                     return Self::InternalAdmin;
                 }
-                if sub == "reload" {
+                if sub == "reload" || sub == "events" {
                     return Self::InternalAdmin;
                 }
                 if sub == "service" {
@@ -139,6 +139,7 @@ impl Action {
             || clean.starts_with("api/config/")
             || clean == "api/acp/install"
             || (clean.starts_with("api/locales/") && !method.eq_ignore_ascii_case("GET"))
+            || (clean.starts_with("api/themes/") && !method.eq_ignore_ascii_case("GET"))
         {
             return Self::ConfigAdmin;
         }

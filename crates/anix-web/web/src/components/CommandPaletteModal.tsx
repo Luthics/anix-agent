@@ -41,7 +41,11 @@ import {
 import { filterUserCapabilities, isLightNode } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
 import { renderPluginIcon } from '../lib/pluginIcon';
-import { formatCtrlDigitShortcut, getCtrlDigitForNavId } from '../lib/sidebarNav';
+import {
+  buildSidebarNavRegistry,
+  formatCtrlDigitShortcut,
+  getCtrlDigitForNavId,
+} from '../lib/sidebarNav';
 import type { GlobalMeshNode, InstalledPluginDto } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
@@ -54,7 +58,7 @@ interface CommandPaletteModalProps {
   activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
   installedPlugins?: InstalledPluginDto[];
   sidebarPinnedNavIds?: string[] | null;
-  onSelectPlugin?: (pluginId: string) => void;
+  onSelectPlugin?: (pluginId: string, menuId?: string | null) => void;
   activeNodeId: string | null;
   activeSessionId: string | null;
   gateways: GlobalMeshNode[];
@@ -542,18 +546,20 @@ export function CommandPaletteModal({
           onSelect: () =>
             runAndClose(() => onChangeView(activeView === 'tasks' ? 'chat' : 'tasks')),
         },
-        ...installedPlugins
-          .filter((p) => p.has_ui)
-          .map((p) => ({
-            id: `act:plugin:${p.id}`,
-            title: t('cmdk.act_plugin', { name: p.name }),
-            subtitle: p.description || t('cmdk.act_plugin_sub', { id: p.id }),
+        ...buildSidebarNavRegistry(installedPlugins)
+          .filter((item): item is Extract<typeof item, { kind: 'plugin' }> => item.kind === 'plugin')
+          .map((item) => ({
+            id: `act:${item.id}`,
+            title: t('cmdk.act_plugin', { name: item.label }),
+            subtitle:
+              item.description ||
+              (item.menu ? item.plugin.name : t('cmdk.act_plugin_sub', { id: item.pluginId })),
             shortcut: formatCtrlDigitShortcut(
-              getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, `plugin:${p.id}`),
+              getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, item.id),
             ),
-            icon: renderPluginIcon(p.icon, 15),
-            searchText: `plugin ${p.id} ${p.name} ${p.description} ${p.namespaces.join(' ')}`,
-            onSelect: () => runAndClose(() => onSelectPlugin?.(p.id)),
+            icon: renderPluginIcon(item.icon, 15),
+            searchText: `plugin ${item.pluginId} ${item.menuId ?? ''} ${item.label} ${item.plugin.name} ${item.description} ${item.plugin.namespaces.join(' ')}`,
+            onSelect: () => runAndClose(() => onSelectPlugin?.(item.pluginId, item.menuId)),
           })),
         {
           id: 'act:usage-analytics',

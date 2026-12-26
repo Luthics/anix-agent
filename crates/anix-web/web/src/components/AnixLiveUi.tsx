@@ -44,11 +44,11 @@ export interface AnixLiveUiProps {
 type Tone = 'default' | 'neutral' | 'accent' | 'info' | 'success' | 'warn' | 'danger';
 
 const CHART_COLORS = [
-  'var(--dsw-alias-state-business-primary)',
-  'var(--dsw-alias-state-success-primary)',
-  'var(--dsw-static-violet-400)',
-  'var(--dsw-alias-state-warn-primary)',
-  'var(--dsw-alias-state-error-primary)',
+  'var(--anix-alias-state-business-primary)',
+  'var(--anix-alias-state-success-primary)',
+  'var(--anix-static-violet-400)',
+  'var(--anix-alias-state-warn-primary)',
+  'var(--anix-alias-state-error-primary)',
   '#06b6d4',
 ];
 
@@ -791,7 +791,7 @@ function LiveChart({
                         cy={p.y}
                         r={hoverIdx === i ? 4.5 : count <= 14 ? 2.8 : 0}
                         fill={s.color}
-                        stroke="var(--dsw-alias-bg-layer-1)"
+                        stroke="var(--anix-alias-bg-layer-1)"
                         strokeWidth={1.5}
                       />
                     ))}

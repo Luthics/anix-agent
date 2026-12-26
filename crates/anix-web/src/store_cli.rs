@@ -755,8 +755,19 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
                 } else {
                     p.manifest.namespaces.join(",")
                 };
+                let prov_caps: Vec<String> = p
+                    .manifest
+                    .provides
+                    .iter()
+                    .flat_map(|s| s.capabilities.iter().cloned())
+                    .collect();
+                let provides_suffix = if prov_caps.is_empty() {
+                    String::new()
+                } else {
+                    format!("  provides=[{}]", prov_caps.join(","))
+                };
                 println!(
-                    "  {:<18} v{:<8} [{:<10}] perms={:<14} ns={:<14} {}",
+                    "  {:<18} v{:<8} [{:<10}] perms={:<14} ns={:<14} {}{provides_suffix}",
                     p.manifest.id, p.manifest.version, caps, perms_str, ns, p.manifest.name
                 );
             }
@@ -970,6 +981,16 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
             };
             match perm_store.grant_scope(&plugin.manifest, &scope) {
                 Ok(granted) => {
+                    let web_sock = resolve_web_sock(args.socket.as_deref());
+                    let _ = local_web_ipc_json(
+                        &web_sock,
+                        "POST",
+                        &format!(
+                            "/api/plugins/{}/reload",
+                            percent_encode_segment(&plugin.manifest.id)
+                        ),
+                        Some("{}"),
+                    );
                     if as_json {
                         println!(
                             "{}",
@@ -1012,6 +1033,16 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
             };
             match perm_store.revoke_scope(&plugin.manifest, &scope) {
                 Ok(granted) => {
+                    let web_sock = resolve_web_sock(args.socket.as_deref());
+                    let _ = local_web_ipc_json(
+                        &web_sock,
+                        "POST",
+                        &format!(
+                            "/api/plugins/{}/reload",
+                            percent_encode_segment(&plugin.manifest.id)
+                        ),
+                        Some("{}"),
+                    );
                     if as_json {
                         println!(
                             "{}",

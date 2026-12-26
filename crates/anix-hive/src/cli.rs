@@ -13,9 +13,8 @@ use uuid::Uuid;
 use crate::maildir::MultiDirWatcher;
 use crate::{
     HiveRouter, HiveStackConfig, LogicalTarget, MaildirEnvelope, MaildirHeaders, RouterConfig,
-    RoutingMeta, TopologySnapshot, install_shutdown_handler, maildir,
-    mesh_http, net, registry, resolve_default_config_path, run_relay_server_with_options,
-    starter_config_toml,
+    RoutingMeta, TopologySnapshot, install_shutdown_handler, maildir, mesh_http, net, registry,
+    resolve_default_config_path, run_relay_server_with_options, starter_config_toml,
     user_config_path,
 };
 use hive_router::{Endpoint, KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind, PeerCard};
@@ -27,6 +26,30 @@ pub enum HiveCommand {
     /// Show live Hive cluster topology, online peers, and capabilities.
     Status {
         /// Emit machine-readable JSON topology (includes all peers & capabilities).
+        #[arg(long)]
+        json: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Discover cluster nodes ranked by capability tag, labels, taints, and latency.
+    Find {
+        /// Capability tag or prefix wildcard (e.g. `proxy.http`, `update.source`, `proxy.*`).
+        #[arg(long = "cap")]
+        cap: Option<String>,
+        /// Required node label selector (`key=value`, repeatable, e.g. `--label os=linux`).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Taint toleration (e.g. `--toleration prod:NoSchedule`, repeatable).
+        #[arg(long = "toleration")]
+        tolerations: Vec<String>,
+        /// Exclude the local querying node from returned candidates.
+        #[arg(long)]
+        exclude_self: bool,
+        /// Return at most N ranked candidates.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
         /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
@@ -450,6 +473,15 @@ pub enum DlqAction {
 pub fn run(command: HiveCommand) -> ExitCode {
     match command {
         HiveCommand::Status { json, socket } => run_status(json, socket),
+        HiveCommand::Find {
+            cap,
+            labels,
+            tolerations,
+            exclude_self,
+            limit,
+            json,
+            socket,
+        } => run_find(cap, labels, tolerations, exclude_self, limit, json, socket),
         HiveCommand::Join {
             target,
             node_id,
@@ -2167,9 +2199,9 @@ fn run_status(as_json: bool, socket: Option<PathBuf>) -> ExitCode {
             } else {
                 println!("  relay:   none (P2P mode)");
             }
-            if !topo.labels.is_empty() {
-                let lbls: Vec<String> = topo
-                    .labels
+            let visible_labels = crate::capabilities::strip_internal_labels(&topo.labels);
+            if !visible_labels.is_empty() {
+                let lbls: Vec<String> = visible_labels
                     .iter()
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
@@ -2208,6 +2240,71 @@ fn run_status(as_json: bool, socket: Option<PathBuf>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_find(
+    cap: Option<String>,
+    raw_labels: Vec<String>,
+    tolerations: Vec<String>,
+    exclude_self: bool,
+    limit: Option<usize>,
+    as_json: bool,
+    socket: Option<PathBuf>,
+) -> ExitCode {
+    let mut labels = BTreeMap::new();
+    for raw in raw_labels {
+        match crate::capabilities::parse_label_selector(&raw) {
+            Ok((k, v)) => {
+                labels.insert(k, v);
+            }
+            Err(err) => {
+                eprintln!("anix-agent hive find: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let topo = match fetch_live_topology(socket) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("anix-agent hive find: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let query = crate::capabilities::CapabilityQuery {
+        capability: cap.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        labels,
+        tolerations,
+        exclude_self,
+        limit,
+    };
+    let matches = crate::capabilities::find_in_topology(&topo, &query);
+    if as_json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "node_id": topo.node_id,
+            "query": query,
+            "count": matches.len(),
+            "matches": matches,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return if matches.is_empty() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+    if matches.is_empty() {
+        println!("◈ anix-agent hive find: no matching nodes");
+        return ExitCode::FAILURE;
+    }
+    println!("◈ anix-agent hive find ({} match(es))", matches.len());
+    for line in crate::capabilities::format_matches_summary(&matches) {
+        println!("{line}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_ping(target: String, count: u32, timeout: u64, socket: Option<PathBuf>) -> ExitCode {

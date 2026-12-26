@@ -165,7 +165,7 @@ export function FilePreviewModal({
             )}
             <span
               style={{
-                fontFamily: 'var(--ds-font-family-code)',
+                fontFamily: 'var(--anix-font-family-code)',
                 fontSize: 12.5,
                 fontWeight: 600,
                 overflow: 'hidden',
@@ -187,8 +187,8 @@ export function FilePreviewModal({
                   fontSize: 11,
                   padding: '1px 6px',
                   borderRadius: 6,
-                  background: 'var(--dsw-alias-bg-secondary)',
-                  color: 'var(--dsw-alias-label-secondary)',
+                  background: 'var(--anix-alias-bg-secondary)',
+                  color: 'var(--anix-alias-label-secondary)',
                   flexShrink: 0,
                 }}
               >
@@ -259,7 +259,7 @@ export function FilePreviewModal({
                 justifyContent: 'center',
                 gap: 8,
                 padding: 40,
-                color: 'var(--dsw-alias-label-secondary)',
+                color: 'var(--anix-alias-label-secondary)',
               }}
             >
               <Loader2 size={16} className="spin" />
@@ -272,10 +272,10 @@ export function FilePreviewModal({
               style={{
                 padding: 14,
                 borderRadius: 8,
-                background: 'var(--dsw-alias-bg-secondary)',
-                color: 'var(--dsw-alias-state-error-primary)',
+                background: 'var(--anix-alias-bg-secondary)',
+                color: 'var(--anix-alias-state-error-primary)',
                 fontSize: 13,
-                fontFamily: 'var(--ds-font-family-code)',
+                fontFamily: 'var(--anix-font-family-code)',
                 whiteSpace: 'pre-wrap',
                 wordBreak: 'break-word',
               }}
@@ -292,7 +292,7 @@ export function FilePreviewModal({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   fontSize: 11.5,
-                  color: 'var(--dsw-alias-label-tertiary)',
+                  color: 'var(--anix-alias-label-tertiary)',
                 }}
               >
                 <span>
@@ -339,7 +339,7 @@ export function FilePreviewModal({
 
           {data && data.kind === 'dir' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, overflow: 'auto', flex: 1 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
                 <span>
                   {data.entries.length} item(s){data.truncated ? ' (showing first 500)' : ''}
                 </span>
@@ -368,7 +368,7 @@ export function FilePreviewModal({
                       justifyContent: 'space-between',
                       padding: '6px 10px',
                       textAlign: 'left',
-                      fontFamily: 'var(--ds-font-family-code)',
+                      fontFamily: 'var(--anix-font-family-code)',
                       fontSize: 12.5,
                     }}
                   >
@@ -379,7 +379,7 @@ export function FilePreviewModal({
                         {entry.is_dir ? '/' : ''}
                       </span>
                     </span>
-                    <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', flexShrink: 0 }}>
+                    <span style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)', flexShrink: 0 }}>
                       {entry.is_dir ? 'dir' : fmtBytes(entry.size)}
                     </span>
                   </button>
@@ -399,8 +399,8 @@ export function FilePreviewModal({
                     gap: 8,
                     padding: '28px 20px',
                     borderRadius: 10,
-                    background: 'var(--dsw-alias-bg-secondary)',
-                    color: 'var(--dsw-alias-label-secondary)',
+                    background: 'var(--anix-alias-bg-secondary)',
+                    color: 'var(--anix-alias-label-secondary)',
                     fontSize: 13,
                   }}
                 >
@@ -440,13 +440,13 @@ export function FilePreviewModal({
                       maxWidth: '100%',
                       maxHeight: '68vh',
                       borderRadius: 8,
-                      border: '1px solid var(--dsw-alias-border-primary)',
+                      border: '1px solid var(--anix-alias-border-primary)',
                       background: 'rgba(255, 255, 255, 0.025)',
                     }}
                   />
                 </a>
               )}
-              <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+              <span style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
                 {data.mime} · {fmtBytes(data.size)}
               </span>
             </div>
@@ -460,12 +460,12 @@ export function FilePreviewModal({
                 alignItems: 'center',
                 gap: 10,
                 padding: 32,
-                color: 'var(--dsw-alias-label-secondary)',
+                color: 'var(--anix-alias-label-secondary)',
               }}
             >
               <FileText size={28} />
               <div style={{ fontWeight: 600 }}>{data.name}</div>
-              <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+              <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)' }}>
                 Binary file ({data.mime} · {fmtBytes(data.size)}) — cannot preview as text
               </div>
               <a

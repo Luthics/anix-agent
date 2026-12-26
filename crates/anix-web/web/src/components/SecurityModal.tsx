@@ -279,12 +279,12 @@ export function SecurityModal({
             {certs?.cluster_fp && (
               <span
                 style={{
-                  fontFamily: 'var(--ds-font-family-code)',
+                  fontFamily: 'var(--anix-font-family-code)',
                   fontSize: 11,
                   padding: '1px 6px',
                   borderRadius: 6,
-                  background: 'var(--dsw-alias-bg-layer-2)',
-                  color: 'var(--dsw-alias-label-tertiary)',
+                  background: 'var(--anix-alias-bg-layer-2)',
+                  color: 'var(--anix-alias-label-tertiary)',
                 }}
               >
                 {certs.cluster_fp}
@@ -313,7 +313,7 @@ export function SecurityModal({
             display: 'flex',
             gap: 6,
             padding: '8px 16px',
-            borderBottom: '1px solid var(--dsw-alias-border-l3)',
+            borderBottom: '1px solid var(--anix-alias-border-l3)',
           }}
         >
           <button
@@ -363,8 +363,8 @@ export function SecurityModal({
                   style={{
                     padding: 12,
                     borderRadius: 10,
-                    border: '1px solid var(--dsw-alias-border-l3)',
-                    background: 'var(--dsw-alias-bg-layer-2)',
+                    border: '1px solid var(--anix-alias-border-l3)',
+                    background: 'var(--anix-alias-bg-layer-2)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 10,
@@ -460,13 +460,13 @@ export function SecurityModal({
                         gap: 8,
                         padding: '8px 10px',
                         borderRadius: 8,
-                        background: 'var(--dsw-alias-bg-layer-1)',
-                        border: '1px solid var(--dsw-alias-border-l3)',
+                        background: 'var(--anix-alias-bg-layer-1)',
+                        border: '1px solid var(--anix-alias-border-l3)',
                       }}
                     >
                       <code
                         style={{
-                          fontFamily: 'var(--ds-font-family-code)',
+                          fontFamily: 'var(--anix-font-family-code)',
                           fontSize: 11.5,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
@@ -488,7 +488,7 @@ export function SecurityModal({
                   )}
                 </div>
               ) : (
-                <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)' }}>
                   This node is a non-admin member ({certs?.local_cert?.role ?? 'worker'}). Switch to
                   any peer-equal <code>admin</code> node in the Cluster Trust Ring to issue invite
                   tickets or revoke certificates.
@@ -513,7 +513,7 @@ export function SecurityModal({
                         style={{
                           fontWeight: 400,
                           fontSize: 11.5,
-                          color: 'var(--dsw-alias-label-tertiary)',
+                          color: 'var(--anix-alias-label-tertiary)',
                         }}
                       >
                         epoch={certs.ring_epoch}
@@ -528,12 +528,12 @@ export function SecurityModal({
                           fontSize: 12,
                           padding: '3px 8px',
                           borderRadius: 6,
-                          border: '1px solid var(--dsw-alias-border-l3)',
-                          background: 'var(--dsw-alias-bg-layer-2)',
+                          border: '1px solid var(--anix-alias-border-l3)',
+                          background: 'var(--anix-alias-bg-layer-2)',
                         }}
                       >
                         <b>{adm.node_id}</b>{' '}
-                        <code style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        <code style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
                           {adm.key_fp}
                         </code>
                       </span>
@@ -557,7 +557,7 @@ export function SecurityModal({
                     Locally Issued Certificates ({certs?.issued?.length ?? (certs?.local_cert ? 1 : 0)})
                   </span>
                   {certs?.crl_rev != null && (
-                    <span style={{ fontWeight: 400, fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                    <span style={{ fontWeight: 400, fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)' }}>
                       CRL rev={certs.crl_rev} · revoked={certs.revoked_nodes?.length ?? 0}
                     </span>
                   )}
@@ -568,7 +568,7 @@ export function SecurityModal({
                     style={{
                       padding: '8px 10px',
                       borderRadius: 8,
-                      border: '1px solid var(--dsw-alias-border-l3)',
+                      border: '1px solid var(--anix-alias-border-l3)',
                       fontSize: 12.5,
                     }}
                   >
@@ -589,7 +589,7 @@ export function SecurityModal({
                         gap: 10,
                         padding: '8px 10px',
                         borderRadius: 8,
-                        border: '1px solid var(--dsw-alias-border-l3)',
+                        border: '1px solid var(--anix-alias-border-l3)',
                         opacity: rec.revoked ? 0.55 : 1,
                       }}
                     >
@@ -603,7 +603,7 @@ export function SecurityModal({
                               fontSize: 11,
                               padding: '1px 6px',
                               borderRadius: 6,
-                              background: 'var(--dsw-alias-bg-layer-2)',
+                              background: 'var(--anix-alias-bg-layer-2)',
                             }}
                           >
                             {rec.role}
@@ -615,7 +615,7 @@ export function SecurityModal({
                                 fontSize: 11,
                                 padding: '1px 6px',
                                 borderRadius: 6,
-                                background: 'var(--dsw-alias-bg-layer-3)',
+                                background: 'var(--anix-alias-bg-layer-3)',
                               }}
                             >
                               tag:{t}
@@ -625,7 +625,7 @@ export function SecurityModal({
                             <span
                               style={{
                                 fontSize: 11,
-                                color: 'var(--dsw-alias-state-error-primary)',
+                                color: 'var(--anix-alias-state-error-primary)',
                                 fontWeight: 600,
                               }}
                             >
@@ -635,9 +635,9 @@ export function SecurityModal({
                         </div>
                         <div
                           style={{
-                            fontFamily: 'var(--ds-font-family-code)',
+                            fontFamily: 'var(--anix-font-family-code)',
                             fontSize: 11,
-                            color: 'var(--dsw-alias-label-tertiary)',
+                            color: 'var(--anix-alias-label-tertiary)',
                           }}
                         >
                           {rec.key_fp} · issued {fmtDate(rec.issued_at)}
@@ -652,7 +652,7 @@ export function SecurityModal({
                           onClick={() => void handleRevokeNode(rec.node_id)}
                           style={{
                             fontSize: 12,
-                            color: 'var(--dsw-alias-state-error-primary)',
+                            color: 'var(--anix-alias-state-error-primary)',
                             display: 'inline-flex',
                             alignItems: 'center',
                             gap: 4,
@@ -673,7 +673,7 @@ export function SecurityModal({
           {tab === 'policy' && (
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                <span style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
                   Default-Deny rules signed by any Admin in the Trust Ring (<code>SignedPolicy</code>) and synced over APQT/1.
                 </span>
                 {isCa && (
@@ -707,8 +707,8 @@ export function SecurityModal({
                     padding: '20px 12px',
                     textAlign: 'center',
                     fontSize: 12.5,
-                    color: 'var(--dsw-alias-label-tertiary)',
-                    border: '1px dashed var(--dsw-alias-border-l3)',
+                    color: 'var(--anix-alias-label-tertiary)',
+                    border: '1px dashed var(--anix-alias-border-l3)',
                     borderRadius: 10,
                   }}
                 >
@@ -721,8 +721,8 @@ export function SecurityModal({
                     style={{
                       padding: 10,
                       borderRadius: 10,
-                      border: '1px solid var(--dsw-alias-border-l3)',
-                      background: 'var(--dsw-alias-bg-layer-2)',
+                      border: '1px solid var(--anix-alias-border-l3)',
+                      background: 'var(--anix-alias-bg-layer-2)',
                       display: 'grid',
                       gridTemplateColumns: '1fr 1fr auto',
                       gap: 8,
@@ -734,7 +734,7 @@ export function SecurityModal({
                       <input
                         type="text"
                         className="anix-modal-input"
-                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--anix-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="tag:dev"
                         value={r.src}
@@ -750,7 +750,7 @@ export function SecurityModal({
                       <input
                         type="text"
                         className="anix-modal-input"
-                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--anix-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="tag:dev, tag:builder"
                         value={r.dst}
@@ -779,7 +779,7 @@ export function SecurityModal({
                       <input
                         type="text"
                         className="anix-modal-input"
-                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--anix-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="cap:*, workbench:read, workbench:write"
                         value={r.allow}
@@ -795,7 +795,7 @@ export function SecurityModal({
                       <input
                         type="text"
                         className="anix-modal-input"
-                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--anix-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="cap:spawn.*"
                         value={r.deny}
@@ -831,14 +831,14 @@ export function SecurityModal({
           {tab === 'sessions' && (
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                <span style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
                   Active <code>HttpOnly; SameSite=Strict</code> browser sessions paired with this host.
                 </span>
                 {sessions.length > 0 && (
                   <button
                     type="button"
                     className="anix-btn"
-                    style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}
+                    style={{ fontSize: 12, color: 'var(--anix-alias-state-error-primary)' }}
                     disabled={revokingSess === 'all'}
                     onClick={() => void handleRevokeSession('all')}
                   >
@@ -853,7 +853,7 @@ export function SecurityModal({
                     padding: '20px 12px',
                     textAlign: 'center',
                     fontSize: 12.5,
-                    color: 'var(--dsw-alias-label-tertiary)',
+                    color: 'var(--anix-alias-label-tertiary)',
                   }}
                 >
                   No paired remote browser sessions (loopback localhost access requires no session).
@@ -869,7 +869,7 @@ export function SecurityModal({
                       gap: 10,
                       padding: '8px 10px',
                       borderRadius: 8,
-                      border: '1px solid var(--dsw-alias-border-l3)',
+                      border: '1px solid var(--anix-alias-border-l3)',
                     }}
                   >
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -882,8 +882,8 @@ export function SecurityModal({
                               fontWeight: 500,
                               padding: '1px 6px',
                               borderRadius: 999,
-                              background: 'var(--dsw-alias-bg-layer-2)',
-                              color: 'var(--dsw-alias-label-secondary)',
+                              background: 'var(--anix-alias-bg-layer-2)',
+                              color: 'var(--anix-alias-label-secondary)',
                             }}
                           >
                             {parseDeviceOs(s.user_agent)}
@@ -892,9 +892,9 @@ export function SecurityModal({
                       </span>
                       <span
                         style={{
-                          fontFamily: 'var(--ds-font-family-code)',
+                          fontFamily: 'var(--anix-font-family-code)',
                           fontSize: 11,
-                          color: 'var(--dsw-alias-label-tertiary)',
+                          color: 'var(--anix-alias-label-tertiary)',
                         }}
                         title={s.user_agent || undefined}
                       >
@@ -907,7 +907,7 @@ export function SecurityModal({
                       className="anix-btn"
                       disabled={revokingSess === s.session_id}
                       onClick={() => void handleRevokeSession(s.session_id)}
-                      style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}
+                      style={{ fontSize: 12, color: 'var(--anix-alias-state-error-primary)' }}
                     >
                       {revokingSess === s.session_id ? 'Revoking…' : 'Revoke'}
                     </button>
