@@ -2,6 +2,7 @@ import type {
   AttentionIngestRequestDto,
   AttentionIngestResultDto,
   AttentionReportDto,
+  AsyncQuestionDto,
   BotDetailDto,
   BotEnvelopeDto,
   BotListItemDto,
@@ -1765,6 +1766,46 @@ export function updateBotMemory(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content }),
       timeoutMs: 10_000,
+    },
+  );
+}
+
+export function ensureBotSession(
+  id: string,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; session_id: string; bot: BotDetailDto['bot'] }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/session`,
+    {
+      method: 'POST',
+      timeoutMs: 12_000,
+    },
+  );
+}
+
+export function fetchSessionQuestions(
+  sessionId: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ questions: AsyncQuestionDto[] }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/questions`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function respondSessionQuestion(
+  sessionId: string,
+  questionId: string,
+  req: { decision: 'answer' | 'cancel'; answer?: string; resolved_by?: string },
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean; delivered: boolean; question: AsyncQuestionDto }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(questionId)}/respond`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 15_000,
     },
   );
 }

@@ -1,4 +1,4 @@
-import type { InstalledPluginDto, PluginMenuSpecDto } from '../types';
+import type { BotListItemDto, BotRuntimeState, InstalledPluginDto, PluginMenuSpecDto } from '../types';
 
 export type CoreNavView = 'bots' | 'schedules' | 'hive' | 'tasks' | 'workflows' | 'usage';
 
@@ -42,6 +42,15 @@ export type SidebarNavItem =
   | { id: `core:${CoreNavView}`; kind: 'core'; view: CoreNavView }
   | { id: `settings:${SettingsNavView}`; kind: 'settings'; section: SettingsNavView }
   | {
+      id: `bot:${string}`;
+      kind: 'bot';
+      botId: string;
+      name: string;
+      description: string;
+      state: BotRuntimeState;
+      pendingRequests: number;
+    }
+  | {
       id: `plugin:${string}`;
       kind: 'plugin';
       plugin: InstalledPluginDto;
@@ -60,11 +69,17 @@ export interface ResolvedSidebarNav {
   overflow: SidebarNavItem[];
   /** Unpinned `settings:*` items (naturally live inside Settings' left rail). */
   overflowSettings: Extract<SidebarNavItem, { kind: 'settings' }>[];
+  /** Unpinned `bot:*` items (naturally live inside the Bots roster). */
+  overflowBots: Extract<SidebarNavItem, { kind: 'bot' }>[];
   isCustomized: boolean;
 }
 
 const VALID_NAV_ID_RE =
-  /^(core:(bots|schedules|hive|tasks|workflows|usage)|settings:(display|plugins|providers|anix|agent|cluster|security)|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
+  /^(core:(bots|schedules|hive|tasks|workflows|usage)|settings:(display|plugins|providers|anix|agent|cluster|security)|bot:[a-z0-9][a-z0-9._-]{0,63}|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
+
+export function botNavId(botId: string): `bot:${string}` {
+  return `bot:${botId}`;
+}
 
 export function pluginNavId(pluginId: string, menuId?: string | null): `plugin:${string}` {
   return menuId ? `plugin:${pluginId}:${menuId}` : `plugin:${pluginId}`;
@@ -85,9 +100,10 @@ export function sanitizeSidebarPinnedNavIds(raw: unknown): string[] | null {
   return out;
 }
 
-/** Build the unified catalog of navigable core views + installed UI plugins & multi-menus. */
+/** Build the unified catalog of navigable core views, bots, installed UI plugins & settings. */
 export function buildSidebarNavRegistry(
   installedPlugins: readonly InstalledPluginDto[],
+  bots: readonly BotListItemDto[] = [],
 ): SidebarNavItem[] {
   const coreItems: SidebarNavItem[] = CORE_NAV_VIEWS.map((view) => ({
     id: `core:${view}` as const,
@@ -135,12 +151,21 @@ export function buildSidebarNavRegistry(
       });
     }
   }
+  const botItems: SidebarNavItem[] = bots.map((b) => ({
+    id: botNavId(b.bot.id),
+    kind: 'bot',
+    botId: b.bot.id,
+    name: b.bot.name || b.bot.id,
+    description: b.bot.description || '',
+    state: b.state,
+    pendingRequests: b.pending_requests ?? 0,
+  }));
   const settingsItems: SidebarNavItem[] = SETTINGS_NAV_VIEWS.map((section) => ({
     id: `settings:${section}` as const,
     kind: 'settings',
     section,
   }));
-  return [...coreItems, ...pluginItems, ...settingsItems];
+  return [...coreItems, ...pluginItems, ...botItems, ...settingsItems];
 }
 
 /** Compute the default pinned IDs when the user has not customized their sidebar yet. */
@@ -169,8 +194,9 @@ export function resolveSidebarNav(
   installedPlugins: readonly InstalledPluginDto[],
   savedPinnedIds: readonly string[] | null,
   hostDefaultPinnedNav?: readonly string[] | null,
+  bots: readonly BotListItemDto[] = [],
 ): ResolvedSidebarNav {
-  const catalog = buildSidebarNavRegistry(installedPlugins);
+  const catalog = buildSidebarNavRegistry(installedPlugins, bots);
   const byId = new Map<string, SidebarNavItem>();
   for (const item of catalog) {
     byId.set(item.id, item);
@@ -192,12 +218,18 @@ export function resolveSidebarNav(
     pinned.push(item);
   }
 
-  const overflow = catalog.filter((item) => item.kind !== 'settings' && !pinnedSet.has(item.id));
+  const overflow = catalog.filter(
+    (item) => item.kind !== 'settings' && item.kind !== 'bot' && !pinnedSet.has(item.id),
+  );
   const overflowSettings = catalog.filter(
     (item): item is Extract<SidebarNavItem, { kind: 'settings' }> =>
       item.kind === 'settings' && !pinnedSet.has(item.id),
   );
-  return { pinned, overflow, overflowSettings, isCustomized };
+  const overflowBots = catalog.filter(
+    (item): item is Extract<SidebarNavItem, { kind: 'bot' }> =>
+      item.kind === 'bot' && !pinnedSet.has(item.id),
+  );
+  return { pinned, overflow, overflowSettings, overflowBots, isCustomized };
 }
 
 /**
@@ -256,10 +288,11 @@ export function resolveCtrlDigitTarget(
   savedPinnedIds: readonly string[] | null,
   digit: number,
   hostDefaultPinnedNav?: readonly string[] | null,
+  bots: readonly BotListItemDto[] = [],
 ): NavShortcutTarget | null {
   if (!Number.isInteger(digit) || digit < 1 || digit > 9) return null;
   if (digit === 1) return { kind: 'chat' };
-  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds, hostDefaultPinnedNav);
+  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds, hostDefaultPinnedNav, bots);
   return resolved.pinned[digit - 2] ?? null;
 }
 
@@ -269,9 +302,10 @@ export function getCtrlDigitForNavId(
   savedPinnedIds: readonly string[] | null,
   navId: 'chat' | string,
   hostDefaultPinnedNav?: readonly string[] | null,
+  bots: readonly BotListItemDto[] = [],
 ): number | null {
   if (navId === 'chat') return 1;
-  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds, hostDefaultPinnedNav);
+  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds, hostDefaultPinnedNav, bots);
   const idx = resolved.pinned.findIndex((item) => item.id === navId);
   return idx >= 0 && idx < 8 ? idx + 2 : null;
 }

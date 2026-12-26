@@ -1665,6 +1665,23 @@ export interface BotRequestDto {
   resolution?: BotRequestResolutionDto | null;
 }
 
+export type AsyncQuestionStatus = 'pending' | 'answered' | 'cancelled' | 'expired';
+
+export interface AsyncQuestionDto {
+  id: string;
+  session_id: string;
+  bot_id?: string | null;
+  title: string;
+  prompt: string;
+  choices?: string[];
+  status: AsyncQuestionStatus;
+  created_at_unix: number;
+  expires_at_unix?: number | null;
+  answer?: string | null;
+  answered_by?: string | null;
+  resolved_at_unix?: number | null;
+}
+
 export interface BotListItemDto {
   bot: BotSpecDto;
   state: BotRuntimeState;

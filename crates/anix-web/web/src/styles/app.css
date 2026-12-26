@@ -14619,3 +14619,794 @@ textarea.anix-input {
     font-size: 16px;
   }
 }
+
+/* ============================================================================
+   Lark / Feishu 3-Column Primary Navigation Rail (.anix-lark-*)
+   ============================================================================ */
+.anix-lark-rail {
+  width: 62px;
+  flex-shrink: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 6px 10px;
+  gap: 6px;
+  background: var(--anix-specific-sidebar-fill);
+  border-right: 0.5px solid var(--anix-alias-border-l2);
+  user-select: none;
+  z-index: 30;
+}
+
+.anix-lark-brand {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 120ms ease, opacity 120ms ease;
+}
+
+.anix-lark-brand:hover {
+  transform: scale(1.03);
+}
+
+.anix-lark-brand-badge {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--anix-alias-brand-primary);
+  color: var(--anix-alias-label-primary-inverted);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+
+.anix-lark-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.anix-lark-item-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+.anix-lark-item-wrap.is-dragging {
+  opacity: 0.45;
+}
+
+.anix-lark-item-wrap.drop-before::before,
+.anix-lark-item-wrap.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--anix-alias-state-business-primary);
+}
+
+.anix-lark-item-wrap.drop-before::before {
+  top: -2px;
+}
+
+.anix-lark-item-wrap.drop-after::after {
+  bottom: -2px;
+}
+
+.anix-lark-btn {
+  width: 50px;
+  padding: 6px 2px 5px;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  color: var(--anix-alias-label-tertiary);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.anix-lark-btn:hover {
+  background: var(--anix-alias-interactive-bg-hover);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-btn.active {
+  background: var(--anix-specific-sidebar-nav-item-active);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-btn-ico {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+}
+
+.anix-lark-btn-label {
+  font-size: 10px;
+  font-weight: 520;
+  line-height: 1.1;
+  max-width: 48px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anix-lark-badge {
+  position: absolute;
+  top: -5px;
+  right: -8px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 15px;
+  text-align: center;
+  background: var(--anix-alias-bg-tertiary);
+  color: var(--anix-alias-label-primary);
+  border: 1px solid var(--anix-specific-sidebar-fill);
+}
+
+.anix-lark-badge.accent {
+  background: var(--anix-alias-state-business-primary);
+  color: #fff;
+}
+
+.anix-lark-badge.warn {
+  background: var(--anix-alias-state-warn-primary);
+  color: #fff;
+}
+
+.anix-lark-badge.danger {
+  background: var(--anix-alias-state-error-primary);
+  color: #fff;
+}
+
+.anix-lark-status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--anix-specific-sidebar-fill);
+  background: var(--anix-alias-label-caption);
+}
+
+.anix-lark-status-dot.running {
+  background: #10b981;
+}
+
+.anix-lark-status-dot.awake {
+  background: #3b82f6;
+}
+
+.anix-lark-unpin-btn {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--anix-alias-bg-layer-1);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  color: var(--anix-alias-label-tertiary);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 110ms ease, color 110ms ease;
+}
+
+.anix-lark-item-wrap:hover .anix-lark-unpin-btn {
+  opacity: 0.9;
+}
+
+.anix-lark-unpin-btn:hover {
+  opacity: 1 !important;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-more-pop {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 0;
+  min-width: 210px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--anix-specific-menu);
+  backdrop-filter: var(--anix-menu-backdrop-filter);
+  border: 0.5px solid var(--anix-alias-border-l3);
+  box-shadow: var(--anix-elevation-prominent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 200;
+}
+
+/* Lower Dynamic Recent Dock */
+.anix-lark-recent {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  padding-top: 4px;
+}
+
+.anix-lark-recent::-webkit-scrollbar {
+  display: none;
+}
+
+.anix-lark-recent-sep {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 2px 3px;
+  font-size: 9.5px;
+  font-weight: 560;
+  color: var(--anix-alias-label-caption);
+  letter-spacing: 0.02em;
+}
+
+.anix-lark-recent-sep::before,
+.anix-lark-recent-sep::after {
+  content: '';
+  flex: 1;
+  height: 0.5px;
+  background: var(--anix-alias-border-l2);
+}
+
+.anix-lark-recent-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+.anix-lark-recent-btn {
+  width: 48px;
+  padding: 5px 2px 4px;
+  border-radius: 9px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  color: var(--anix-alias-label-secondary);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.anix-lark-recent-btn:hover {
+  background: var(--anix-alias-interactive-bg-hover);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-recent-btn.active {
+  background: var(--anix-specific-sidebar-nav-item-active);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-recent-ico {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--anix-alias-bg-layer-1);
+  border: 0.5px solid var(--anix-alias-border-l2);
+}
+
+.anix-lark-recent-lbl {
+  font-size: 9.5px;
+  line-height: 1.1;
+  max-width: 46px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--anix-alias-label-tertiary);
+}
+
+.anix-lark-recent-act {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--anix-alias-bg-layer-1);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  color: var(--anix-alias-label-tertiary);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 110ms ease, color 110ms ease;
+}
+
+.anix-lark-recent-wrap:hover .anix-lark-recent-act {
+  opacity: 0.92;
+}
+
+.anix-lark-recent-act:hover {
+  opacity: 1 !important;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-footer {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--anix-alias-border-l2);
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.anix-lark-util-btn {
+  position: relative;
+  width: 36px;
+  height: 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--anix-alias-label-tertiary);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.anix-lark-util-btn:hover,
+.anix-lark-util-btn.active {
+  background: var(--anix-alias-interactive-bg-hover);
+  color: var(--anix-alias-label-primary);
+}
+
+/* ============================================================================
+   Grok-Bot Standalone Chat Workspace (.anix-bots-shell / .anix-bots-drawer)
+   ============================================================================ */
+.anix-bots-shell {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--anix-alias-bg-base);
+}
+
+.anix-bots-list-pane {
+  width: 248px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--anix-specific-sidebar-fill);
+  border-right: 0.5px solid var(--anix-alias-border-l2);
+  min-height: 0;
+}
+
+.anix-bots-list-hdr {
+  height: 52px;
+  padding: 0 10px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l1);
+  flex-shrink: 0;
+}
+
+.anix-bots-list-title {
+  font-size: 14px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-bots-list-node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 4px;
+  color: var(--anix-alias-label-tertiary);
+}
+
+.anix-bots-list-node select.anix-input {
+  height: 30px;
+  min-height: 30px;
+  font-size: 12px;
+  padding: 0 26px 0 8px;
+}
+
+.anix-bots-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.anix-bots-roster-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.anix-bots-roster-wrap .anix-bots-roster-item {
+  padding-right: 30px;
+}
+
+.anix-bots-roster-pin {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--anix-alias-label-caption);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+}
+
+.anix-bots-roster-wrap:hover .anix-bots-roster-pin,
+.anix-bots-roster-pin.is-pinned {
+  opacity: 0.78;
+}
+
+.anix-bots-roster-pin.is-pinned {
+  color: var(--anix-alias-state-business-primary);
+}
+
+.anix-bots-roster-pin:hover {
+  opacity: 1 !important;
+  background: var(--anix-alias-interactive-bg-hover);
+  color: var(--anix-alias-label-primary);
+}
+
+/* Center Pure Chat Pane */
+.anix-bots-chat-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--anix-alias-bg-base);
+}
+
+.anix-bots-chat-hdr {
+  height: 52px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l2);
+  flex-shrink: 0;
+}
+
+.anix-bots-chat-hdr-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.anix-bots-chat-hdr-copy {
+  min-width: 0;
+}
+
+.anix-bots-chat-hdr-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.anix-bots-chat-name {
+  font-size: 14.5px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-bots-chat-hdr-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.anix-btn.subtle.is-active {
+  background: var(--anix-alias-interactive-bg-hover);
+  color: var(--anix-alias-label-primary);
+  border-color: var(--anix-alias-border-l3);
+}
+
+.anix-bots-sched-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-layer-1);
+  flex-shrink: 0;
+}
+
+.anix-bots-chat-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.anix-bots-chat-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px;
+  text-align: center;
+  color: var(--anix-alias-label-tertiary);
+}
+
+.anix-bots-chat-empty h2 {
+  margin: 4px 0 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-bots-chat-empty p {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.anix-bots-welcome-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 20px;
+}
+
+.anix-bots-welcome {
+  width: 100%;
+  max-width: 720px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.anix-bots-welcome .anix-async-q-wrap {
+  max-width: 720px;
+  padding: 0;
+  margin-bottom: 4px;
+}
+
+.anix-bots-welcome-avatar {
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--anix-alias-bg-tertiary);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-bots-welcome-name {
+  margin: 2px 0 0;
+  font-size: 22px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-bots-welcome-desc {
+  margin: 0;
+  max-width: 540px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--anix-alias-label-secondary);
+}
+
+.anix-bots-welcome-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 12px;
+  color: var(--anix-alias-label-tertiary);
+  margin-bottom: 6px;
+}
+
+/* Right Collapsible Config Drawer */
+.anix-bots-drawer {
+  width: 392px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 0.5px solid var(--anix-alias-border-l2);
+  background: var(--anix-specific-sidebar-fill);
+  min-height: 0;
+}
+
+.anix-bots-drawer-hdr {
+  height: 52px;
+  padding: 0 12px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l2);
+  flex-shrink: 0;
+}
+
+.anix-bots-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 14px 28px;
+}
+
+.anix-bots-drawer-danger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 12px;
+  margin-top: 6px;
+  border-top: 0.5px solid var(--anix-alias-border-l2);
+}
+
+/* ============================================================================
+   Persistent Chat-Level Async Ask-User Cards (.anix-async-q-*)
+   ============================================================================ */
+.anix-async-q-wrap {
+  width: 100%;
+  max-width: var(--anix-composer-card-max-width);
+  margin: 0 auto 8px;
+  padding: 0 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.anix-async-q-card {
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 0.5px solid color-mix(in srgb, var(--anix-alias-state-business-primary) 42%, var(--anix-alias-border-l3));
+  background: var(--anix-alias-bg-layer-1);
+  box-shadow: var(--anix-shadow-lv1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.anix-async-q-card.is-propose {
+  border-color: color-mix(in srgb, var(--anix-alias-state-warn-primary) 50%, var(--anix-alias-border-l3));
+  background: color-mix(in srgb, var(--anix-alias-state-warn-primary) 6%, var(--anix-alias-bg-layer-1));
+}
+
+.anix-async-q-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.anix-async-q-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-async-q-ico {
+  color: var(--anix-alias-state-business-primary);
+  flex-shrink: 0;
+}
+
+.anix-async-q-prompt {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--anix-alias-label-secondary);
+  white-space: pre-wrap;
+}
+
+.anix-async-q-choices {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.anix-async-q-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.anix-async-q-input-row .anix-input {
+  flex: 1 1 180px;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
+
+@media (max-width: 960px) {
+  .anix-bots-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(392px, 92vw);
+    z-index: 120;
+    box-shadow: var(--anix-elevation-prominent);
+  }
+}
+
+@media (max-width: 768px) {
+  .anix-bots-shell {
+    flex-direction: column;
+  }
+
+  .anix-bots-list-pane {
+    width: 100%;
+    max-height: 26vh;
+    border-right: none;
+    border-bottom: 0.5px solid var(--anix-alias-border-l2);
+  }
+}

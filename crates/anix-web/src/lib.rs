@@ -597,6 +597,26 @@ pub enum SessionAction {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Ask the human user a non-blocking persistent question (`request_user_input_async`) pinned above the session chat composer.
+    Ask {
+        /// Short heading displayed on the persistent ask_user card.
+        #[arg(long = "title")]
+        title: String,
+        /// Optional quick-reply choices (repeatable: `--choice "A" --choice "B"`).
+        #[arg(long = "choice")]
+        choice: Vec<String>,
+        /// Optional target session ID (defaults to `$ANIX_SESSION_ID`).
+        #[arg(long = "session")]
+        session: Option<String>,
+        /// Optional expiry in seconds (`0` = never expires).
+        #[arg(long = "timeout", default_value_t = 0)]
+        timeout: u64,
+        /// Output raw JSON response.
+        #[arg(long = "json")]
+        json: bool,
+        /// Detailed question or context prompt text.
+        prompt: Vec<String>,
+    },
 }
 
 /// Entry point for `anix-agent session`.
@@ -719,6 +739,92 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             title,
             json,
         } => run_session_fork(&web_sock, node, &id, leaf, title.as_deref(), json),
+        SessionAction::Ask {
+            title,
+            choice,
+            session,
+            timeout,
+            json,
+            prompt,
+        } => run_session_ask(
+            &web_sock,
+            node,
+            SessionAskOpts {
+                explicit_sid: session.as_deref(),
+                title: &title,
+                choices: &choice,
+                timeout_s: timeout,
+                json_out: json,
+                prompt: &prompt.join(" "),
+            },
+        ),
+    }
+}
+
+struct SessionAskOpts<'a> {
+    explicit_sid: Option<&'a str>,
+    title: &'a str,
+    choices: &'a [String],
+    timeout_s: u64,
+    json_out: bool,
+    prompt: &'a str,
+}
+
+fn run_session_ask(web_sock: &Path, node: Option<&str>, opts: SessionAskOpts<'_>) -> ExitCode {
+    let raw_sid = opts
+        .explicit_sid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("ANIX_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(raw_sid) = raw_sid else {
+        eprintln!("anix-agent session ask: target session required (pass --session <id> or run inside an Anix session)");
+        return ExitCode::from(2);
+    };
+    let sid = match resolve_session_id_prefix(web_sock, node, &raw_sid) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("anix-agent session ask: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let path = format!("{}/api/sessions/{sid}/questions", session_api_prefix(node));
+    let mut payload = serde_json::json!({
+        "title": opts.title,
+        "prompt": opts.prompt,
+        "choices": opts.choices,
+    });
+    if opts.timeout_s > 0
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("timeout_s".to_owned(), serde_json::json!(opts.timeout_s));
+    }
+    match local_web_ipc_json(web_sock, "POST", &path, Some(&payload.to_string())) {
+        Ok((status, body)) if status < 300 => {
+            if opts.json_out {
+                println!("{body}");
+            } else {
+                let qid = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("request_id").and_then(|x| x.as_str()).map(str::to_owned))
+                    .unwrap_or_else(|| "ok".into());
+                println!("{{\"accepted\":true,\"request_id\":\"{qid}\",\"session_id\":\"{sid}\"}}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session ask: HTTP {status}: {body}");
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("anix-agent session ask: {err}");
+            ExitCode::from(1)
+        }
     }
 }
 

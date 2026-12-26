@@ -17,13 +17,14 @@ use std::collections::BTreeMap;
 
 /// Current version of the built-in ACP platform orientation block.
 pub const ANIX_PLATFORM_CTX_ID: &str = "core:anix-platform";
-pub const ANIX_PLATFORM_CTX_VERSION: &str = "3";
+pub const ANIX_PLATFORM_CTX_VERSION: &str = "4";
 /// Incremental catalog of installed actionable POSIX plugins (`core:anix-plugins`).
 pub const ANIX_PLUGINS_CTX_ID: &str = "core:anix-plugins";
 
 /// Compact Anix platform orientation injected once into ACP root sessions.
 pub const ANIX_PLATFORM_CTX_PROMPT: &str = r#"You are running inside the Anix Workbench host (`anix-agent`), a POSIX-native multi-machine agent platform:
-- Hive Mesh: inspect/run across connected peers via `anix-agent hive status|find|exec|send` and `anix-agent session [--node <peer>] list|read|send|create`.
+- Hive Mesh: inspect/run across connected peers via `anix-agent hive status|find|exec|send` and `anix-agent session [--node <peer>] list|read|send|create|ask`.
+- Non-Blocking Async User Input: use MCP `request_user_input_async(title, prompt, choices)` or CLI `anix-agent session ask --title "<short>" [--choice "A"] "<question>"` to pin a persistent `ask_user` card in chat and return immediately without blocking.
 - Peer-Equal Synced Store (offline-first LWW JSON store synced peer-to-peer over Hive): `anix-agent store namespaces|list|get|put|delete|policy|sync`.
 - POSIX Plugins: directory-based extensions discovered via `anix-agent plugin ls|info <id>` and invoked via `anix-agent plugin run <id> [args...]`.
 - Durable Workflows: `anix-agent wf ls|run|status|resume`.

@@ -13,10 +13,20 @@ import type {
 } from '../types';
 
 export interface PluginNavigateTarget {
-  view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage' | 'plugin';
+  view: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage' | 'plugin';
+  botId?: string | null;
   pluginId?: string | null;
   menuId?: string | null;
   subpath?: string | null;
+}
+
+export interface PluginRecentPayload {
+  pluginId: string;
+  menuId?: string | null;
+  subpath?: string | null;
+  label: string;
+  icon?: string | null;
+  subtitle?: string;
 }
 
 export interface PluginCreateSessionPayload {
@@ -44,6 +54,7 @@ interface PluginHostViewProps {
   onBadge?: (pluginId: string, menuId: string | null, badge: PluginBadgeDto | null) => void;
   onNotify?: (pluginId: string, notify: PluginNotifyDto) => void;
   onNavigate?: (target: PluginNavigateTarget) => void;
+  onRecent?: (item: PluginRecentPayload) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
 }
 
@@ -64,6 +75,7 @@ export function PluginHostView({
   onBadge,
   onNotify,
   onNavigate,
+  onRecent,
   onToast,
 }: PluginHostViewProps) {
   const { t, resolvedLocale: locale } = useI18n();
@@ -237,10 +249,29 @@ export function PluginHostView({
             tone: typeof payload.tone === 'string' ? payload.tone : null,
           });
         }
+      } else if (type === 'anix:recent' && plugin && typeof payload.label === 'string') {
+        const label = payload.label.trim();
+        if (label) {
+          onRecent?.({
+            pluginId: plugin.id,
+            menuId:
+              typeof payload.menuId === 'string'
+                ? payload.menuId
+                : typeof payload.menu_id === 'string'
+                  ? payload.menu_id
+                  : (resolvedView?.menuId ?? null),
+            subpath: typeof payload.subpath === 'string' ? payload.subpath : null,
+            label,
+            icon: typeof payload.icon === 'string' ? payload.icon : (plugin.icon ?? null),
+            subtitle: typeof payload.subtitle === 'string' ? payload.subtitle : undefined,
+          });
+        }
       } else if (type === 'anix:navigate' && typeof payload.view === 'string') {
         const v = payload.view;
         if (
           v === 'chat' ||
+          v === 'bots' ||
+          v === 'schedules' ||
           v === 'hive' ||
           v === 'workflows' ||
           v === 'tasks' ||
@@ -249,6 +280,7 @@ export function PluginHostView({
         ) {
           onNavigate?.({
             view: v,
+            botId: typeof payload.botId === 'string' ? payload.botId : null,
             pluginId:
               typeof payload.pluginId === 'string'
                 ? payload.pluginId
@@ -271,6 +303,7 @@ export function PluginHostView({
     onNotify,
     onOpenMobileMenu,
     onOpenSession,
+    onRecent,
     onSetSubpath,
     onToast,
     plugin,

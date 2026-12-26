@@ -1128,7 +1128,7 @@ pub fn build_bot_wakeup_context(spec: &BotSpec, memory_path: &Path, memory_md: &
         "\n## Always-On Bot Capabilities\n\
          - Persistent Memory File: `{}` (update it directly when durable findings/state change).\n\
          - Self-Schedule Future Wakeup: `anix-agent bot schedule {} --in <dur> \"<prompt>\"` (e.g. `15m`, `2h`, `1d`).\n\
-         - Non-Blocking Ask Human (returns immediately, never blocks sleep): `anix-agent bot ask {} --title \"<short>\" --prompt \"<question>\" [--choice \"A\" --choice \"B\"] [--timeout 30m]`.\n\
+         - Non-Blocking Ask Human (persists interactive ask_user card in chat, returns immediately without blocking): use MCP tool `request_user_input_async(title, prompt, choices)` or CLI `anix-agent session ask --title \"<short>\" [--choice \"A\" --choice \"B\"] \"<question>\"` (or `anix-agent bot ask {} ...`).\n\
          - Non-Blocking Propose Action (human-only confirm before executing): `anix-agent bot propose {} --title \"<short>\" --prompt \"<why>\" [--cmd \"<shell command>\"]`.\n\
            Both `ask` and `propose` return immediately with `{{\"status\":\"sent_to_user\",\"request_id\":\"...\"}}`; finish independent work or go idle, and the human's answer will wake you later.\n\
          - Report to Human (Attention-Graded Outbox): `anix-agent bot notify {} --level digest|ambient|interrupt --title \"<short title>\" \"<body text>\"`.\n\

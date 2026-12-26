@@ -882,6 +882,57 @@ const TimelineRow = memo(function TimelineRow({
         );
       }
       if (origin && origin.kind === 'workflow') {
+        const isBotOrigin = origin.run_id.startsWith('bot:');
+        if (isBotOrigin) {
+          // Parse clean Bot wakeup / request-reply metadata instead of dumping raw plumbing headers
+          const raw = item.text ?? '';
+          const lines = raw.split('\n');
+          const first = lines[0]?.trim() ?? '';
+          const isReqReply = first === '[Bot Request Response]';
+          const isBotWake = first === '[Bot Wakeup Event]' || isReqReply;
+          let source = '';
+          let body = raw;
+          if (isBotWake) {
+            let i = 1;
+            while (i < lines.length && lines[i].trim().startsWith('- ')) {
+              const kv = lines[i].trim().slice(2);
+              if (kv.startsWith('source:')) {
+                source = kv.slice('source:'.length).trim();
+              }
+              i++;
+            }
+            while (i < lines.length && lines[i].trim() === '') i++;
+            let rest = lines.slice(i).join('\n').trim();
+            // Strip trailing machine JSON block on Bot Request Response
+            const jsonFence = rest.indexOf('\n```json');
+            if (jsonFence >= 0) {
+              rest = rest.slice(0, jsonFence).trim();
+            }
+            body = rest || raw;
+          }
+          const badgeBase = isReqReply
+            ? t('timeline.badge_bot_reply')
+            : t('timeline.badge_bot_wake');
+          const label = source ? `${badgeBase} · ${source}` : badgeBase;
+          return (
+            <div className="anix-origin-row">
+              <div className="anix-origin-card agent">
+                <div className="anix-origin-head">
+                  <span className="anix-origin-badge agent">
+                    <Bot size={12.5} />
+                    <span>{label}</span>
+                  </span>
+                  {item.steering && (
+                    <span className="anix-origin-pill">{t('timeline.steered')}</span>
+                  )}
+                  <div className="anix-origin-spacer" />
+                  <CopyIconButton text={body} title={t('timeline.copy_agent_message')} />
+                </div>
+                {body && <div className="anix-origin-body">{body}</div>}
+              </div>
+            </div>
+          );
+        }
         const refParts = [origin.run_id, origin.step].filter(Boolean).join('/');
         const label = refParts
           ? `${t('timeline.badge_workflow')} · ${refParts}`

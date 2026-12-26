@@ -532,6 +532,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/detach", post(api_detach_session))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
+        .route(
+            "/api/sessions/{id}/questions",
+            get(api_list_session_questions).post(api_create_session_question),
+        )
+        .route(
+            "/api/sessions/{id}/questions/{qid}/respond",
+            post(api_respond_session_question),
+        )
         .route("/api/workflows", get(api_list_workflows))
         .route("/api/workflows/run", post(api_run_workflow))
         .route("/api/workflows/runs", get(api_list_workflow_runs))
@@ -566,6 +574,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}", get(api_get_bot).put(api_update_bot).delete(api_delete_bot))
         .route("/api/bots/{id}/card", get(api_get_bot_card))
         .route("/api/bots/{id}/memory", put(api_put_bot_memory))
+        .route("/api/bots/{id}/session", post(api_ensure_bot_session))
         .route("/api/bots/{id}/wake", post(api_wake_bot))
         .route("/api/bots/{id}/timers", get(api_list_bot_timers))
         .route("/api/bots/{id}/timers/{timer_id}", delete(api_cancel_bot_timer))
@@ -707,6 +716,7 @@ async fn api_host(
 
 mod assets;
 mod attention;
+mod async_questions;
 mod auth;
 mod bots;
 mod cluster_events;
@@ -731,6 +741,7 @@ mod wakeup;
 mod workflows;
 
 pub(crate) use assets::*;
+use async_questions::*;
 use attention::*;
 use auth::*;
 use bots::*;

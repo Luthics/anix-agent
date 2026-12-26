@@ -368,7 +368,8 @@ export function SettingsModal({
 
   const workspaceModules = useMemo(() => {
     const items = buildSidebarNavRegistry(installedPlugins).filter(
-      (item): item is Exclude<SidebarNavItem, { kind: 'settings' }> => item.kind !== 'settings',
+      (item): item is Extract<SidebarNavItem, { kind: 'core' | 'plugin' }> =>
+        item.kind === 'core' || item.kind === 'plugin',
     );
     const coreLabel = (view: CoreNavView): { label: string; icon: React.ReactNode } => {
       switch (view) {

@@ -336,6 +336,7 @@ fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
         "wait",
         "approve",
         "cancel",
+        "request_user_input_async",
     ];
     let tc = &req.tool_call;
     let matches_anix_tool = |s: &str| -> bool {

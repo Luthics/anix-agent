@@ -44,7 +44,7 @@ fn bot_request_cas_lock() -> &'static StdMutex<()> {
     LOCK.get_or_init(|| StdMutex::new(()))
 }
 
-fn push_bot_notification(state: &AppState, payload: NotifyPayload) -> NotificationRecord {
+pub(super) fn push_bot_notification(state: &AppState, payload: NotifyPayload) -> NotificationRecord {
     let rec = NotificationRecord::from_caller(&VerifiedCaller::LocalAdmin, payload);
     if let Some(ref hs) = state.hive {
         let saved = hs.mesh_shared.notifications().push(rec);
@@ -772,6 +772,41 @@ pub(super) struct WakeBotRequest {
     dedup_key: Option<String>,
     #[serde(default)]
     trust: Option<String>,
+}
+
+/// Ensure a bot's persistent chat session exists (`POST /api/bots/{id}/session`) so WebUI
+/// can open a live Grok-style chat window immediately even before the bot's first wakeup.
+pub(super) async fn api_ensure_bot_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let store = BotStore::open_default();
+    let mut bot = match store.load(&raw_id) {
+        Ok(b) => b,
+        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+    };
+    let state_clone = state.clone();
+    let store_clone = store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let sid = ensure_or_create_bot_session(&state_clone, &store_clone, &mut bot)?;
+        Ok::<(String, BotSpec), String>((sid, bot))
+    })
+    .await;
+    match res {
+        Ok(Ok((sid, updated_bot))) => Json(serde_json::json!({
+            "ok": true,
+            "session_id": sid,
+            "bot": updated_bot,
+        }))
+        .into_response(),
+        Ok(Err(err)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 /// Wake a bot immediately (`inbox/new/`) or schedule a future self-timer (`inbox/scheduled/`).

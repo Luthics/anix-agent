@@ -217,6 +217,11 @@ export function buildSidebarTree(options: BuildSidebarTreeOptions): SidebarTreeM
   for (const entry of roots) {
     const s = entry.session;
     const cid = sessionCompositeId(entry);
+    const isBotSession = Boolean(s.source && s.source.startsWith('bot:'));
+    // Always-On Bot sessions have their own dedicated Bot workspace (never mixed into Automated).
+    if (isBotSession && !pinnedSessionIndex.has(cid)) {
+      continue;
+    }
     if (s.muted_in_sidebar && !pinnedSessionIndex.has(cid)) {
       automatedEntries.push(entry);
       continue;

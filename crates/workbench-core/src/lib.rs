@@ -5,6 +5,7 @@
 //! session store, worktree manager, and approval protocol.
 
 pub mod approve;
+pub mod async_questions;
 pub mod attention;
 pub mod bots;
 pub mod cluster_config;

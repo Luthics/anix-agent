@@ -127,6 +127,9 @@ interface SidebarProps {
   onOpenSettings?: (tab?: SettingsTab) => void;
   onOpenSecurity?: () => void;
   activeSettingsSection?: SettingsNavView | null;
+  /** Hide top workspace nav & utility footer when Desktop renders the Lark PrimaryRail. */
+  hidePrimaryNav?: boolean;
+  onSelectBot?: (botId: string) => void;
   displayPrefs: DisplayPrefs;
   onChangeSidebarPinnedNavIds?: (ids: string[] | null) => void;
   activeLightNodeId?: string | null;
@@ -247,6 +250,8 @@ export function Sidebar({
   onOpenSettings,
   onOpenSecurity,
   activeSettingsSection = null,
+  hidePrimaryNav = false,
+  onSelectBot,
   displayPrefs,
   onChangeSidebarPinnedNavIds,
   activeLightNodeId = null,
@@ -300,6 +305,21 @@ export function Sidebar({
         badgeTone: badgeText || badgeDot ? badgeTone : null,
         onActivate: () => {
           onSelectPlugin?.(item.pluginId, item.menuId);
+          if (isMobile) onCloseMobile();
+        },
+      };
+    }
+    if (item.kind === 'bot') {
+      return {
+        label: item.name,
+        title: withShortcut(`${item.name} (@${item.botId})`),
+        icon: <Bot size={iconSize} strokeWidth={1.75} />,
+        isActive: activeView === 'bots',
+        badge: item.pendingRequests > 0 ? String(item.pendingRequests) : null,
+        badgeDot: false,
+        badgeTone: item.pendingRequests > 0 ? 'warn' : null,
+        onActivate: () => {
+          onSelectBot?.(item.botId);
           if (isMobile) onCloseMobile();
         },
       };
@@ -1312,6 +1332,7 @@ export function Sidebar({
   };
 
   if (collapsed && !isMobile) {
+    if (hidePrimaryNav) return null;
     return (
       <aside className="anix-sidebar collapsed">
         <div className="anix-logo-row">
@@ -1620,7 +1641,7 @@ export function Sidebar({
             <span className="anix-nav-row-label">{t('sidebar.new_session')}</span>
           </button>
 
-          {resolvedNav.pinned.map((item) => {
+          {!hidePrimaryNav && resolvedNav.pinned.map((item) => {
             const meta = describeNavItem(item, 15);
             const isDragging = draggingNavId === item.id;
             const dropPos = navDropTarget?.id === item.id ? navDropTarget.position : null;
@@ -1719,6 +1740,7 @@ export function Sidebar({
             );
           })}
 
+          {!hidePrimaryNav && (
           <div className="anix-more-nav-anchor" ref={moreMenuRef}>
             <button
               type="button"
@@ -1833,6 +1855,7 @@ export function Sidebar({
               </div>
             )}
           </div>
+          )}
         </nav>
 
         <div className="anix-sidebar-scroll">
@@ -2431,6 +2454,7 @@ export function Sidebar({
           )}
         </div>
 
+        {!hidePrimaryNav && (
         <div className="anix-sidebar-footer">
           <div className="anix-sidebar-util-bar">
             {onOpenSettings && (
@@ -2485,6 +2509,7 @@ export function Sidebar({
             )}
           </div>
         </div>
+        )}
       </aside>
     </>
   );

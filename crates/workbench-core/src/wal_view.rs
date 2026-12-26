@@ -1434,13 +1434,14 @@ pub fn unwrap_maildir_inputs_with_origin(
         return Vec::new();
     }
     if !trimmed.starts_with("<input ") || !trimmed.ends_with("</input>") {
-        if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(trimmed) {
+        let pre_stripped = workbench_proto::strip_anix_ui_spec_prefix(trimmed);
+        if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(&pre_stripped) {
             return vec![(
                 Some(framed_origin),
                 workbench_proto::strip_anix_ui_spec_prefix(&clean),
             )];
         }
-        return vec![(None, workbench_proto::strip_anix_ui_spec_prefix(trimmed))];
+        return vec![(None, pre_stripped)];
     }
     let mut parts = Vec::new();
     let mut rest = trimmed;
@@ -1458,16 +1459,15 @@ pub fn unwrap_maildir_inputs_with_origin(
         };
         let inner = body_and_tail[..close].trim();
         if !inner.is_empty() {
-            if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(inner) {
+            let pre_stripped = workbench_proto::strip_anix_ui_spec_prefix(inner);
+            if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(&pre_stripped)
+            {
                 parts.push((
                     attr_origin.or(Some(framed_origin)),
                     workbench_proto::strip_anix_ui_spec_prefix(&clean),
                 ));
             } else {
-                parts.push((
-                    attr_origin,
-                    workbench_proto::strip_anix_ui_spec_prefix(inner),
-                ));
+                parts.push((attr_origin, pre_stripped));
             }
         }
         rest = &body_and_tail[close + "</input>".len()..];
@@ -1841,5 +1841,33 @@ mod tests {
         assert!(graph.find_node(7).unwrap().selectable_leaf);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn unwrap_maildir_strips_anix_ctx_before_workflow_framing() {
+        let framed = workbench_proto::format_model_prompt(
+            &workbench_proto::PromptOrigin::Workflow {
+                run_id: "bot:materials-curator".into(),
+                step: "ev_1234".into(),
+            },
+            "[Bot Request Response]\nAnswer: 合并归档",
+        );
+        let with_ctx = format!(
+            "<anix-ctx id=\"bot:materials-curator\" v=\"abc\">\nYou are bot.\n</anix-ctx>\n\n{framed}"
+        );
+        let wrapped = format!(
+            "<input from=\"workflow:bot:materials-curator/ev_1234\">\n{with_ctx}\n</input>"
+        );
+        let parts = unwrap_maildir_inputs_with_origin(&wrapped);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            parts[0].0,
+            Some(workbench_proto::PromptOrigin::Workflow {
+                run_id: "bot:materials-curator".into(),
+                step: "ev_1234".into(),
+            })
+        );
+        assert_eq!(parts[0].1, "[Bot Request Response]\nAnswer: 合并归档");
+        assert!(!parts[0].1.contains("[Anix Workflow Message]"));
     }
 }

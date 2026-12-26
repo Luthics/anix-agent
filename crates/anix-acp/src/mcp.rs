@@ -603,6 +603,77 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
             decorate_remote_snapshot(&mut parsed, node);
             Ok(parsed)
         }
+        "request_user_input_async" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`title` is required".to_owned())?;
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let choices: Vec<String> = args
+                .get("choices")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout_s = args
+                .get("timeout_s")
+                .or_else(|| args.get("timeout_secs"))
+                .and_then(Value::as_u64);
+            let explicit_sid = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    std::env::var("ANIX_SESSION_ID")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                });
+            let sid = infer_local_wait_caller(web_sock, explicit_sid.as_deref()).ok_or_else(
+                || {
+                    "unable to determine caller session_id (pass `session_id` explicitly or run inside an Anix session)".to_owned()
+                },
+            )?;
+            let path = format!("/api/sessions/{sid}/questions");
+            let mut body = json!({
+                "title": title,
+                "prompt": prompt,
+                "choices": choices,
+            });
+            if let Some(t) = timeout_s
+                && t > 0
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("timeout_s".to_owned(), json!(t));
+            }
+            let payload = body.to_string();
+            let (status, resp_body) = daemon_ipc_json(web_sock, "POST", &path, Some(&payload), 15)?;
+            let parsed: Value = serde_json::from_str(&resp_body)
+                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or(resp_body.trim())
+                    .to_owned();
+                return Err(err);
+            }
+            Ok(parsed)
+        }
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -826,8 +897,8 @@ mod tests {
         let arr = tools.as_array().expect("tools array");
         assert_eq!(
             arr.len(),
-            6,
-            "keep MCP minimal (list_agents/delegate/send/wait/approve/cancel)"
+            7,
+            "keep MCP minimal (list_agents/delegate/send/wait/approve/cancel/request_user_input_async)"
         );
         let delegate_props = &arr[1]["inputSchema"]["properties"];
         assert!(
@@ -845,6 +916,10 @@ mod tests {
         assert!(
             arr.iter().any(|t| t["name"] == "approve"),
             "MCP must expose `approve` tool for parent-owned subagent approvals"
+        );
+        assert!(
+            arr.iter().any(|t| t["name"] == "request_user_input_async"),
+            "MCP must expose `request_user_input_async` tool for non-blocking ask_user cards"
         );
 
         let instr = build_mcp_instructions();

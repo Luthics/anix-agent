@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
+import { AsyncQuestionsBanner } from './components/AsyncQuestionsBanner';
 import { AuthTokenModal } from './components/AuthTokenModal';
 import { BotsView } from './components/BotsView';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { PrimaryRail } from './components/PrimaryRail';
 import { SchedulesView } from './components/SchedulesView';
 import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
@@ -33,11 +35,14 @@ import {
   deleteHiveNotification,
   deleteSession,
   detachSession,
+  fetchBots,
   fetchHiveNotifications,
   fetchInstalledPlugins,
+  fetchSessionQuestions,
   fetchWalTree,
   markSessionRead,
   markSessionUnread,
+  respondSessionQuestion,
   testNodeProviders,
   type NotificationRecordDto,
 } from './api';
@@ -69,8 +74,27 @@ import { ACP_PROFILE_ARGS_HINT, isKnownAcpProfile } from './lib/acpProfiles';
 import { hasDeviceTools } from './lib/deviceTools';
 import { isLightNode, isOnlineWorkbenchGateway } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
-import { resolveCtrlDigitTarget } from './lib/sidebarNav';
-import type { GlobalMeshNode, InstalledPluginDto, PluginNotifyDto } from './types';
+import {
+  loadRecentDockItems,
+  pushRecentDockItem,
+  removeRecentDockItem,
+  saveRecentDockItems,
+  type RecentDockInput,
+  type RecentDockItem,
+} from './lib/recentDock';
+import {
+  botNavId,
+  resolveCtrlDigitTarget,
+  resolveSidebarNav,
+  togglePinSidebarNav,
+} from './lib/sidebarNav';
+import type {
+  AsyncQuestionDto,
+  BotListItemDto,
+  GlobalMeshNode,
+  InstalledPluginDto,
+  PluginNotifyDto,
+} from './types';
 
 const STARTERS = [
   'Summarize this repository architecture',
@@ -198,6 +222,37 @@ export function App() {
   });
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [botsList, setBotsList] = useState<BotListItemDto[]>([]);
+  const [recentDockItems, setRecentDockItems] = useState<RecentDockItem[]>(() =>
+    loadRecentDockItems(),
+  );
+  const [sessionQuestions, setSessionQuestions] = useState<AsyncQuestionDto[]>([]);
+  const [activeBotTargetSessionId, setActiveBotTargetSessionId] = useState<string | null>(null);
+
+  const recordRecent = useCallback((input: RecentDockInput) => {
+    setRecentDockItems((prev) => {
+      const next = pushRecentDockItem(prev, input);
+      saveRecentDockItems(next);
+      return next;
+    });
+  }, []);
+
+  const dismissRecent = useCallback((id: string) => {
+    setRecentDockItems((prev) => {
+      const next = removeRecentDockItem(prev, id);
+      saveRecentDockItems(next);
+      return next;
+    });
+  }, []);
+
+  const refreshBotsList = useCallback(async () => {
+    try {
+      const res = await fetchBots(null);
+      setBotsList(res.bots ?? []);
+    } catch {
+      // ignore if daemon older or offline
+    }
+  }, []);
   const [watchedNotifyKeys, setWatchedNotifyKeys] = useState<Set<string>>(() => {
     try {
       const raw = window.localStorage.getItem('anix.notify.watched.v1');
@@ -840,6 +895,11 @@ export function App() {
         }
         return;
       }
+      if (target.view === 'bots') {
+        if (target.botId) setSelectedBotId(target.botId);
+        handleChangeView('bots');
+        return;
+      }
       if (target.view === 'chat') {
         setActiveLightNodeId(null);
       }
@@ -1043,6 +1103,146 @@ export function App() {
     [localGatewayId, handleSwitchNode],
   );
 
+  const handleBindBotSession = useCallback(
+    (hostNodeId: string | null, sessionId: string | null) => {
+      setActiveBotTargetSessionId(sessionId);
+      if (!sessionId) return;
+      if (hostNodeId === activeNodeId) {
+        if (snapshot?.session_id !== sessionId) {
+          selectSession(sessionId);
+        }
+      } else {
+        primeTargetSession(hostNodeId, sessionId);
+        handleSwitchNode(hostNodeId);
+      }
+    },
+    [activeNodeId, snapshot?.session_id, selectSession, primeTargetSession, handleSwitchNode],
+  );
+
+  const handleSelectBot = useCallback(
+    (botId: string) => {
+      setBotNodeId(null);
+      setSelectedBotId(botId);
+      handleChangeView('bots');
+      const matched = botsList.find((b) => b.bot.id === botId);
+      recordRecent({
+        kind: 'bot',
+        botId,
+        label: matched?.bot.name || botId,
+        subtitle: `@${botId}`,
+      });
+    },
+    [botsList, handleChangeView, recordRecent],
+  );
+
+  const handleTogglePinBot = useCallback(
+    (botId: string) => {
+      const next = togglePinSidebarNav(
+        installedPlugins,
+        displayPrefs.sidebarPinnedNavIds,
+        botNavId(botId),
+        host?.default_pinned_nav ?? null,
+      );
+      updateDisplayPrefs({ sidebarPinnedNavIds: next });
+    },
+    [displayPrefs.sidebarPinnedNavIds, host?.default_pinned_nav, installedPlugins, updateDisplayPrefs],
+  );
+
+  useEffect(() => {
+    if (authRequired) return;
+    void refreshBotsList();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshBotsList();
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [authRequired, refreshBotsList]);
+
+  const activeQuestionSessionId = snapshot?.session_id ?? null;
+
+  const refreshSessionQuestions = useCallback(async () => {
+    if (!activeQuestionSessionId || authRequired) {
+      setSessionQuestions([]);
+      return;
+    }
+    try {
+      const res = await fetchSessionQuestions(activeQuestionSessionId, activeNodeId);
+      setSessionQuestions(res.questions ?? []);
+    } catch {
+      // ignore on older daemons
+    }
+  }, [activeNodeId, activeQuestionSessionId, authRequired]);
+
+  useEffect(() => {
+    void refreshSessionQuestions();
+    if (!activeQuestionSessionId || authRequired) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshSessionQuestions();
+      }
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [activeQuestionSessionId, authRequired, refreshSessionQuestions]);
+
+  const handleRespondSessionQuestion = useCallback(
+    async (q: AsyncQuestionDto, decision: 'answer' | 'cancel', answer?: string) => {
+      try {
+        await respondSessionQuestion(
+          q.session_id,
+          q.id,
+          { decision, answer, resolved_by: 'human:webui' },
+          activeNodeId,
+        );
+        await refreshSessionQuestions();
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [activeNodeId, pushToast, refreshSessionQuestions],
+  );
+
+  const handleSendFirstBotMessage = useCallback(
+    async (_hostNodeId: string | null, sessionId: string, text: string): Promise<boolean> => {
+      return sendPrompt(sessionId, 'main', text, [], 'queue', displayPrefs.visualUi);
+    },
+    [displayPrefs.visualUi, sendPrompt],
+  );
+
+  // Track recent visits in Lark Rail Recent Dock
+  useEffect(() => {
+    if (activeView === 'bots' && selectedBotId) {
+      const matched = botsList.find((b) => b.bot.id === selectedBotId);
+      recordRecent({
+        kind: 'bot',
+        botId: selectedBotId,
+        label: matched?.bot.name || selectedBotId,
+        subtitle: `@${selectedBotId}`,
+      });
+    } else if (activeView === 'plugin' && activePluginId) {
+      const plug = installedPlugins.find((p) => p.id === activePluginId);
+      const menu = plug?.menus?.find((m) => m.id === activePluginMenuId);
+      recordRecent({
+        kind: 'plugin',
+        pluginId: activePluginId,
+        menuId: activePluginMenuId,
+        subpath: activePluginSubpath,
+        label: menu?.label || plug?.name || activePluginId,
+        icon: menu?.icon ?? plug?.icon ?? null,
+        subtitle: activePluginSubpath || undefined,
+      });
+    }
+  }, [
+    activePluginId,
+    activePluginMenuId,
+    activePluginSubpath,
+    activeView,
+    botsList,
+    installedPlugins,
+    recordRecent,
+    selectedBotId,
+  ]);
+
   const handleChatOnNode = useCallback(
     (nodeId: string | null) => {
       handleSwitchNode(nodeId);
@@ -1067,6 +1267,30 @@ export function App() {
       }
     },
     [activeNodeId, selectSession, primeTargetSession, handleSwitchNode, handleChangeView],
+  );
+
+  const handleActivateRecent = useCallback(
+    (item: RecentDockItem) => {
+      if (item.kind === 'bot') {
+        handleSelectBot(item.botId);
+      } else if (item.kind === 'session') {
+        handleOpenAgentSession(item.hostNodeId, item.sessionId);
+      } else if (item.kind === 'plugin') {
+        handleSelectPlugin(item.pluginId, item.menuId ?? null, item.subpath ?? null);
+      } else if (item.kind === 'settings') {
+        if (item.section === 'security') {
+          setSecurityInitialTab('nodes');
+          setSecurityModalOpen(true);
+        } else {
+          setSettingsTargetNodeId(activeNodeId);
+          setSettingsInitialTab(item.section);
+          setSettingsModalOpen(true);
+        }
+      } else if (item.kind === 'core') {
+        handleChangeView(item.view);
+      }
+    },
+    [activeNodeId, handleChangeView, handleOpenAgentSession, handleSelectBot, handleSelectPlugin],
   );
 
   const handlePluginCreateSession = useCallback(
@@ -1146,7 +1370,7 @@ export function App() {
   useEffect(() => {
     if (!sidebarDragging) return;
     const onMove = (e: MouseEvent) => {
-      const next = Math.min(400, Math.max(210, e.clientX));
+      const next = Math.min(400, Math.max(210, e.clientX - 62));
       setSidebarWidth(next);
     };
     const onUp = () => setSidebarDragging(false);
@@ -1195,6 +1419,7 @@ export function App() {
             displayPrefs.sidebarPinnedNavIds,
             digit,
             host?.default_pinned_nav ?? null,
+            botsList,
           );
           if (target) {
             e.preventDefault();
@@ -1203,6 +1428,8 @@ export function App() {
               handleChangeView('chat');
             } else if (target.kind === 'core') {
               handleChangeView(target.view);
+            } else if (target.kind === 'bot') {
+              handleSelectBot(target.botId);
             } else if (target.kind === 'settings') {
               if (target.section === 'security') {
                 setSecurityInitialTab('nodes');
@@ -1818,11 +2045,106 @@ export function App() {
     />
   );
 
+  const pinnedRailIdSet = useMemo(() => {
+    const resolved = resolveSidebarNav(
+      installedPlugins,
+      displayPrefs.sidebarPinnedNavIds,
+      host?.default_pinned_nav ?? null,
+      botsList,
+    );
+    return new Set(resolved.pinned.map((i) => i.id));
+  }, [botsList, displayPrefs.sidebarPinnedNavIds, host?.default_pinned_nav, installedPlugins]);
+
+  const chatUnreadCount = useMemo(
+    () =>
+      allClusterSessions.filter(
+        (e) =>
+          !e.session.source?.startsWith('bot:') &&
+          !e.session.muted_in_sidebar &&
+          (e.session.has_pending_approval ||
+            e.session.has_pending_elicitation ||
+            manuallyUnreadKeysRef.current.has(`${e.hostNodeId ?? '__local__'}:${e.session.id}`)),
+      ).length,
+    [allClusterSessions],
+  );
+
+  const activeBotSessionBound = Boolean(
+    activeView === 'bots' &&
+      selectedBotId &&
+      activeBotTargetSessionId &&
+      snapshot?.session_id === activeBotTargetSessionId,
+  );
+
   return (
     <div className="anix-frame">
+      {!isMobile && (
+        <PrimaryRail
+          activeView={activeView}
+          activeBotId={selectedBotId}
+          activePluginId={activePluginId}
+          activePluginMenuId={activePluginMenuId}
+          activeSettingsSection={
+            securityModalOpen ? 'security' : settingsModalOpen ? settingsInitialTab : null
+          }
+          chatPaneCollapsed={sidebarCollapsed}
+          onToggleChatPane={() => setSidebarCollapsed((v) => !v)}
+          onChangeView={(v) => {
+            if (v === 'chat') setActiveLightNodeId(null);
+            handleChangeView(v);
+          }}
+          onSelectBot={handleSelectBot}
+          onSelectPlugin={handleSelectPlugin}
+          onOpenSettings={(tab) => {
+            const targetTab = tab ?? 'display';
+            setSettingsTargetNodeId(activeNodeId);
+            setSettingsInitialTab(targetTab);
+            setSettingsModalOpen(true);
+            recordRecent({
+              kind: 'settings',
+              section: targetTab,
+              label: targetTab,
+            });
+          }}
+          onOpenSecurity={() => {
+            setSecurityInitialTab('nodes');
+            setSecurityModalOpen(true);
+            recordRecent({
+              kind: 'settings',
+              section: 'security',
+              label: 'Security',
+            });
+          }}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onOpenInbox={() => {
+            setInboxModalOpen(true);
+            void refreshNotifications();
+          }}
+          inboxUnreadCount={unreadNotifications}
+          chatUnreadCount={chatUnreadCount}
+          hiveOnlineCount={hiveOnlineCount}
+          hiveTotalCount={(hiveMesh.mesh?.nodes ?? []).length}
+          activeWorkflowCount={0}
+          activeTasksCount={0}
+          bots={botsList}
+          installedPlugins={installedPlugins}
+          pluginBadges={pluginBadges}
+          hostDefaultPinnedNav={host?.default_pinned_nav ?? null}
+          savedPinnedNavIds={displayPrefs.sidebarPinnedNavIds}
+          onChangePinnedNavIds={(ids) => updateDisplayPrefs({ sidebarPinnedNavIds: ids })}
+          recentItems={recentDockItems}
+          onActivateRecent={handleActivateRecent}
+          onDismissRecent={dismissRecent}
+          themePref={themePref}
+          onChangeTheme={setThemePref}
+        />
+      )}
+
+      {(isMobile || activeView === 'chat') && (
       <Sidebar
         width={sidebarWidth}
         dragging={sidebarDragging}
+        hidePrimaryNav={!isMobile}
+        onSelectBot={handleSelectBot}
         collapsed={sidebarCollapsed}
         isMobile={isMobile}
         mobileOpen={mobileSidebarOpen}
@@ -1852,6 +2174,18 @@ export function App() {
         switchingSessionId={switchingSessionId}
         onSelectClusterSession={(hostNodeId, sid) => {
           setActiveLightNodeId(null);
+          const matched = allClusterSessions.find(
+            (e) => e.hostNodeId === hostNodeId && e.session.id === sid,
+          );
+          if (matched && !matched.session.source?.startsWith('bot:')) {
+            recordRecent({
+              kind: 'session',
+              hostNodeId,
+              sessionId: sid,
+              label: cleanSessionTitle(matched.session.title || sid),
+              subtitle: matched.session.cwd || undefined,
+            });
+          }
           handleOpenAgentSession(hostNodeId, sid);
         }}
         onOpenNewModal={(cwd, hostNodeId) => {
@@ -1891,8 +2225,9 @@ export function App() {
           handleChangeView('chat');
         }}
       />
+      )}
 
-      {!sidebarCollapsed && !isMobile && (
+      {!sidebarCollapsed && !isMobile && activeView === 'chat' && (
         <div
           className={`anix-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
           onMouseDown={() => setSidebarDragging(true)}
@@ -1997,6 +2332,17 @@ export function App() {
             onBadge={handlePluginBadge}
             onNotify={handlePluginNotify}
             onNavigate={handlePluginNavigate}
+            onRecent={(item) =>
+              recordRecent({
+                kind: 'plugin',
+                pluginId: item.pluginId,
+                menuId: item.menuId ?? null,
+                subpath: item.subpath ?? null,
+                label: item.label,
+                icon: item.icon ?? null,
+                subtitle: item.subtitle,
+              })
+            }
             onToast={pushToast}
           />
         </main>
@@ -2014,7 +2360,74 @@ export function App() {
             }}
             selectedBotId={selectedBotId}
             onSelectBotId={setSelectedBotId}
-            onOpenSession={handleOpenAgentSession}
+            bots={botsList}
+            onBotsChanged={() => void refreshBotsList()}
+            pinnedNavIds={pinnedRailIdSet}
+            onTogglePinBot={handleTogglePinBot}
+            onBindBotSession={handleBindBotSession}
+            liveChatBound={activeBotSessionBound}
+            liveChatHasMessages={Boolean(
+              activeBotSessionBound &&
+                snapshot &&
+                (snapshot.timeline.items.length > 0 || snapshot.acp_replay_pending),
+            )}
+            liveTimelineSlot={
+              activeBotSessionBound && snapshot ? (
+                <>
+                  <Timeline
+                    snapshot={snapshot}
+                    activeNodeId={activeNodeId}
+                    transcriptMode={displayPrefs.transcriptMode}
+                    foldedReplies={displayPrefs.foldedReplies}
+                    compactMetrics={displayPrefs.compactMetrics}
+                    expandThinkingByDefault={displayPrefs.expandThinkingByDefault}
+                    expandToolsByDefault={displayPrefs.expandToolsByDefault}
+                    loadingEarlier={loadingEarlier}
+                    forkingSession={forkingSession}
+                    onInspectCompaction={() => setInspectorTab('tree')}
+                    onLoadEarlier={loadEarlierHistory}
+                    onHydrateItem={hydrateTimelineItem}
+                    onFollowingBottomChange={setTimelineFollowingBottom}
+                    onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
+                    onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}
+                    onForkFromMessage={(idx, text) => void handleForkFromMessage(idx, text)}
+                    onRewindAndEditMessage={(idx, text) =>
+                      void handleRewindAndEditMessage(idx, text)
+                    }
+                    onOpenTasksView={() => {
+                      setTasksNodeId(activeNodeId);
+                      handleChangeView('tasks');
+                    }}
+                  />
+                  <ApprovalBanner
+                    approvals={snapshot.pending_approvals}
+                    onResolve={(approval_id, decision) =>
+                      sendCommand({
+                        type: 'resolve_approval',
+                        session_id: snapshot.session_id,
+                        approval_id,
+                        decision,
+                      })
+                    }
+                  />
+                  <ElicitationBanner
+                    elicitations={snapshot.pending_elicitations ?? []}
+                    onResolve={(elicitation_id, decision) =>
+                      sendCommand({
+                        type: 'resolve_elicitation',
+                        session_id: snapshot.session_id,
+                        elicitation_id,
+                        decision,
+                      })
+                    }
+                  />
+                </>
+              ) : null
+            }
+            liveComposerSlot={activeBotSessionBound ? composerElement('docked') : null}
+            sessionQuestions={sessionQuestions}
+            onRespondSessionQuestion={handleRespondSessionQuestion}
+            onSendFirstBotMessage={handleSendFirstBotMessage}
             onToast={pushToast}
           />
         </main>
@@ -2371,6 +2784,10 @@ export function App() {
                       decision,
                     })
                   }
+                />
+                <AsyncQuestionsBanner
+                  questions={sessionQuestions}
+                  onRespondQuestion={handleRespondSessionQuestion}
                 />
                 {composerElement('docked')}
               </>
