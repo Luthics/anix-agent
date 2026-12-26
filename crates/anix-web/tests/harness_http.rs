@@ -322,6 +322,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/sessions/{id}/questions", Method::GET, true),
     ("/api/sessions/{id}/questions", Method::POST, false),
     ("/api/sessions/{id}/questions/{qid}/respond", Method::POST, false),
+    ("/api/sessions/{id}/promote-bot", Method::POST, false),
     ("/api/workflows", Method::GET, true),
     ("/api/workflows/run", Method::POST, false),
     ("/api/workflows/runs", Method::GET, true),
@@ -341,6 +342,13 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/bots/{id}/card", Method::GET, true),
     ("/api/bots/{id}/memory", Method::PUT, false),
     ("/api/bots/{id}/session", Method::POST, true),
+    ("/api/bots/{id}/rollover", Method::POST, true),
+    ("/api/bots/{id}/goals", Method::GET, true),
+    ("/api/bots/{id}/goals", Method::POST, false),
+    ("/api/bots/{id}/goals/{goal_id}", Method::PUT, false),
+    ("/api/bots/{id}/goals/{goal_id}", Method::DELETE, true),
+    ("/api/bots/{id}/messages", Method::GET, true),
+    ("/api/bots/{id}/messages", Method::POST, false),
     ("/api/bots/{id}/wake", Method::POST, false),
     ("/api/bots/{id}/timers", Method::GET, true),
     ("/api/bots/{id}/timers/{timer_id}", Method::DELETE, true),
@@ -4995,4 +5003,271 @@ async fn logout_revokes_session_server_side_and_non_admin_session_management_is_
         .await
         .unwrap();
     assert_eq!(alice_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
+    use serde_json::Value;
+
+    let _env_guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let bots_dir = harness.root.join("bots-goals-rollover");
+    let triggers_path = harness.root.join("triggers-goals-rollover.toml");
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    let prev_trig = std::env::var_os("ANIX_TRIGGERS_CONFIG");
+    unsafe {
+        std::env::set_var("ANIX_BOTS_DIR", &bots_dir);
+        std::env::set_var("ANIX_TRIGGERS_CONFIG", &triggers_path);
+    }
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. Create a normal session and promote it to an Always-On Bot in 1 click.
+    let create_sess = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Anix Main Partner",
+                        "policy": "auto",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_sess.status(), StatusCode::CREATED);
+    let sess_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_sess.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let sid = sess_body["session_id"].as_str().unwrap().to_owned();
+
+    let promote = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/promote-bot"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "anix-partner",
+                        "name": "Anix Partner",
+                        "description": "Long-lived engineering partner",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promote.status(), StatusCode::CREATED);
+    let promoted: Value = serde_json::from_slice(
+        &axum::body::to_bytes(promote.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(promoted["bot"]["id"], "anix-partner");
+    assert_eq!(promoted["bot"]["session_id"], sid);
+
+    // Promoting the same session a second time must conflict cleanly (409).
+    let dup_promote = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/promote-bot"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_promote.status(), StatusCode::CONFLICT);
+
+    // 2. Schedule a self-timer, link it to a new Goal, then complete the Goal -> timer auto-cancelled!
+    let sched = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/anix-partner/wake")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "prompt": "Check release status",
+                        "delay_secs": 3600,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sched.status(), StatusCode::ACCEPTED);
+    let sched_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(sched.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let timer_id = sched_json["event_id"].as_str().unwrap().to_owned();
+
+    let add_goal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/anix-partner/goals")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Ship release 0.0.21",
+                        "desired_state": "CI green and tag published",
+                        "status": "waiting",
+                        "linked_timer_id": timer_id,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_goal.status(), StatusCode::CREATED);
+    let goal_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(add_goal.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let goal_id = goal_json["goal"]["id"].as_str().unwrap().to_owned();
+
+    // 3. Explicit proactive message (`bot say` -> POST /api/bots/{id}/messages)
+    let say = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/anix-partner/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "CI passed",
+                        "text": "All integration checks passed; ready to close the goal.",
+                        "level": "ambient",
+                        "goal_id": goal_id,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(say.status(), StatusCode::CREATED);
+
+    // 4. Mark goal done -> linked timer is automatically cancelled.
+    let close_goal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/bots/anix-partner/goals/{goal_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "status": "done",
+                        "note": "Tagged and verified",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_goal.status(), StatusCode::OK);
+    let close_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(close_goal.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(close_json["goal"]["status"], "done");
+    assert_eq!(close_json["cancelled_timer_id"], timer_id);
+
+    // 5. Rollover to a fresh working session; previous session is archived and messages keep continuity.
+    let rollover = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/anix-partner/rollover")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "note": "Clean slate after v0.0.21" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rollover.status(), StatusCode::OK);
+    let roll_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rollover.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let new_sid = roll_json["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_sid, sid);
+    assert_eq!(roll_json["previous_session_id"], sid);
+
+    // 6. Inspect bot detail -> confirms goals, proactive + rollover messages, 0 timers, previous_session_ids.
+    let detail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/bots/anix-partner")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(detail.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail_json["bot"]["session_id"], new_sid);
+    assert_eq!(
+        detail_json["bot"]["previous_session_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(detail_json["timers"].as_array().unwrap().len(), 0);
+    assert_eq!(detail_json["goals"].as_array().unwrap().len(), 1);
+    let msgs = detail_json["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["kind"], "proactive");
+    assert_eq!(msgs[1]["kind"], "rollover");
+
+    unsafe {
+        restore_env("ANIX_BOTS_DIR", prev_bots);
+        restore_env("ANIX_TRIGGERS_CONFIG", prev_trig);
+    }
 }

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeft,
   Bell,
   BellRing,
+  Bot,
   Check,
   ChevronRight,
   FileDiff,
@@ -46,6 +48,11 @@ interface HeaderProps {
   onRenameSession: (title: string) => void;
   onForkSession?: () => void;
   forkingSession?: boolean;
+  /** If this session is the underlying session of a Bot, show a 1-click Back-to-Bot pill. */
+  boundBot?: { id: string; name: string } | null;
+  onOpenBoundBot?: (botId: string) => void;
+  /** One-click Promote Session -> Always-On Bot (shown for regular persisted sessions). */
+  onPromoteToBot?: () => void;
   isActiveUnread?: boolean;
   onMarkUnread?: () => void;
   isSessionWatched?: boolean;
@@ -73,6 +80,9 @@ export function Header({
   onRenameSession,
   onForkSession,
   forkingSession = false,
+  boundBot = null,
+  onOpenBoundBot,
+  onPromoteToBot,
   isActiveUnread = false,
   onMarkUnread,
   isSessionWatched = false,
@@ -222,6 +232,19 @@ export function Header({
 
       {/* Ultra-quiet top-right matching ChatGPT Desktop: only Inspector + Overflow (Bell/Watch pop out only when active!) */}
       <div className="anix-header-utils">
+        {!isHero && boundBot && onOpenBoundBot && (
+          <button
+            type="button"
+            className="anix-btn subtle sm anix-back-to-bot-pill"
+            onClick={() => onOpenBoundBot(boundBot.id)}
+            title={t('bots.back_to_bot_tip')}
+          >
+            <ArrowLeft size={12.5} />
+            <Bot size={13} />
+            <span>{t('bots.back_to_bot')}</span>
+          </button>
+        )}
+
         {!isHero && snapshot && snapshot.persisted && isSessionWatched && onToggleSessionWatch && (
           <button
             type="button"
@@ -326,6 +349,22 @@ export function Header({
                     <GitFork size={13.5} />
                   )}
                   <span>{t('header.fork_session_label')}</span>
+                </button>
+              )}
+
+              {!isHero && snapshot && snapshot.persisted && !boundBot && onPromoteToBot && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="anix-header-more-item"
+                  title={t('header.promote_to_bot_tip')}
+                  onClick={() => {
+                    onPromoteToBot();
+                    setMoreOpen(false);
+                  }}
+                >
+                  <Bot size={13.5} />
+                  <span>{t('header.promote_to_bot')}</span>
                 </button>
               )}
 

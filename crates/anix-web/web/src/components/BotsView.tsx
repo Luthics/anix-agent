@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Bot,
+  Check,
+  CheckCircle2,
   ChevronRight,
+  Circle,
   Clock,
   Code2,
   Copy,
+  ExternalLink,
   FileText,
   Folder,
   HelpCircle,
   KeyRound,
+  Layers,
   Menu,
   Pin,
   PinOff,
@@ -16,10 +21,13 @@ import {
   Plus,
   Power,
   RefreshCw,
+  RotateCcw,
   Save,
   Server,
   SlidersHorizontal,
   Sparkles,
+  Target,
+  Terminal,
   Trash2,
   Webhook,
   X,
@@ -28,18 +36,23 @@ import {
 import {
   cancelBotTimer,
   createBot,
+  createBotGoal,
   deleteBot,
+  deleteBotGoal,
   deleteTrigger,
   ensureBotSession,
   fetchBotDetail,
   fetchBots,
   respondBotRequest,
+  rolloverBotSession,
   toggleTrigger,
   updateBot,
+  updateBotGoal,
   updateBotMemory,
   upsertTrigger,
   wakeBot,
 } from '../api';
+import { projectBotPureChat } from '../lib/botChatProjection';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtBytes, fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
@@ -47,12 +60,16 @@ import { botNavId } from '../lib/sidebarNav';
 import type {
   AsyncQuestionDto,
   BotDetailDto,
+  BotGoalDto,
+  BotGoalStatus,
   BotListItemDto,
   BotRequestDto,
   BotRuntimeState,
   GlobalMeshNode,
+  SessionSnapshot,
 } from '../types';
 import { AsyncQuestionsBanner } from './AsyncQuestionsBanner';
+import { BotChatFeed } from './BotChatFeed';
 
 interface BotsViewProps {
   isMobile: boolean;
@@ -71,11 +88,18 @@ interface BotsViewProps {
   onTogglePinBot: (botId: string) => void;
   /** Notify App of the currently viewed bot's bound session so live WebSocket chat binds to it. */
   onBindBotSession: (hostNodeId: string | null, sessionId: string | null) => void;
-  /** Rendered live Timeline + Approvals + Elicitations from App when bound to this bot's session. */
+  /** Escape hatch: jump straight to the underlying debug Session (thoughts, tools, raw wakeups). */
+  onOpenUnderlyingSession: (hostNodeId: string | null, sessionId: string) => void;
+  /** Bound live session snapshot when connected to this bot's underlying session. */
+  activeSnapshot: SessionSnapshot | null;
   liveChatBound: boolean;
-  liveChatHasMessages: boolean;
-  liveTimelineSlot: ReactNode;
+  /** Approval / Elicitation banners rendered above the composer when active. */
+  liveOverlaysSlot: ReactNode;
   liveComposerSlot: ReactNode;
+  /** Prefill composer when user interacts with a `:::ui` card inside Bot pure chat. */
+  onPrefillReply?: (text: string) => void;
+  /** Monotonic tick bumped on SSE / notification updates to refresh proactive messages & goals. */
+  refreshTick?: number;
   /** Session-level persistent `request_user_input_async` questions for the active bot session. */
   sessionQuestions: AsyncQuestionDto[];
   onRespondSessionQuestion: (
@@ -92,7 +116,7 @@ interface BotsViewProps {
   onToast: (text: string, tone?: 'info' | 'error' | 'success') => void;
 }
 
-type DrawerTab = 'profile' | 'memory' | 'triggers';
+type DrawerTab = 'profile' | 'goals' | 'memory' | 'triggers';
 
 function fmtUnix(unixSecs?: number | null): string {
   if (!unixSecs) return '';
@@ -133,10 +157,13 @@ export function BotsView({
   pinnedNavIds,
   onTogglePinBot,
   onBindBotSession,
+  onOpenUnderlyingSession,
+  activeSnapshot,
   liveChatBound,
-  liveChatHasMessages,
-  liveTimelineSlot,
+  liveOverlaysSlot,
   liveComposerSlot,
+  onPrefillReply,
+  refreshTick = 0,
   sessionQuestions,
   onRespondSessionQuestion,
   onSendFirstBotMessage,
@@ -186,8 +213,16 @@ export function BotsView({
     };
   }, [rosterDragging]);
 
-  // Optional inline Schedule Reminder popover above composer
-  const [scheduleOpen, setScheduleOpen] = useState(false);
+  // Optional inline Goals panel below header
+  const [goalsOpen, setGoalsOpen] = useState(false);
+  const [newGoalTitle, setNewGoalTitle] = useState('');
+  const [newGoalDesired, setNewGoalDesired] = useState('');
+  const [showGoalDesired, setShowGoalDesired] = useState(false);
+  const [showClosedGoals, setShowClosedGoals] = useState(false);
+  const [savingGoal, setSavingGoal] = useState(false);
+  const [rollingOver, setRollingOver] = useState(false);
+
+  // Optional inline Schedule Reminder inside Triggers drawer
   const [schedulePrompt, setSchedulePrompt] = useState('');
   const [scheduleDelaySecs, setScheduleDelaySecs] = useState(900);
   const [scheduling, setScheduling] = useState(false);
@@ -294,7 +329,17 @@ export function BotsView({
 
   useEffect(() => {
     void refreshDetail(selectedBotId);
-  }, [refreshDetail, selectedBotId]);
+  }, [refreshDetail, selectedBotId, refreshTick]);
+
+  // Gently refresh Bot messages/goals when underlying session finishes a turn
+  const activeBusy = Boolean(activeSnapshot?.workers.some((w) => w.busy));
+  const prevBusyRef = useRef(activeBusy);
+  useEffect(() => {
+    if (prevBusyRef.current && !activeBusy && selectedBotId) {
+      void refreshDetail(selectedBotId);
+    }
+    prevBusyRef.current = activeBusy;
+  }, [activeBusy, selectedBotId, refreshDetail]);
 
   // Bind the active Bot's underlying persistent session to App's live WebSocket chat!
   useEffect(() => {
@@ -307,6 +352,23 @@ export function BotsView({
     () => botRequests.filter((r) => r.status === 'pending'),
     [botRequests],
   );
+  const botGoals = useMemo(() => detail?.goals ?? [], [detail?.goals]);
+  const openGoals = useMemo(
+    () => botGoals.filter((g) => g.status === 'active' || g.status === 'waiting' || g.status === 'blocked'),
+    [botGoals],
+  );
+  const closedGoals = useMemo(
+    () => botGoals.filter((g) => g.status === 'done' || g.status === 'abandoned'),
+    [botGoals],
+  );
+  const botMessages = useMemo(() => detail?.messages ?? [], [detail?.messages]);
+
+  const pureProjection = useMemo(
+    () => projectBotPureChat(botMessages, liveChatBound ? activeSnapshot : null),
+    [botMessages, liveChatBound, activeSnapshot],
+  );
+  const hasVisiblePureChat =
+    pureProjection.entries.length > 0 || pureProjection.showWorkingIndicator;
 
   const agentCardText = useMemo(
     () => (detail?.agent_card ? JSON.stringify(detail.agent_card, null, 2) : ''),
@@ -383,6 +445,103 @@ export function BotsView({
     }
   };
 
+  const goalStatusLabel = (status: BotGoalStatus): string => {
+    switch (status) {
+      case 'active':
+        return t('bots.goal_status_active');
+      case 'waiting':
+        return t('bots.goal_status_waiting');
+      case 'blocked':
+        return t('bots.goal_status_blocked');
+      case 'done':
+        return t('bots.goal_status_done');
+      case 'abandoned':
+        return t('bots.goal_status_abandoned');
+    }
+  };
+
+  const handleAddGoal = async () => {
+    if (!detail || !newGoalTitle.trim()) return;
+    setSavingGoal(true);
+    try {
+      await createBotGoal(
+        detail.bot.id,
+        {
+          title: newGoalTitle.trim(),
+          desired_state: newGoalDesired.trim() || undefined,
+          status: 'active',
+        },
+        effectiveNodeId,
+      );
+      setNewGoalTitle('');
+      setNewGoalDesired('');
+      setShowGoalDesired(false);
+      onToast(t('bots.goal_added_toast'), 'success');
+      await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSavingGoal(false);
+    }
+  };
+
+  const handleToggleGoalDone = async (goal: BotGoalDto) => {
+    if (!detail) return;
+    const nextStatus: BotGoalStatus = goal.status === 'done' ? 'active' : 'done';
+    try {
+      const res = await updateBotGoal(detail.bot.id, goal.id, { status: nextStatus }, effectiveNodeId);
+      if (nextStatus === 'done') {
+        onToast(
+          res.cancelled_timer_id ? t('bots.goal_done_timer_toast') : t('bots.goal_done_toast'),
+          'success',
+        );
+      }
+      await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleCycleGoalStatus = async (goal: BotGoalDto) => {
+    if (!detail) return;
+    const order: BotGoalStatus[] = ['active', 'waiting', 'blocked'];
+    const idx = order.indexOf(goal.status);
+    const next = order[(idx + 1) % order.length];
+    try {
+      await updateBotGoal(detail.bot.id, goal.id, { status: next }, effectiveNodeId);
+      await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleDeleteGoal = async (goalId: string) => {
+    if (!detail) return;
+    try {
+      await deleteBotGoal(detail.bot.id, goalId, effectiveNodeId);
+      onToast(t('bots.goal_deleted_toast'), 'info');
+      await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleRolloverSession = async () => {
+    if (!detail) return;
+    if (!window.confirm(t('bots.rollover_confirm', { name: detail.bot.name }))) return;
+    setRollingOver(true);
+    try {
+      const res = await rolloverBotSession(detail.bot.id, undefined, effectiveNodeId);
+      onToast(t('bots.rollover_toast', { count: res.archived_messages }), 'success');
+      onBindBotSession(effectiveNodeId, res.session_id);
+      await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setRollingOver(false);
+    }
+  };
+
   const handleScheduleWake = async () => {
     if (!detail || !schedulePrompt.trim()) return;
     setScheduling(true);
@@ -397,7 +556,6 @@ export function BotsView({
         effectiveNodeId,
       );
       setSchedulePrompt('');
-      setScheduleOpen(false);
       onToast(t('bots.toast_scheduled'), 'success');
       await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
     } catch (err) {
@@ -706,7 +864,14 @@ export function BotsView({
                           </span>
                         )}
                       </span>
-                      <span className="anix-bots-roster-slug">@{item.bot.id}</span>
+                      <span className="anix-bots-roster-slug">
+                        @{item.bot.id}
+                        {(item.open_goals_count ?? 0) > 0 && (
+                          <span className="anix-bots-roster-meta-sep">
+                            · {t('bots.roster_goals', { count: item.open_goals_count ?? 0 })}
+                          </span>
+                        )}
+                      </span>
                     </span>
                   </button>
                   <button
@@ -783,16 +948,30 @@ export function BotsView({
               <div className="anix-bots-chat-hdr-actions">
                 <button
                   type="button"
-                  className={`anix-btn subtle sm${scheduleOpen ? ' is-active' : ''}`}
-                  title={t('bots.schedule_btn')}
-                  onClick={() => setScheduleOpen((v) => !v)}
+                  className={`anix-btn subtle sm${goalsOpen ? ' is-active' : ''}`}
+                  title={t('bots.goals_btn')}
+                  onClick={() => setGoalsOpen((v) => !v)}
                 >
-                  <Clock size={13} />
-                  <span>{t('bots.schedule_btn')}</span>
-                  {detail.timers.length > 0 && (
-                    <span className="anix-bots-tab-count">{detail.timers.length}</span>
+                  <Target size={13} />
+                  <span>{t('bots.goals_btn')}</span>
+                  {openGoals.length > 0 && (
+                    <span className="anix-bots-tab-count">{openGoals.length}</span>
                   )}
                 </button>
+                {detail.bot.session_id && (
+                  <button
+                    type="button"
+                    className={`anix-btn subtle sm anix-bots-inspect-btn${detail.busy ? ' is-busy' : ''}`}
+                    title={t('bots.underlying_session_tip')}
+                    onClick={() =>
+                      onOpenUnderlyingSession(effectiveNodeId, detail.bot.session_id!)
+                    }
+                  >
+                    <Terminal size={12.5} />
+                    <span>{t('bots.underlying_session_btn')}</span>
+                    <ExternalLink size={11} style={{ opacity: 0.65 }} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`anix-btn subtle sm${activeBotPinned ? ' is-active' : ''}`}
@@ -812,65 +991,213 @@ export function BotsView({
               </div>
             </header>
 
-            {/* Optional Scheduled Reminder Bar (tucked behind header clock toggle) */}
-            {scheduleOpen && (
-              <div className="anix-bots-sched-bar">
-                <Clock size={14} className="anix-bots-wake-ico" />
-                <input
-                  type="text"
-                  className="anix-bots-wake-input"
-                  placeholder={t('bots.schedule_prompt_ph')}
-                  value={schedulePrompt}
-                  onChange={(e) => setSchedulePrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleScheduleWake();
-                    }
-                  }}
-                />
-                <select
-                  className="anix-bots-wake-select"
-                  value={scheduleDelaySecs}
-                  onChange={(e) => setScheduleDelaySecs(Number(e.target.value))}
-                >
-                  {DELAY_OPTIONS.map((opt) => (
-                    <option key={opt.secs} value={opt.secs}>
-                      {t(opt.labelKey)}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="anix-btn primary sm"
-                  disabled={scheduling || !schedulePrompt.trim()}
-                  onClick={() => void handleScheduleWake()}
-                >
-                  <Play size={12} />
-                  <span>{t('bots.schedule_btn')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="anix-icon-btn"
-                  onClick={() => setScheduleOpen(false)}
-                >
-                  <X size={13} />
-                </button>
+            {/* Lightweight Collapsible Goals Strip (tucked cleanly behind header pill) */}
+            {goalsOpen && (
+              <div className="anix-bot-goals-strip" role="region" aria-label={t('bots.goals_btn')}>
+                <div className="anix-bot-goals-inner">
+                  <div className="anix-bot-goals-add-row">
+                    <Target size={13.5} className="anix-bots-wake-ico" />
+                    <input
+                      type="text"
+                      className="anix-bots-wake-input"
+                      placeholder={t('bots.goals_add_ph')}
+                      value={newGoalTitle}
+                      onChange={(e) => setNewGoalTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleAddGoal();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={`anix-btn subtle sm${showGoalDesired ? ' is-active' : ''}`}
+                      onClick={() => setShowGoalDesired((v) => !v)}
+                      title={t('bots.goals_desired_ph')}
+                    >
+                      <Plus size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="anix-btn primary sm"
+                      disabled={savingGoal || !newGoalTitle.trim()}
+                      onClick={() => void handleAddGoal()}
+                    >
+                      <span>{t('bots.goals_add_btn')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="anix-icon-btn"
+                      onClick={() => setGoalsOpen(false)}
+                      aria-label={t('common.close')}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+
+                  {showGoalDesired && (
+                    <input
+                      type="text"
+                      className="anix-input anix-bot-goals-desired-input"
+                      placeholder={t('bots.goals_desired_ph')}
+                      value={newGoalDesired}
+                      onChange={(e) => setNewGoalDesired(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newGoalTitle.trim()) {
+                          e.preventDefault();
+                          void handleAddGoal();
+                        }
+                      }}
+                    />
+                  )}
+
+                  {openGoals.length === 0 ? (
+                    <div className="anix-bot-goals-empty">{t('bots.goals_empty')}</div>
+                  ) : (
+                    <div className="anix-bot-goals-list">
+                      {openGoals.map((g) => (
+                        <div key={g.id} className="anix-bot-goal-row">
+                          <button
+                            type="button"
+                            className="anix-bot-goal-check"
+                            title={t('bots.goal_status_done')}
+                            onClick={() => void handleToggleGoalDone(g)}
+                          >
+                            <Circle size={15} strokeWidth={1.7} />
+                          </button>
+                          <div className="anix-bot-goal-copy">
+                            <div className="anix-bot-goal-title">{g.title}</div>
+                            {(g.desired_state || g.note || g.linked_timer_id) && (
+                              <div className="anix-bot-goal-sub">
+                                {g.desired_state && <span>{g.desired_state}</span>}
+                                {g.note && <span>{g.note}</span>}
+                                {g.linked_timer_id && (
+                                  <span className="anix-bot-goal-timer">
+                                    <Clock size={10.5} />
+                                    <span>{g.linked_timer_id}</span>
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className={`anix-bot-goal-status is-${g.status}`}
+                            onClick={() => void handleCycleGoalStatus(g)}
+                          >
+                            {goalStatusLabel(g.status)}
+                          </button>
+                          <button
+                            type="button"
+                            className="anix-bot-goal-del"
+                            onClick={() => void handleDeleteGoal(g.id)}
+                            aria-label={t('common.delete')}
+                          >
+                            <Trash2 size={12.5} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {closedGoals.length > 0 && (
+                    <div className="anix-bot-goals-closed-wrap">
+                      <button
+                        type="button"
+                        className="anix-bot-goals-closed-toggle"
+                        onClick={() => setShowClosedGoals((v) => !v)}
+                      >
+                        {showClosedGoals
+                          ? t('bots.goals_hide_closed')
+                          : t('bots.goals_show_closed', { count: closedGoals.length })}
+                      </button>
+                      {showClosedGoals && (
+                        <div className="anix-bot-goals-list is-closed">
+                          {closedGoals.slice(0, 12).map((g) => (
+                            <div key={g.id} className="anix-bot-goal-row is-done">
+                              <button
+                                type="button"
+                                className="anix-bot-goal-check is-done"
+                                onClick={() => void handleToggleGoalDone(g)}
+                              >
+                                <CheckCircle2 size={15} strokeWidth={1.8} />
+                              </button>
+                              <div className="anix-bot-goal-copy">
+                                <div className="anix-bot-goal-title">{g.title}</div>
+                              </div>
+                              <button
+                                type="button"
+                                className="anix-bot-goal-del"
+                                onClick={() => void handleDeleteGoal(g.id)}
+                                aria-label={t('common.delete')}
+                              >
+                                <Trash2 size={12.5} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
-            {/* Main Live Chat Area (Timeline OR Grok-Bot Welcome Hero) */}
+            {/* Main Pure Minimalist Chat Area (BotChatFeed OR Clean Welcome Hero) */}
             <div className="anix-bots-chat-stage">
-              {liveChatBound && liveChatHasMessages ? (
+              {hasVisiblePureChat ? (
                 <>
-                  {liveTimelineSlot}
+                  <BotChatFeed
+                    botName={detail.bot.name}
+                    botMessages={botMessages}
+                    goals={botGoals}
+                    snapshot={liveChatBound ? activeSnapshot : null}
+                    activeNodeId={effectiveNodeId}
+                    onInspectSession={(sid) => {
+                      const target = sid || detail.bot.session_id;
+                      if (target) onOpenUnderlyingSession(effectiveNodeId, target);
+                    }}
+                    onPrefillReply={onPrefillReply}
+                  />
+                  {liveOverlaysSlot}
                   <AsyncQuestionsBanner
                     questions={sessionQuestions}
                     botRequests={pendingBotRequests}
                     onRespondQuestion={onRespondSessionQuestion}
                     onRespondBotRequest={handleRespondBotReq}
                   />
-                  {liveComposerSlot}
+                  {liveChatBound ? (
+                    liveComposerSlot
+                  ) : (
+                    <div className="anix-bot-fallback-composer">
+                      <div className="anix-bots-wake" style={{ width: '100%', maxWidth: 740 }}>
+                        <Sparkles size={15} className="anix-bots-wake-ico" />
+                        <input
+                          type="text"
+                          className="anix-bots-wake-input"
+                          placeholder={t('bots.chat_placeholder', { name: detail.bot.name })}
+                          value={firstPrompt}
+                          onChange={(e) => setFirstPrompt(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              void handleStartFirstChat();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="anix-btn primary sm"
+                          disabled={startingChat || !firstPrompt.trim()}
+                          onClick={() => void handleStartFirstChat()}
+                        >
+                          <Play size={12.5} />
+                          <span>{t('bots.send_btn')}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="anix-bots-welcome-wrap">
@@ -894,6 +1221,16 @@ export function BotsView({
                           {t('bots.last_wake', { time: fmtRelativeTime(detail.bot.last_wake_at) })}
                         </span>
                       )}
+                      {openGoals.length > 0 && (
+                        <button
+                          type="button"
+                          className="anix-bots-tag is-clickable"
+                          onClick={() => setGoalsOpen(true)}
+                        >
+                          <Target size={11} />
+                          <span>{t('bots.roster_goals', { count: openGoals.length })}</span>
+                        </button>
+                      )}
                       {detail.bot.tags &&
                         detail.bot.tags.map((tag) => (
                           <span key={tag} className="anix-bots-tag">
@@ -902,6 +1239,24 @@ export function BotsView({
                         ))}
                     </div>
 
+                    {pureProjection.hiddenBackgroundTurns > 0 && detail.bot.session_id && (
+                      <button
+                        type="button"
+                        className="anix-bot-hidden-bg-hint"
+                        onClick={() =>
+                          onOpenUnderlyingSession(effectiveNodeId, detail.bot.session_id!)
+                        }
+                      >
+                        <span>
+                          {t('bots.hidden_bg_hint', {
+                            count: pureProjection.hiddenBackgroundTurns,
+                          })}
+                        </span>
+                        <ExternalLink size={11} />
+                      </button>
+                    )}
+
+                    {liveOverlaysSlot}
                     <AsyncQuestionsBanner
                       questions={sessionQuestions}
                       botRequests={pendingBotRequests}
@@ -958,6 +1313,14 @@ export function BotsView({
               >
                 <Sparkles size={12} />
                 <span>{t('bots.drawer_profile')}</span>
+              </button>
+              <button
+                type="button"
+                className={`anix-disp-seg-btn${drawerTab === 'goals' ? ' active' : ''}`}
+                onClick={() => setDrawerTab('goals')}
+              >
+                <Target size={12} />
+                <span>{t('bots.goals_btn')}</span>
               </button>
               <button
                 type="button"
@@ -1116,6 +1479,48 @@ export function BotsView({
                   </div>
                 </details>
 
+                {/* Seamless Session Roll-over & Underlying Session History */}
+                <div className="anix-bots-card" style={{ gap: 8 }}>
+                  <div className="anix-bots-card-top">
+                    <span className="anix-bots-section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Layers size={13} />
+                      <span>{t('bots.rollover_btn')}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="anix-btn sm"
+                      disabled={rollingOver}
+                      title={t('bots.rollover_tip')}
+                      onClick={() => void handleRolloverSession()}
+                    >
+                      <RotateCcw size={12} />
+                      <span>{t('bots.rollover_btn')}</span>
+                    </button>
+                  </div>
+                  <p className="anix-bots-section-sub" style={{ margin: 0, lineHeight: 1.45 }}>
+                    {t('bots.rollover_tip')}
+                  </p>
+                  {(detail.bot.previous_session_ids?.length ?? 0) > 0 && (
+                    <div className="anix-bot-prev-sessions">
+                      <span className="anix-bots-field-label">{t('bots.previous_sessions')}</span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                        {detail.bot.previous_session_ids!.slice().reverse().map((psid) => (
+                          <button
+                            key={psid}
+                            type="button"
+                            className="anix-bots-code-chip"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => onOpenUnderlyingSession(effectiveNodeId, psid)}
+                          >
+                            <span>{psid}</span>
+                            <ExternalLink size={10} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {detail.can_manage !== false && (
                   <>
                     <button
@@ -1143,6 +1548,115 @@ export function BotsView({
                       </button>
                     </div>
                   </>
+                )}
+              </div>
+            )}
+
+            {drawerTab === 'goals' && (
+              <div className="anix-bots-stack" style={{ gap: 12 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="anix-input"
+                      placeholder={t('bots.goals_add_ph')}
+                      value={newGoalTitle}
+                      onChange={(e) => setNewGoalTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleAddGoal();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="anix-btn primary sm"
+                      disabled={savingGoal || !newGoalTitle.trim()}
+                      onClick={() => void handleAddGoal()}
+                    >
+                      <Plus size={12.5} />
+                    </button>
+                  </div>
+                  <input
+                    className="anix-input"
+                    placeholder={t('bots.goals_desired_ph')}
+                    value={newGoalDesired}
+                    onChange={(e) => setNewGoalDesired(e.target.value)}
+                  />
+                </div>
+
+                {openGoals.length === 0 ? (
+                  <div className="anix-bots-empty" style={{ padding: '20px 14px' }}>
+                    {t('bots.goals_empty')}
+                  </div>
+                ) : (
+                  <div className="anix-bot-goals-list">
+                    {openGoals.map((g) => (
+                      <div key={g.id} className="anix-bot-goal-row">
+                        <button
+                          type="button"
+                          className="anix-bot-goal-check"
+                          onClick={() => void handleToggleGoalDone(g)}
+                        >
+                          <Circle size={15} strokeWidth={1.7} />
+                        </button>
+                        <div className="anix-bot-goal-copy">
+                          <div className="anix-bot-goal-title">{g.title}</div>
+                          {(g.desired_state || g.note) && (
+                            <div className="anix-bot-goal-sub">
+                              {g.desired_state && <span>{g.desired_state}</span>}
+                              {g.note && <span>{g.note}</span>}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className={`anix-bot-goal-status is-${g.status}`}
+                          onClick={() => void handleCycleGoalStatus(g)}
+                        >
+                          {goalStatusLabel(g.status)}
+                        </button>
+                        <button
+                          type="button"
+                          className="anix-bot-goal-del"
+                          onClick={() => void handleDeleteGoal(g.id)}
+                        >
+                          <Trash2 size={12.5} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {closedGoals.length > 0 && (
+                  <div className="anix-bot-goals-closed-wrap">
+                    <span className="anix-bots-field-label">
+                      {t('bots.goal_status_done')} ({closedGoals.length})
+                    </span>
+                    <div className="anix-bot-goals-list is-closed">
+                      {closedGoals.slice(0, 12).map((g) => (
+                        <div key={g.id} className="anix-bot-goal-row is-done">
+                          <button
+                            type="button"
+                            className="anix-bot-goal-check is-done"
+                            onClick={() => void handleToggleGoalDone(g)}
+                          >
+                            <Check size={13} />
+                          </button>
+                          <div className="anix-bot-goal-copy">
+                            <div className="anix-bot-goal-title">{g.title}</div>
+                          </div>
+                          <button
+                            type="button"
+                            className="anix-bot-goal-del"
+                            onClick={() => void handleDeleteGoal(g.id)}
+                          >
+                            <Trash2 size={12.5} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </div>
             )}
@@ -1371,6 +1885,50 @@ export function BotsView({
                     </div>
                   ))
                 )}
+
+                {/* Quick Self-Timer Scheduler tucked inside Triggers drawer */}
+                <div className="anix-bots-card" style={{ gap: 8 }}>
+                  <span className="anix-bots-section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Clock size={12.5} />
+                    <span>{t('bots.schedule_btn')}</span>
+                  </span>
+                  <input
+                    type="text"
+                    className="anix-input"
+                    placeholder={t('bots.schedule_prompt_ph')}
+                    value={schedulePrompt}
+                    onChange={(e) => setSchedulePrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleScheduleWake();
+                      }
+                    }}
+                  />
+                  <div style={{ display: 'flex', gap: 6, justifyContent: 'space-between' }}>
+                    <select
+                      className="anix-input"
+                      style={{ flex: 1 }}
+                      value={scheduleDelaySecs}
+                      onChange={(e) => setScheduleDelaySecs(Number(e.target.value))}
+                    >
+                      {DELAY_OPTIONS.map((opt) => (
+                        <option key={opt.secs} value={opt.secs}>
+                          {t(opt.labelKey)}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="anix-btn primary sm"
+                      disabled={scheduling || !schedulePrompt.trim()}
+                      onClick={() => void handleScheduleWake()}
+                    >
+                      <Play size={12} />
+                      <span>{t('bots.schedule_btn')}</span>
+                    </button>
+                  </div>
+                </div>
 
                 {detail.timers.length > 0 && (
                   <>

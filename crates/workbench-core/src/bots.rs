@@ -23,7 +23,15 @@ pub const ENV_BOTS_DIR: &str = "ANIX_BOTS_DIR";
 const MAX_DONE_ARCHIVED: usize = 200;
 const MAX_DEDUP_KEYS: usize = 512;
 const MAX_MEMORY_CONTEXT_BYTES: usize = 16 * 1024;
+const MAX_GOALS_CONTEXT_BYTES: usize = 4 * 1024;
 const MAX_PAYLOAD_PROMPT_BYTES: usize = 12 * 1024;
+/// Hard per-bot quota on pending self-scheduled timers (`inbox/scheduled/`) to prevent runaway loops.
+pub const MAX_PENDING_TIMERS_PER_BOT: usize = 32;
+/// Hard per-bot cap on open goals (`active` / `waiting` / `blocked`).
+pub const MAX_OPEN_GOALS_PER_BOT: usize = 64;
+const MAX_CLOSED_GOALS_ARCHIVED: usize = 64;
+const MAX_BOT_MESSAGES_RETAINED: usize = 500;
+const MAX_PREVIOUS_SESSIONS: usize = 10;
 
 /// Validate a canonical bot identifier (`[a-z0-9][a-z0-9._-]{0,31}`).
 pub fn validate_bot_id(raw: &str) -> Result<String, String> {
@@ -235,6 +243,10 @@ pub struct BotSpec {
     /// Persisted underlying Anix `Session` ID once materialized for `Persistent` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Chronological archive of retired underlying session IDs created via Session Roll-over
+    /// (bounded to the most recent 10 so users can still inspect older debug traces).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_session_ids: Vec<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -270,6 +282,7 @@ impl BotSpec {
             inbound_filters: Vec::new(),
             outbound_filters: Vec::new(),
             session_id: None,
+            previous_session_ids: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
             last_wake_at: None,
@@ -585,6 +598,168 @@ pub fn validate_request_id(raw: &str) -> Result<String, String> {
     Ok(clean.to_owned())
 }
 
+/// Lifecycle state of a lightweight persistent Bot Goal (OpenAI Dots / Always-On control-loop model).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotGoalStatus {
+    #[default]
+    Active,
+    Waiting,
+    Blocked,
+    Done,
+    Abandoned,
+}
+
+impl BotGoalStatus {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" | "open" | "in_progress" => Ok(Self::Active),
+            "waiting" | "pending" => Ok(Self::Waiting),
+            "blocked" => Ok(Self::Blocked),
+            "done" | "completed" | "closed" => Ok(Self::Done),
+            "abandoned" | "cancelled" | "canceled" => Ok(Self::Abandoned),
+            other => Err(format!(
+                "invalid goal status `{other}` (expected `active`, `waiting`, `blocked`, `done`, or `abandoned`)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Active | Self::Waiting | Self::Blocked)
+    }
+}
+
+/// Lightweight persistent commitment held on a `Bot` entity across sleep cycles and session roll-overs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotGoal {
+    pub id: String,
+    pub title: String,
+    /// Concrete external completion condition / desired state (optional).
+    #[serde(default)]
+    pub desired_state: String,
+    #[serde(default)]
+    pub status: BotGoalStatus,
+    /// Latest concise progress or delta note.
+    #[serde(default)]
+    pub note: String,
+    /// Optional scheduled `Self-Timer` ID in `inbox/scheduled/` automatically cancelled on close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_timer_id: Option<String>,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix: Option<i64>,
+}
+
+impl BotGoal {
+    pub fn new(title: impl Into<String>) -> Result<Self, String> {
+        let clean = title.into().trim().to_owned();
+        if clean.is_empty() {
+            return Err("goal title must not be empty".to_owned());
+        }
+        let now = now_unix_secs();
+        Ok(Self {
+            id: format!("g_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            title: clean.chars().take(200).collect(),
+            desired_state: String::new(),
+            status: BotGoalStatus::Active,
+            note: String::new(),
+            linked_timer_id: None,
+            created_at_unix: now,
+            updated_at_unix: now,
+            completed_at_unix: None,
+        })
+    }
+}
+
+/// Partial update patch for an existing [`BotGoal`].
+#[derive(Debug, Clone, Default)]
+pub struct BotGoalPatch {
+    pub title: Option<String>,
+    pub desired_state: Option<String>,
+    pub status: Option<BotGoalStatus>,
+    pub note: Option<String>,
+    /// `Some(Some(id))` sets timer, `Some(None)` clears timer, `None` leaves untouched.
+    pub linked_timer_id: Option<Option<String>>,
+}
+
+/// Category of an entry stored in a bot's durable pure-conversation ledger (`messages.jsonl`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotMessageKind {
+    /// Explicit proactive message sent by the Bot via `bot say` / `POST /api/bots/{id}/messages`.
+    #[default]
+    Proactive,
+    /// Snapshotted user message archived from a retired underlying session during Roll-over.
+    ArchiveUser,
+    /// Snapshotted final Bot reply archived from a retired underlying session during Roll-over.
+    ArchiveAssistant,
+    /// Subtle session roll-over boundary marker preserving link to the retired debug session.
+    Rollover,
+}
+
+impl BotMessageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proactive => "proactive",
+            Self::ArchiveUser => "archive_user",
+            Self::ArchiveAssistant => "archive_assistant",
+            Self::Rollover => "rollover",
+        }
+    }
+}
+
+/// Entry persisted in `bots/<id>/messages.jsonl` powering the Bot's ultra-clean continuous chat
+/// across silent background runs and Session Roll-overs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMessage {
+    pub id: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub kind: BotMessageKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_session_id: Option<String>,
+    pub created_at_unix: i64,
+    pub ts: String,
+}
+
+impl BotMessage {
+    pub fn new(bot_id: impl Into<String>, kind: BotMessageKind, text: impl Into<String>) -> Self {
+        Self {
+            id: format!("bm_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            bot_id: bot_id.into(),
+            kind,
+            text: text.into(),
+            title: None,
+            level: None,
+            goal_id: None,
+            session_id: None,
+            previous_session_id: None,
+            created_at_unix: now_unix_secs(),
+            ts: now_rfc3339(),
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct DedupRing {
     keys: VecDeque<String>,
@@ -632,6 +807,14 @@ impl BotStore {
 
     pub fn memory_path(&self, id: &str) -> PathBuf {
         self.bot_dir(id).join("MEMORY.md")
+    }
+
+    pub fn goals_path(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("goals.json")
+    }
+
+    pub fn messages_path(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("messages.jsonl")
     }
 
     pub fn inbox_dir(&self, id: &str) -> PathBuf {
@@ -794,6 +977,7 @@ impl BotStore {
     }
 
     /// Schedule a one-shot future wakeup timer inside `bots/<id>/inbox/scheduled/`.
+    /// Enforces [`MAX_PENDING_TIMERS_PER_BOT`] to protect against runaway self-scheduling.
     pub fn schedule_timer(
         &self,
         bot_id: &str,
@@ -802,6 +986,13 @@ impl BotStore {
         source: String,
     ) -> Result<BotEnvelope, String> {
         let clean = validate_bot_id(bot_id)?;
+        let pending = self.list_timers(&clean);
+        if pending.len() >= MAX_PENDING_TIMERS_PER_BOT {
+            return Err(format!(
+                "bot `{clean}` already has {} pending timers (quota: {MAX_PENDING_TIMERS_PER_BOT}); cancel obsolete timers first",
+                pending.len()
+            ));
+        }
         let mut env = BotEnvelope::new(clean, BotEventKind::Timer, BotEventTrust::Owner, source, prompt);
         env.fire_at_unix = Some(fire_at_unix);
         self.enqueue_event(&env)?;
@@ -1123,6 +1314,264 @@ impl BotStore {
         expired
     }
 
+    /// Recover any `Executing` requests left stranded after a daemon crash so they never remain
+    /// stuck forever. Marks them `Expired` with `decision = "interrupted"` and returns them.
+    pub fn recover_stale_executing_requests(&self, bot_id: &str, now_unix: i64) -> Vec<BotRequest> {
+        let mut recovered = Vec::new();
+        for mut req in self.list_requests(bot_id, false) {
+            if req.status == BotRequestStatus::Executing {
+                req.status = BotRequestStatus::Expired;
+                req.resolution = Some(BotRequestResolution {
+                    decision: "interrupted".to_owned(),
+                    answer: Some("Daemon restarted while executing proposed action".to_owned()),
+                    resolved_by: "system:crash_recovery".to_owned(),
+                    resolved_at_unix: now_unix,
+                    exit_code: Some(-1),
+                    output: None,
+                });
+                if self.save_request(&req).is_ok() {
+                    recovered.push(req);
+                }
+            }
+        }
+        recovered
+    }
+
+    fn save_goals_list(&self, bot_id: &str, mut goals: Vec<BotGoal>) -> Result<(), String> {
+        // Keep all open goals + up to MAX_CLOSED_GOALS_ARCHIVED most recently updated closed goals.
+        let mut open: Vec<BotGoal> = Vec::new();
+        let mut closed: Vec<BotGoal> = Vec::new();
+        for g in goals.drain(..) {
+            if g.status.is_open() {
+                open.push(g);
+            } else {
+                closed.push(g);
+            }
+        }
+        open.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix).then_with(|| a.id.cmp(&b.id)));
+        closed.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix).then_with(|| a.id.cmp(&b.id)));
+        closed.truncate(MAX_CLOSED_GOALS_ARCHIVED);
+        open.extend(closed);
+
+        let bytes = serde_json::to_vec_pretty(&open)
+            .map_err(|e| format!("failed encoding bot goals: {e}"))?;
+        write_file_atomic_0600(&self.goals_path(bot_id), &bytes)
+            .map_err(|e| format!("failed writing goals.json for `{bot_id}`: {e}"))
+    }
+
+    /// List goals for a bot (open goals first sorted by `updated_at_unix` desc, then closed goals).
+    pub fn list_goals(&self, bot_id: &str, open_only: bool) -> Vec<BotGoal> {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return Vec::new();
+        };
+        let Ok(raw) = fs::read_to_string(self.goals_path(&clean)) else {
+            return Vec::new();
+        };
+        let mut goals: Vec<BotGoal> = serde_json::from_str(&raw).unwrap_or_default();
+        if open_only {
+            goals.retain(|g| g.status.is_open());
+        }
+        goals
+    }
+
+    /// Count open (`active` / `waiting` / `blocked`) goals for a bot.
+    pub fn open_goal_count(&self, bot_id: &str) -> usize {
+        self.list_goals(bot_id, true).len()
+    }
+
+    /// Add a new persistent [`BotGoal`] to `bots/<id>/goals.json`.
+    pub fn create_goal(&self, bot_id: &str, goal: BotGoal) -> Result<BotGoal, String> {
+        let clean = validate_bot_id(bot_id)?;
+        if !self.spec_path(&clean).is_file() {
+            return Err(format!("bot `{clean}` does not exist"));
+        }
+        self.ensure_bot_layout(&clean)?;
+        let mut goals = self.list_goals(&clean, false);
+        let open_count = goals.iter().filter(|g| g.status.is_open()).count();
+        if goal.status.is_open() && open_count >= MAX_OPEN_GOALS_PER_BOT {
+            return Err(format!(
+                "bot `{clean}` already has {open_count} open goals (max {MAX_OPEN_GOALS_PER_BOT})"
+            ));
+        }
+        goals.push(goal.clone());
+        self.save_goals_list(&clean, goals)?;
+        Ok(goal)
+    }
+
+    /// Update an existing [`BotGoal`]. When transitioning to a closed status (`Done` / `Abandoned`),
+    /// automatically cancels any `linked_timer_id` in `inbox/scheduled/` and returns it.
+    pub fn update_goal(
+        &self,
+        bot_id: &str,
+        goal_id: &str,
+        patch: BotGoalPatch,
+    ) -> Result<(BotGoal, Option<String>), String> {
+        let clean = validate_bot_id(bot_id)?;
+        let needle = goal_id.trim();
+        let mut goals = self.list_goals(&clean, false);
+        let Some(goal) = goals.iter_mut().find(|g| g.id == needle) else {
+            return Err(format!("goal `{needle}` not found for bot `{clean}`"));
+        };
+        let now = now_unix_secs();
+        if let Some(title) = patch.title {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err("goal title must not be empty".to_owned());
+            }
+            goal.title = trimmed.chars().take(200).collect();
+        }
+        if let Some(desired) = patch.desired_state {
+            goal.desired_state = desired.trim().chars().take(500).collect();
+        }
+        if let Some(note) = patch.note {
+            goal.note = note.trim().chars().take(1000).collect();
+        }
+        if let Some(timer_patch) = patch.linked_timer_id {
+            goal.linked_timer_id = timer_patch
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty());
+        }
+        let mut cancelled_timer = None;
+        if let Some(next_status) = patch.status {
+            goal.status = next_status;
+            if next_status.is_open() {
+                goal.completed_at_unix = None;
+            } else {
+                goal.completed_at_unix = Some(now);
+                if let Some(tid) = goal.linked_timer_id.take()
+                    && self.cancel_timer(&clean, &tid).unwrap_or(false)
+                {
+                    cancelled_timer = Some(tid);
+                }
+            }
+        }
+        goal.updated_at_unix = now;
+        let updated = goal.clone();
+        self.save_goals_list(&clean, goals)?;
+        Ok((updated, cancelled_timer))
+    }
+
+    /// Delete a goal by ID, cancelling any `linked_timer_id` still pending in `inbox/scheduled/`.
+    pub fn delete_goal(&self, bot_id: &str, goal_id: &str) -> Result<(bool, Option<String>), String> {
+        let clean = validate_bot_id(bot_id)?;
+        let needle = goal_id.trim();
+        let mut goals = self.list_goals(&clean, false);
+        let Some(pos) = goals.iter().position(|g| g.id == needle) else {
+            return Ok((false, None));
+        };
+        let removed = goals.remove(pos);
+        let mut cancelled_timer = None;
+        if let Some(tid) = removed.linked_timer_id
+            && self.cancel_timer(&clean, &tid).unwrap_or(false)
+        {
+            cancelled_timer = Some(tid);
+        }
+        self.save_goals_list(&clean, goals)?;
+        Ok((true, cancelled_timer))
+    }
+
+    /// Append one entry to the bot's durable pure-conversation feed (`bots/<id>/messages.jsonl`).
+    pub fn append_message(&self, msg: &BotMessage) -> Result<BotMessage, String> {
+        let clean = validate_bot_id(&msg.bot_id)?;
+        if !self.spec_path(&clean).is_file() {
+            return Err(format!("bot `{clean}` does not exist"));
+        }
+        self.ensure_bot_layout(&clean)?;
+        self.append_messages(&clean, std::slice::from_ref(msg))?;
+        Ok(msg.clone())
+    }
+
+    /// Batch-append entries to `bots/<id>/messages.jsonl`, compacting cleanly when above retention.
+    pub fn append_messages(&self, bot_id: &str, msgs: &[BotMessage]) -> Result<(), String> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let clean = validate_bot_id(bot_id)?;
+        self.ensure_bot_layout(&clean)?;
+        let mut existing = self.list_messages(&clean, MAX_BOT_MESSAGES_RETAINED + 100);
+        existing.extend(msgs.iter().cloned());
+        if existing.len() > MAX_BOT_MESSAGES_RETAINED {
+            let drop_n = existing.len() - MAX_BOT_MESSAGES_RETAINED;
+            existing.drain(..drop_n);
+        }
+        let mut buf = String::new();
+        for item in &existing {
+            if let Ok(line) = serde_json::to_string(item) {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        write_file_atomic_0600(&self.messages_path(&clean), buf.as_bytes())
+            .map_err(|e| format!("failed writing messages.jsonl for `{clean}`: {e}"))
+    }
+
+    /// List durable pure-conversation & proactive messages for a bot (chronological tail).
+    pub fn list_messages(&self, bot_id: &str, limit: usize) -> Vec<BotMessage> {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return Vec::new();
+        };
+        let Ok(raw) = fs::read_to_string(self.messages_path(&clean)) else {
+            return Vec::new();
+        };
+        let mut all: Vec<BotMessage> = raw
+            .lines()
+            .filter_map(|line| {
+                let t = line.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<BotMessage>(t).ok()
+                }
+            })
+            .collect();
+        if limit > 0 && all.len() > limit {
+            let drop_n = all.len() - limit;
+            all.drain(..drop_n);
+        }
+        all
+    }
+
+    /// Return the latest up to `max_items` archived user/assistant messages immediately preceding
+    /// the most recent `Rollover` boundary (for lightweight continuity injection into a fresh session).
+    pub fn recent_rollover_recap(&self, bot_id: &str, max_items: usize) -> Vec<BotMessage> {
+        let msgs = self.list_messages(bot_id, MAX_BOT_MESSAGES_RETAINED);
+        let Some(last_rollover_idx) = msgs.iter().rposition(|m| m.kind == BotMessageKind::Rollover)
+        else {
+            return Vec::new();
+        };
+        let mut tail: Vec<BotMessage> = msgs[..last_rollover_idx]
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.kind,
+                    BotMessageKind::ArchiveUser
+                        | BotMessageKind::ArchiveAssistant
+                        | BotMessageKind::Proactive
+                )
+            })
+            .cloned()
+            .collect();
+        if tail.len() > max_items {
+            let drop_n = tail.len() - max_items;
+            tail.drain(..drop_n);
+        }
+        tail
+    }
+
+    /// Record a retired underlying session ID on `BotSpec::previous_session_ids` (bounded).
+    pub fn record_retired_session(spec: &mut BotSpec, old_session_id: String) {
+        let clean = old_session_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        spec.previous_session_ids.retain(|s| s != clean);
+        spec.previous_session_ids.push(clean.to_owned());
+        if spec.previous_session_ids.len() > MAX_PREVIOUS_SESSIONS {
+            let drop_n = spec.previous_session_ids.len() - MAX_PREVIOUS_SESSIONS;
+            spec.previous_session_ids.drain(..drop_n);
+        }
+    }
+
     fn prune_old_requests(&self, bot_id: &str) {
         let all = self.list_requests(bot_id, false);
         let terminal: Vec<&BotRequest> = all
@@ -1139,6 +1588,19 @@ impl BotStore {
 
 /// Build the incremental `<anix-ctx id="bot:<id>">` prompt block for a bot's persistent session.
 pub fn build_bot_wakeup_context(spec: &BotSpec, memory_path: &Path, memory_md: &str) -> String {
+    build_bot_wakeup_context_with_goals(spec, memory_path, memory_md, &[], &[])
+}
+
+/// Build the incremental `<anix-ctx id="bot:<id>">` prompt block including active Goals and
+/// optional recent Roll-over handoff recap (hash-deduplicated by `prompt.rs` so unchanged context
+/// costs zero tokens).
+pub fn build_bot_wakeup_context_with_goals(
+    spec: &BotSpec,
+    memory_path: &Path,
+    memory_md: &str,
+    open_goals: &[BotGoal],
+    rollover_recap: &[BotMessage],
+) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "You are Always-On Anix Bot `{}` (id: `{}`).\n",
@@ -1153,20 +1615,65 @@ pub fn build_bot_wakeup_context(spec: &BotSpec, memory_path: &Path, memory_md: &
         out.push('\n');
     }
     out.push_str(&format!(
-        "\n## Always-On Bot Capabilities\n\
-         - Persistent Memory File: `{}` (update it directly when durable findings/state change).\n\
-         - Self-Schedule Future Wakeup: `anix-agent bot schedule {} --in <dur> \"<prompt>\"` (e.g. `15m`, `2h`, `1d`).\n\
-         - Non-Blocking Ask Human (persists interactive ask_user card in chat, returns immediately without blocking): use MCP tool `request_user_input_async(title, prompt, choices)` or CLI `anix-agent session ask --title \"<short>\" [--choice \"A\" --choice \"B\"] \"<question>\"` (or `anix-agent bot ask {} ...`).\n\
-         - Non-Blocking Propose Action (human-only confirm before executing): `anix-agent bot propose {} --title \"<short>\" --prompt \"<why>\" [--cmd \"<shell command>\"]`.\n\
-           Both `ask` and `propose` return immediately with `{{\"status\":\"sent_to_user\",\"request_id\":\"...\"}}`; finish independent work or go idle, and the human's answer will wake you later.\n\
-         - Report to Human (Attention-Graded Outbox): `anix-agent bot notify {} --level digest|ambient|interrupt --title \"<short title>\" \"<body text>\"`.\n\
-           Use `digest` for routine logs, `ambient` for notable updates, and `interrupt` ONLY for urgent human action.\n",
-        memory_path.display(),
+        "\n## Always-On Bot Capabilities & Visibility Contract\n\
+         - **Direct Human Chat vs Silent Background Runs**:\n\
+           * When the human messages you directly, reply normally and concisely.\n\
+           * When woken by a background event (cron, timer, webhook, store, hive, or request_reply), your run is **silent by default** and hidden from the human's main chat view. Do NOT narrate routine no-op checks. Only message the human explicitly when there is something worth sharing:\n\
+             `anix-agent bot say {} [--level ambient|interrupt|digest] [--title \"<short>\"] [--goal <goal_id>] \"<concise message>\"`\n\
+         - **Persistent Goals (cross-session commitments)**:\n\
+           `anix-agent bot goal {} ls | add \"<title>\" [--desired \"<criteria>\"] [--timer <id>] | update <goal_id> --status active|waiting|blocked|done --note \"<delta>\" | done <goal_id>`\n\
+           (Closing a goal automatically cancels its linked self-timer.)\n\
+         - **Persistent Memory File**: `{}` (update directly when durable findings/state change).\n\
+         - **Self-Schedule Future Wakeup**: `anix-agent bot schedule {} --in <dur> \"<prompt>\"` (e.g. `15m`, `2h`, `1d`).\n\
+         - **Non-Blocking Ask Human**: MCP `request_user_input_async(title, prompt, choices)` or `anix-agent bot ask {} --title \"<short>\" [--choice \"A\"] \"<question>\"`.\n\
+         - **Non-Blocking Propose Action** (human-only confirmation before executing): `anix-agent bot propose {} --title \"<short>\" --prompt \"<why>\" [--cmd \"<shell command>\"]`.\n\
+           Both `ask` and `propose` return immediately with `{{\"status\":\"sent_to_user\"}}` so you can finish independent work or hibernate cleanly.\n",
         spec.id,
+        spec.id,
+        memory_path.display(),
         spec.id,
         spec.id,
         spec.id
     ));
+
+    let open: Vec<&BotGoal> = open_goals.iter().filter(|g| g.status.is_open()).collect();
+    if !open.is_empty() {
+        out.push_str("\n## Active Goals\n");
+        let mut goals_buf = String::new();
+        for g in open {
+            let mut line = format!("- `{}` [{}] {}", g.id, g.status.as_str(), g.title);
+            if !g.desired_state.trim().is_empty() {
+                line.push_str(&format!(" | done when: {}", g.desired_state.trim()));
+            }
+            if !g.note.trim().is_empty() {
+                line.push_str(&format!(" | note: {}", g.note.trim()));
+            }
+            if let Some(ref tid) = g.linked_timer_id {
+                line.push_str(&format!(" | timer: {tid}"));
+            }
+            line.push('\n');
+            if goals_buf.len() + line.len() > MAX_GOALS_CONTEXT_BYTES {
+                goals_buf.push_str("- ...[additional goals truncated; run `bot goal ls`]\n");
+                break;
+            }
+            goals_buf.push_str(&line);
+        }
+        out.push_str(&goals_buf);
+    }
+
+    if !rollover_recap.is_empty() {
+        out.push_str("\n## Recent Conversation Before Session Roll-over\n");
+        for m in rollover_recap {
+            let speaker = match m.kind {
+                BotMessageKind::ArchiveUser => "Human",
+                BotMessageKind::ArchiveAssistant => "Bot",
+                BotMessageKind::Proactive => "Bot (proactive)",
+                BotMessageKind::Rollover => continue,
+            };
+            let snippet = truncate_utf8(m.text.trim(), 400).replace('\n', " ");
+            out.push_str(&format!("- **{speaker}**: {snippet}\n"));
+        }
+    }
 
     let trimmed_mem = memory_md.trim();
     if !trimmed_mem.is_empty() {
@@ -1499,5 +2006,110 @@ mod tests {
         assert!(rendered.contains("- `text/personal/inbox/note.md` (updated): {\"path\":\"/shared/inbox/note.md\",\"size\":512}"));
         assert!(rendered.contains("- `transcript/team/standup.txt` (deleted)"));
         assert!(!rendered.contains("```json"));
+    }
+
+    #[test]
+    fn bot_goals_auto_cancel_linked_timers_and_inject_into_context() {
+        let (dir, store) = temp_store("goals");
+        let bot = BotSpec::new("assistant", "Personal Assistant").unwrap();
+        store.save(&bot).unwrap();
+
+        let now = now_unix_secs();
+        let timer = store
+            .schedule_timer(
+                "assistant",
+                now + 3600,
+                "Check reimbursement status".into(),
+                "bot:self".into(),
+            )
+            .unwrap();
+        assert_eq!(store.list_timers("assistant").len(), 1);
+
+        let mut g = BotGoal::new("Follow up reimbursement until paid").unwrap();
+        g.desired_state = "Finance confirms transfer".into();
+        g.status = BotGoalStatus::Waiting;
+        g.linked_timer_id = Some(timer.id.clone());
+        let saved = store.create_goal("assistant", g).unwrap();
+        assert_eq!(store.open_goal_count("assistant"), 1);
+
+        let ctx = build_bot_wakeup_context_with_goals(
+            &bot,
+            &store.memory_path("assistant"),
+            "# Memory\n",
+            &store.list_goals("assistant", true),
+            &[],
+        );
+        assert!(ctx.contains("## Active Goals"));
+        assert!(ctx.contains("Follow up reimbursement until paid"));
+        assert!(ctx.contains("bot say assistant"));
+
+        // Closing the goal automatically cancels its linked self-timer!
+        let (updated, cancelled) = store
+            .update_goal(
+                "assistant",
+                &saved.id,
+                BotGoalPatch {
+                    status: Some(BotGoalStatus::Done),
+                    note: Some("Transfer received".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.status, BotGoalStatus::Done);
+        assert!(updated.completed_at_unix.is_some());
+        assert_eq!(cancelled.as_deref(), Some(timer.id.as_str()));
+        assert!(store.list_timers("assistant").is_empty());
+        assert_eq!(store.open_goal_count("assistant"), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_messages_rollover_recap_timer_quota_and_executing_recovery() {
+        let (dir, store) = temp_store("msgs_quota");
+        let bot = BotSpec::new("chief", "Chief").unwrap();
+        store.save(&bot).unwrap();
+
+        // Messages ledger + rollover recap
+        let m1 = BotMessage::new("chief", BotMessageKind::ArchiveUser, "Track Q4 budget");
+        let m2 = BotMessage::new("chief", BotMessageKind::ArchiveAssistant, "Created goal & scheduled check.");
+        let mut m3 = BotMessage::new("chief", BotMessageKind::Rollover, "Started fresh session");
+        m3.previous_session_id = Some("s-old123".into());
+        m3.session_id = Some("s-new456".into());
+        let m4 = BotMessage::new("chief", BotMessageKind::Proactive, "Budget approved!");
+        store.append_messages("chief", &[m1, m2, m3, m4]).unwrap();
+        assert_eq!(store.list_messages("chief", 50).len(), 4);
+        let recap = store.recent_rollover_recap("chief", 4);
+        assert_eq!(recap.len(), 2);
+        assert_eq!(recap[0].text, "Track Q4 budget");
+
+        // Crash recovery for stale Executing request
+        let r = BotRequest::new("chief", BotRequestKind::Propose, "Deploy", "Run deploy");
+        let (created, _) = store.create_request(r).unwrap();
+        store
+            .claim_pending_request("chief", &created.id, BotRequestStatus::Executing)
+            .unwrap();
+        let recovered = store.recover_stale_executing_requests("chief", now_unix_secs());
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].status, BotRequestStatus::Expired);
+        assert_eq!(
+            recovered[0].resolution.as_ref().map(|r| r.decision.as_str()),
+            Some("interrupted")
+        );
+
+        // Self-timer quota enforcement
+        let now = now_unix_secs();
+        for i in 0..MAX_PENDING_TIMERS_PER_BOT {
+            store
+                .schedule_timer("chief", now + 600 + i as i64, format!("t{i}"), "bot".into())
+                .unwrap();
+        }
+        assert!(
+            store
+                .schedule_timer("chief", now + 9999, "overflow".into(), "bot".into())
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

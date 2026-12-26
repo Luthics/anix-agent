@@ -18,8 +18,9 @@ use anix_workflow::config::{
 use anix_workflow::spec::resolve_workflow_target;
 use clap::{Args, Subcommand};
 use workbench_core::bots::{
-    BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotRequest, BotRequestAction,
-    BotRequestKind, BotSessionMode, BotSpec, BotStore, validate_bot_id,
+    BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotGoal, BotGoalPatch, BotGoalStatus,
+    BotMessage, BotMessageKind, BotRequest, BotRequestAction, BotRequestKind, BotSessionMode,
+    BotSpec, BotStore, validate_bot_id,
 };
 use workbench_proto::{
     ApprovalPolicy, default_host_socket_path, host_web_socket_path, local_http_ipc_json,
@@ -143,6 +144,35 @@ pub enum BotAction {
         #[arg(long)]
         json: bool,
     },
+    /// Send an explicit user-facing message into the bot's clean daily chat stream (and Outbox).
+    Say {
+        id: String,
+        #[arg(long, default_value = "ambient")]
+        level: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        /// Record in the bot chat stream without pushing a host notification.
+        #[arg(long)]
+        silent: bool,
+        message: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage lightweight persistent cross-session Goals for a bot.
+    Goal {
+        #[command(subcommand)]
+        action: BotGoalAction,
+    },
+    /// Seamlessly roll over a bot to a fresh clean working session while preserving Memory & Goals.
+    Rollover {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Send a non-blocking asynchronous question to the human (returns immediately without blocking sleep).
     Ask {
         id: String,
@@ -200,6 +230,68 @@ pub enum BotAction {
         cancel: bool,
         #[arg(long)]
         answer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BotGoalAction {
+    /// List goals for a bot (open only by default; pass `--all` to include done/abandoned).
+    #[command(alias = "list")]
+    Ls {
+        id: String,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a new persistent small goal to a bot.
+    Add {
+        id: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        desired: String,
+        #[arg(long, default_value = "active")]
+        status: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        timer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing bot goal's status, note, criteria, or linked timer.
+    Update {
+        id: String,
+        goal_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        desired: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        timer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a bot goal as done (automatically cancels its linked self-timer if any).
+    Done {
+        id: String,
+        goal_id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a bot goal (and cancel its linked self-timer if any).
+    #[command(alias = "delete")]
+    Rm {
+        id: String,
+        goal_id: String,
         #[arg(long)]
         json: bool,
     },
@@ -691,6 +783,285 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             }
             eprintln!(
                 "anix-agent bot notify: local anix-agent daemon is not reachable on host.web.sock"
+            );
+            ExitCode::FAILURE
+        }
+        BotAction::Say {
+            id,
+            level,
+            title,
+            goal,
+            silent,
+            message,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot say: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let norm_level = normalize_outbox_level(&level);
+            let body = serde_json::json!({
+                "text": message,
+                "title": title,
+                "level": norm_level,
+                "goal_id": goal,
+                "silent": silent,
+            });
+            if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/messages"), &body)
+            {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!(
+                        "Sent message `{}` to human from bot `{clean_id}` (level={norm_level}).",
+                        resp["message"]["id"].as_str().unwrap_or("")
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            let mut msg = BotMessage::new(clean_id.clone(), BotMessageKind::Proactive, message);
+            msg.title = title;
+            msg.level = Some(norm_level.to_owned());
+            msg.goal_id = goal;
+            match store.append_message(&msg) {
+                Ok(saved) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&saved).unwrap_or_default());
+                    } else {
+                        println!("Recorded message `{}` for bot `{clean_id}`.", saved.id);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot say: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BotAction::Goal { action } => match action {
+            BotGoalAction::Ls { id, all, json } => {
+                let goals = store.list_goals(&id, !all);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "goals": goals }))
+                            .unwrap_or_default()
+                    );
+                } else if goals.is_empty() {
+                    println!("No {}goals for bot `{id}`.", if all { "" } else { "open " });
+                } else {
+                    for g in goals {
+                        let note_part = if g.note.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  — {}", g.note)
+                        };
+                        println!("{}  [{:<9}] {}{}", g.id, g.status.as_str(), g.title, note_part);
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            BotGoalAction::Add {
+                id,
+                title,
+                desired,
+                status,
+                note,
+                timer,
+                json,
+            } => {
+                let clean_id = match validate_bot_id(&id) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let parsed_status = match BotGoalStatus::parse_str(&status) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let mut g = match BotGoal::new(title) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                g.desired_state = desired;
+                g.status = parsed_status;
+                g.note = note;
+                g.linked_timer_id = timer;
+                match store.create_goal(&clean_id, g) {
+                    Ok(saved) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&saved).unwrap_or_default());
+                        } else {
+                            println!("Added goal `{}` [{}]: {}", saved.id, saved.status.as_str(), saved.title);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal add: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            BotGoalAction::Update {
+                id,
+                goal_id,
+                title,
+                desired,
+                status,
+                note,
+                timer,
+                json,
+            } => {
+                let parsed_status = match status {
+                    Some(ref s) => match BotGoalStatus::parse_str(s) {
+                        Ok(v) => Some(v),
+                        Err(err) => {
+                            eprintln!("anix-agent bot goal update: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    None => None,
+                };
+                let patch = BotGoalPatch {
+                    title,
+                    desired_state: desired,
+                    status: parsed_status,
+                    note,
+                    linked_timer_id: timer.map(Some),
+                };
+                match store.update_goal(&id, &goal_id, patch) {
+                    Ok((updated, cancelled_timer)) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "goal": updated,
+                                    "cancelled_timer_id": cancelled_timer,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        } else {
+                            println!(
+                                "Updated goal `{}` [{}]{}",
+                                updated.id,
+                                updated.status.as_str(),
+                                cancelled_timer
+                                    .as_deref()
+                                    .map(|t| format!(" (auto-cancelled timer {t})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal update: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            BotGoalAction::Done {
+                id,
+                goal_id,
+                note,
+                json,
+            } => {
+                let patch = BotGoalPatch {
+                    status: Some(BotGoalStatus::Done),
+                    note,
+                    ..Default::default()
+                };
+                match store.update_goal(&id, &goal_id, patch) {
+                    Ok((updated, cancelled_timer)) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "goal": updated,
+                                    "cancelled_timer_id": cancelled_timer,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        } else {
+                            println!(
+                                "Completed goal `{}` ({}){}",
+                                updated.id,
+                                updated.title,
+                                cancelled_timer
+                                    .as_deref()
+                                    .map(|t| format!(" · cancelled timer {t}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal done: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            BotGoalAction::Rm { id, goal_id, json } => match store.delete_goal(&id, &goal_id) {
+                Ok((true, cancelled_timer)) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "goal_id": goal_id,
+                                "deleted": true,
+                                "cancelled_timer_id": cancelled_timer,
+                            })
+                        );
+                    } else {
+                        println!("Deleted goal `{goal_id}`.");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok((false, _)) => {
+                    eprintln!("anix-agent bot goal rm: goal `{goal_id}` not found");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot goal rm: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
+        BotAction::Rollover { id, note, json } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot rollover: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let body = serde_json::json!({ "note": note });
+            if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/rollover"), &body)
+            {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!(
+                        "Rolled over bot `{clean_id}` to fresh session `{}` (archived {} messages).",
+                        resp["session_id"].as_str().unwrap_or(""),
+                        resp["archived_messages"].as_u64().unwrap_or(0)
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "anix-agent bot rollover: local anix-agent daemon is not reachable on host.web.sock"
             );
             ExitCode::FAILURE
         }

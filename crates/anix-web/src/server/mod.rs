@@ -498,6 +498,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sessions/{id}/questions/{qid}/respond",
             post(api_respond_session_question),
         )
+        .route(
+            "/api/sessions/{id}/promote-bot",
+            post(api_promote_session_to_bot),
+        )
         .route("/api/workflows", get(api_list_workflows))
         .route("/api/workflows/run", post(api_run_workflow))
         .route("/api/workflows/runs", get(api_list_workflow_runs))
@@ -533,6 +537,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}/card", get(api_get_bot_card))
         .route("/api/bots/{id}/memory", put(api_put_bot_memory))
         .route("/api/bots/{id}/session", post(api_ensure_bot_session))
+        .route("/api/bots/{id}/rollover", post(api_rollover_bot_session))
+        .route(
+            "/api/bots/{id}/goals",
+            get(api_list_bot_goals).post(api_create_bot_goal),
+        )
+        .route(
+            "/api/bots/{id}/goals/{goal_id}",
+            put(api_update_bot_goal).delete(api_delete_bot_goal),
+        )
+        .route(
+            "/api/bots/{id}/messages",
+            get(api_list_bot_messages).post(api_create_bot_message),
+        )
         .route("/api/bots/{id}/wake", post(api_wake_bot))
         .route("/api/bots/{id}/timers", get(api_list_bot_timers))
         .route("/api/bots/{id}/timers/{timer_id}", delete(api_cancel_bot_timer))

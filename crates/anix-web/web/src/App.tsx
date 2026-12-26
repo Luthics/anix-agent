@@ -6,6 +6,7 @@ import { AuthTokenModal } from './components/AuthTokenModal';
 import { BotsView } from './components/BotsView';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { PrimaryRail } from './components/PrimaryRail';
+import { PromoteBotModal } from './components/PromoteBotModal';
 import { SchedulesView } from './components/SchedulesView';
 import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
@@ -234,6 +235,8 @@ export function App() {
   );
   const [sessionQuestions, setSessionQuestions] = useState<AsyncQuestionDto[]>([]);
   const [activeBotTargetSessionId, setActiveBotTargetSessionId] = useState<string | null>(null);
+  const [promoteBotOpen, setPromoteBotOpen] = useState(false);
+  const [botRefreshTick, setBotRefreshTick] = useState(0);
 
   const recordRecent = useCallback((input: RecentDockInput) => {
     setRecentDockItems((prev) => {
@@ -2519,40 +2522,12 @@ export function App() {
             pinnedNavIds={pinnedRailIdSet}
             onTogglePinBot={handleTogglePinBot}
             onBindBotSession={handleBindBotSession}
+            onOpenUnderlyingSession={handleOpenAgentSession}
+            activeSnapshot={activeBotSessionBound ? snapshot : null}
             liveChatBound={activeBotSessionBound}
-            liveChatHasMessages={Boolean(
-              activeBotSessionBound &&
-                snapshot &&
-                (snapshot.timeline.items.length > 0 || snapshot.acp_replay_pending),
-            )}
-            liveTimelineSlot={
+            liveOverlaysSlot={
               activeBotSessionBound && snapshot ? (
                 <>
-                  <Timeline
-                    snapshot={snapshot}
-                    activeNodeId={activeNodeId}
-                    transcriptMode={displayPrefs.transcriptMode}
-                    foldedReplies={displayPrefs.foldedReplies}
-                    compactMetrics={displayPrefs.compactMetrics}
-                    expandThinkingByDefault={displayPrefs.expandThinkingByDefault}
-                    expandToolsByDefault={displayPrefs.expandToolsByDefault}
-                    loadingEarlier={loadingEarlier}
-                    forkingSession={forkingSession}
-                    onInspectCompaction={() => setInspectorTab('tree')}
-                    onLoadEarlier={loadEarlierHistory}
-                    onHydrateItem={hydrateTimelineItem}
-                    onFollowingBottomChange={setTimelineFollowingBottom}
-                    onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
-                    onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}
-                    onForkFromMessage={(idx, text) => void handleForkFromMessage(idx, text)}
-                    onRewindAndEditMessage={(idx, text) =>
-                      void handleRewindAndEditMessage(idx, text)
-                    }
-                    onOpenTasksView={() => {
-                      setTasksNodeId(activeNodeId);
-                      handleChangeView('tasks');
-                    }}
-                  />
                   <ApprovalBanner
                     approvals={snapshot.pending_approvals}
                     onResolve={(approval_id, decision) =>
@@ -2579,6 +2554,8 @@ export function App() {
               ) : null
             }
             liveComposerSlot={activeBotSessionBound ? composerElement('docked') : null}
+            onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}
+            refreshTick={botRefreshTick + notifications.length}
             sessionQuestions={sessionQuestions}
             onRespondSessionQuestion={handleRespondSessionQuestion}
             onSendFirstBotMessage={handleSendFirstBotMessage}
@@ -2713,6 +2690,20 @@ export function App() {
               }}
               onForkSession={() => void handleForkSession()}
               forkingSession={forkingSession}
+              boundBot={(() => {
+                const rawSrc = activeSessionMeta?.source ?? '';
+                if (!rawSrc.startsWith('bot:')) return null;
+                const bid = rawSrc.slice(4).trim();
+                if (!bid) return null;
+                const match = botsList.find((b) => b.bot.id === bid);
+                return { id: bid, name: match?.bot.name ?? bid };
+              })()}
+              onOpenBoundBot={(bid) => {
+                setBotNodeId(activeNodeId);
+                setSelectedBotId(bid);
+                handleChangeView('bots');
+              }}
+              onPromoteToBot={() => setPromoteBotOpen(true)}
               isSessionWatched={Boolean(
                 activeSessionWatchKey && watchedNotifyKeys.has(activeSessionWatchKey),
               )}
@@ -3201,6 +3192,22 @@ export function App() {
           setInboxModalOpen(false);
           pushToast(`Forwarded report from ${rec.from_node} to active dev session`, 'success');
         }}
+      />
+
+      <PromoteBotModal
+        open={promoteBotOpen}
+        sessionId={snapshot?.session_id ?? null}
+        defaultTitle={snapshot ? cleanSessionTitle(snapshot.title) : ''}
+        nodeId={activeNodeId}
+        onClose={() => setPromoteBotOpen(false)}
+        onPromoted={(item) => {
+          void refreshBotsList();
+          setBotRefreshTick((n) => n + 1);
+          setBotNodeId(activeNodeId);
+          setSelectedBotId(item.bot.id);
+          handleChangeView('bots');
+        }}
+        onToast={pushToast}
       />
 
       <AuthTokenModal

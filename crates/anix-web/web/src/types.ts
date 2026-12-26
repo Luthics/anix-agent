@@ -1604,6 +1604,7 @@ export interface BotSpecDto {
   inbound_filters?: string[];
   outbound_filters?: string[];
   session_id?: string | null;
+  previous_session_ids?: string[];
   created_at: string;
   updated_at: string;
   last_wake_at?: string | null;
@@ -1715,6 +1716,36 @@ export interface AsyncQuestionDto {
   can_approve?: boolean;
 }
 
+export type BotGoalStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'abandoned';
+
+export interface BotGoalDto {
+  id: string;
+  title: string;
+  desired_state: string;
+  status: BotGoalStatus;
+  note: string;
+  linked_timer_id?: string | null;
+  created_at_unix: number;
+  updated_at_unix: number;
+  completed_at_unix?: number | null;
+}
+
+export type BotMessageKind = 'proactive' | 'archive_user' | 'archive_assistant' | 'rollover';
+
+export interface BotMessageDto {
+  id: string;
+  bot_id: string;
+  kind: BotMessageKind;
+  text: string;
+  title?: string | null;
+  level?: string | null;
+  goal_id?: string | null;
+  session_id?: string | null;
+  previous_session_id?: string | null;
+  created_at_unix: number;
+  ts: string;
+}
+
 export interface BotListItemDto {
   bot: BotSpecDto;
   state: BotRuntimeState;
@@ -1722,6 +1753,7 @@ export interface BotListItemDto {
   busy: boolean;
   pending_inbox: number;
   pending_requests?: number;
+  open_goals_count?: number;
   scheduled_timers: number;
   trigger_count: number;
   memory_bytes: number;
@@ -1731,6 +1763,8 @@ export interface BotListItemDto {
 
 export interface BotDetailDto extends BotListItemDto {
   memory: string;
+  goals?: BotGoalDto[];
+  messages?: BotMessageDto[];
   timers: BotEnvelopeDto[];
   requests?: BotRequestDto[];
   triggers: UnifiedTriggerDto[];

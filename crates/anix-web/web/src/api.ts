@@ -5,7 +5,10 @@ import type {
   AsyncQuestionDto,
   BotDetailDto,
   BotEnvelopeDto,
+  BotGoalDto,
+  BotGoalStatus,
   BotListItemDto,
+  BotMessageDto,
   BotRequestDto,
   CancelSessionTaskRequestDto,
   ClusterTasksResponseDto,
@@ -1789,6 +1792,159 @@ export function ensureBotSession(
     `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/session`,
     {
       method: 'POST',
+      timeoutMs: 12_000,
+    },
+  );
+}
+
+export function fetchBotGoals(
+  id: string,
+  openOnly = false,
+  nodeId: string | null = null,
+): Promise<{ bot_id: string; goals: BotGoalDto[] }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/goals?open_only=${openOnly ? 'true' : 'false'}`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function createBotGoal(
+  id: string,
+  req: {
+    title: string;
+    desired_state?: string;
+    status?: BotGoalStatus;
+    note?: string;
+    linked_timer_id?: string;
+  },
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; bot_id: string; goal: BotGoalDto }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/goals`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function updateBotGoal(
+  id: string,
+  goalId: string,
+  req: {
+    title?: string;
+    desired_state?: string;
+    status?: BotGoalStatus;
+    note?: string;
+    linked_timer_id?: string;
+    clear_timer?: boolean;
+  },
+  nodeId: string | null = null,
+): Promise<{
+  ok: boolean;
+  bot_id: string;
+  goal: BotGoalDto;
+  cancelled_timer_id?: string | null;
+}> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/goals/${encodeURIComponent(goalId)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function deleteBotGoal(
+  id: string,
+  goalId: string,
+  nodeId: string | null = null,
+): Promise<{
+  ok: boolean;
+  bot_id: string;
+  goal_id: string;
+  deleted: boolean;
+  cancelled_timer_id?: string | null;
+}> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/goals/${encodeURIComponent(goalId)}`,
+    {
+      method: 'DELETE',
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function fetchBotMessages(
+  id: string,
+  limit = 200,
+  nodeId: string | null = null,
+): Promise<{ bot_id: string; messages: BotMessageDto[] }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/messages?limit=${limit}`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function sendBotProactiveMessage(
+  id: string,
+  req: { text: string; title?: string; level?: string; goal_id?: string; silent?: boolean },
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; bot_id: string; message: BotMessageDto }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/messages`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function rolloverBotSession(
+  id: string,
+  note?: string,
+  nodeId: string | null = null,
+): Promise<{
+  ok: boolean;
+  bot: BotDetailDto['bot'];
+  previous_session_id?: string | null;
+  session_id: string;
+  archived_messages: number;
+}> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/rollover`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: note || undefined }),
+      timeoutMs: 15_000,
+    },
+  );
+}
+
+export function promoteSessionToBot(
+  sessionId: string,
+  req: {
+    id?: string;
+    name?: string;
+    description?: string;
+    instructions?: string;
+    mute_in_sidebar?: boolean;
+  } = {},
+  nodeId: string | null = activeApiNodeId,
+): Promise<BotListItemDto> {
+  return requestJson<BotListItemDto>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/promote-bot`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
       timeoutMs: 12_000,
     },
   );

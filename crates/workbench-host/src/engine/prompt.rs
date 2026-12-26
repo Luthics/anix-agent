@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use workbench_core::bots::{BotStore, build_bot_wakeup_context};
+use workbench_core::bots::{BotStore, build_bot_wakeup_context_with_goals};
 use workbench_core::peer_store::PeerStore;
 use workbench_core::plugins::{
     InstalledPlugin, build_plugins_catalog_context, discover_plugins, resolve_contained_plugin_path,
@@ -350,7 +350,19 @@ impl WorkbenchEngine {
                 if let Ok(bot_spec) = bot_store.load(bot_id) {
                     let mem_md = bot_store.read_memory(&bot_spec.id);
                     let mem_path = bot_store.memory_path(&bot_spec.id);
-                    let bot_ctx = build_bot_wakeup_context(&bot_spec, &mem_path, &mem_md);
+                    let open_goals = bot_store.list_goals(&bot_spec.id, true);
+                    let rollover_recap = if bot_spec.previous_session_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        bot_store.recent_rollover_recap(&bot_spec.id, 6)
+                    };
+                    let bot_ctx = build_bot_wakeup_context_with_goals(
+                        &bot_spec,
+                        &mem_path,
+                        &mem_md,
+                        &open_goals,
+                        &rollover_recap,
+                    );
                     let hash = context_content_hash(&bot_ctx);
                     let ctx_key = format!("bot:{}", bot_spec.id);
                     if let Some(block) = apply_incremental_context(

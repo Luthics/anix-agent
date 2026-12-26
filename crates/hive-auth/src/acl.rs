@@ -151,7 +151,8 @@ impl Action {
             || (clean.starts_with("api/bots/")
                 && matches!(method.to_ascii_uppercase().as_str(), "PUT" | "DELETE")
                 && !clean.ends_with("/memory")
-                && !clean.contains("/timers/"))
+                && !clean.contains("/timers/")
+                && !clean.contains("/goals"))
             || (clean.starts_with("api/locales/") && !method.eq_ignore_ascii_case("GET"))
             || (clean.starts_with("api/themes/") && !method.eq_ignore_ascii_case("GET"))
         {

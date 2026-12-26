@@ -18,10 +18,10 @@ use axum::response::{IntoResponse, Response};
 use hive_auth::VerifiedCaller;
 use serde::Deserialize;
 use workbench_core::bots::{
-    BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotRequest,
-    BotRequestAction, BotRequestKind, BotRequestResolution, BotRequestStatus, BotSessionMode,
-    BotSkillSpec, BotSpec, BotStore, format_bot_event_prompt, normalize_principal_rules,
-    validate_bot_id,
+    BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotGoal,
+    BotGoalPatch, BotGoalStatus, BotMessage, BotMessageKind, BotRequest, BotRequestAction,
+    BotRequestKind, BotRequestResolution, BotRequestStatus, BotSessionMode, BotSkillSpec, BotSpec,
+    BotStore, format_bot_event_prompt, normalize_principal_rules, validate_bot_id,
 };
 use workbench_host::engine::PromptSubmission;
 use workbench_proto::{
@@ -65,7 +65,25 @@ pub(super) fn push_bot_notification(state: &AppState, payload: NotifyPayload) ->
     }
 }
 
+fn broadcast_bot_sse(state: &AppState, event: &str, payload: serde_json::Value) {
+    if let Some(ref hs) = state.hive
+        && let Ok(ev) = serde_json::to_string(&serde_json::json!({
+            "event": event,
+            "data": payload,
+        }))
+    {
+        hs.mesh_shared.broadcast_sse_json(ev);
+    }
+}
+
 fn run_proposed_command_sync(cmd: &str, cwd: Option<&std::path::Path>) -> (i32, String) {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    const MAX_CMD_TIMEOUT_SECS: u64 = 120;
+    const MAX_OUT_BYTES: usize = 16 * 1024;
+
     #[cfg(unix)]
     let mut proc_cmd = {
         let mut c = Command::new("/bin/sh");
@@ -83,29 +101,78 @@ fn run_proposed_command_sync(cmd: &str, cwd: Option<&std::path::Path>) -> (i32, 
     {
         proc_cmd.current_dir(dir);
     }
-    match proc_cmd.output() {
-        Ok(out) => {
-            let code = out.status.code().unwrap_or(-1);
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            if !out.stderr.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&String::from_utf8_lossy(&out.stderr));
-            }
-            const MAX_OUT_BYTES: usize = 16 * 1024;
-            if combined.len() > MAX_OUT_BYTES {
-                let mut end = MAX_OUT_BYTES;
-                while end > 0 && !combined.is_char_boundary(end) {
-                    end -= 1;
-                }
-                combined.truncate(end);
-                combined.push_str("\n...[output truncated]");
-            }
-            (code, combined)
+    proc_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match proc_cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return (-1, format!("failed spawning command: {err}")),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.by_ref().take((MAX_OUT_BYTES + 1024) as u64).read_to_end(&mut buf);
         }
-        Err(err) => (-1, format!("failed executing command: {err}")),
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.by_ref().take((MAX_OUT_BYTES + 1024) as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(MAX_CMD_TIMEOUT_SECS);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let out_bytes = stdout_handle.join().unwrap_or_default();
+    let err_bytes = stderr_handle.join().unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+    if !err_bytes.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&err_bytes));
     }
+    if timed_out {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&format!(
+            "[command timed out after {MAX_CMD_TIMEOUT_SECS}s and was terminated]"
+        ));
+    }
+    if combined.len() > MAX_OUT_BYTES {
+        let mut end = MAX_OUT_BYTES;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        combined.truncate(end);
+        combined.push_str("\n...[output truncated]");
+    }
+    let code = if timed_out {
+        124
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(-1)
+    };
+    (code, combined)
 }
 
 /// Reserved pluggable inbound filter hook slot (MVP: pass-through when `inbound_filters` is empty;
@@ -142,6 +209,7 @@ fn compute_bot_runtime_state(
     };
     let pending_inbox = bot_store.pending_inbox_count(&bot.id);
     let pending_requests = bot_store.pending_request_count(&bot.id);
+    let open_goals_count = bot_store.open_goal_count(&bot.id);
     let scheduled_timers = bot_store.list_timers(&bot.id).len();
     let trigger_count = triggers_cfg
         .workflows
@@ -159,6 +227,7 @@ fn compute_bot_runtime_state(
         "busy": busy,
         "pending_inbox": pending_inbox,
         "pending_requests": pending_requests,
+        "open_goals_count": open_goals_count,
         "scheduled_timers": scheduled_timers,
         "trigger_count": trigger_count,
         "memory_bytes": memory_bytes,
@@ -230,8 +299,28 @@ fn ensure_or_create_bot_session(
 /// - Hibernates idle bot workers once inactive `>= idle_sleep_secs` (0 processes when idle).
 pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>) {
     let store = BotStore::open_default();
+    let startup_now = now_unix_secs();
     for bot in store.list() {
         let _ = store.requeue_stale_cur(&bot.id);
+        let recovered = {
+            let _cas = bot_request_cas_lock().lock().ok();
+            store.recover_stale_executing_requests(&bot.id, startup_now)
+        };
+        for req in recovered {
+            let mut env = BotEnvelope::new(
+                bot.id.clone(),
+                BotEventKind::RequestReply,
+                BotEventTrust::System,
+                "system:crash_recovery",
+                format!(
+                    "Proposed action `{}` ({}) was interrupted by a daemon restart while executing. Verify actual state before retrying.",
+                    req.id, req.title
+                ),
+            );
+            env.in_reply_to = Some(req.id.clone());
+            env.dedup_key = Some(format!("req-interrupted:{}", req.id));
+            let _ = store.enqueue_event(&env);
+        }
     }
 
     let notify = bot_supervisor_notify();
@@ -253,15 +342,23 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                 store.expire_due_requests(&bot.id, now)
             };
             for expired in expired_reqs {
+                let timeout_msg = if expired.kind == BotRequestKind::Propose {
+                    format!(
+                        "Proposal `{}` ({}) expired WITHOUT human approval. Do NOT execute the proposed action; leave it unexecuted or re-propose if still required.",
+                        expired.id, expired.title
+                    )
+                } else {
+                    format!(
+                        "Question `{}` ({}) expired without a human reply. Proceed with your safe default or close out cleanly.",
+                        expired.id, expired.title
+                    )
+                };
                 let mut env = BotEnvelope::new(
                     bot.id.clone(),
                     BotEventKind::RequestReply,
                     BotEventTrust::System,
                     "system:request_timeout",
-                    format!(
-                        "Request `{}` ({}) expired without a human reply. Proceed with your safe default or close out cleanly.",
-                        expired.id, expired.title
-                    ),
+                    timeout_msg,
                 );
                 env.in_reply_to = Some(expired.id.clone());
                 env.dedup_key = Some(format!("req-expired:{}", expired.id));
@@ -598,11 +695,19 @@ pub(super) async fn api_get_bot(
     } else {
         String::new()
     };
+    let goals = store.list_goals(&bot.id, false);
+    let messages = if can_access_bot_session(&principal, &bot) {
+        store.list_messages(&bot.id, 200)
+    } else {
+        Vec::new()
+    };
     let node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
     let agent_card = bot.to_a2a_agent_card(None, node_id);
     let mut summary = compute_bot_runtime_state(&state, &bot, &store, &cfg, &principal);
     if let Some(obj) = summary.as_object_mut() {
         obj.insert("memory".to_owned(), serde_json::json!(memory));
+        obj.insert("goals".to_owned(), serde_json::json!(goals));
+        obj.insert("messages".to_owned(), serde_json::json!(messages));
         obj.insert("timers".to_owned(), serde_json::json!(timers));
         obj.insert("requests".to_owned(), serde_json::json!(requests));
         obj.insert("triggers".to_owned(), serde_json::json!(triggers));
@@ -1487,4 +1592,641 @@ pub(super) async fn api_respond_bot_request(
         "woken": woken,
     }))
     .into_response()
+}
+
+// ─────────────────────── Lightweight Bot Goals (`bots/<id>/goals.json`) ───────────────────────
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ListBotGoalsQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default, deserialize_with = "super::deserialize_opt_bool_lenient")]
+    open_only: Option<bool>,
+}
+
+/// List lightweight persistent goals for a bot (`GET /api/bots/{id}/goals`).
+pub(super) async fn api_list_bot_goals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<ListBotGoalsQuery>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let goals = store.list_goals(&bot.id, q.open_only.unwrap_or(false));
+    Json(serde_json::json!({
+        "bot_id": bot.id,
+        "goals": goals,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateBotGoalRequest {
+    title: String,
+    #[serde(default)]
+    desired_state: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    linked_timer_id: Option<String>,
+}
+
+/// Create a lightweight persistent goal on a bot (`POST /api/bots/{id}/goals`).
+pub(super) async fn api_create_bot_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<CreateBotGoalRequest>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let mut goal = match BotGoal::new(req.title) {
+        Ok(g) => g,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    goal.desired_state = req.desired_state.trim().chars().take(500).collect();
+    goal.note = req.note.trim().chars().take(1000).collect();
+    if let Some(ref st) = req.status
+        && !st.trim().is_empty()
+    {
+        match BotGoalStatus::parse_str(st) {
+            Ok(parsed) => goal.status = parsed,
+            Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+        }
+    }
+    goal.linked_timer_id = req
+        .linked_timer_id
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+
+    match store.create_goal(&bot.id, goal) {
+        Ok(saved) => {
+            broadcast_bot_sse(
+                &state,
+                "bot_goals_changed",
+                serde_json::json!({ "bot_id": bot.id, "goal_id": saved.id }),
+            );
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "bot_id": bot.id,
+                    "goal": saved,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct UpdateBotGoalRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    desired_state: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    linked_timer_id: Option<String>,
+    #[serde(default)]
+    clear_timer: bool,
+}
+
+/// Update a bot goal (`PUT /api/bots/{id}/goals/{goal_id}`); closing auto-cancels linked timers.
+pub(super) async fn api_update_bot_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((raw_id, goal_id)): Path<(String, String)>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<UpdateBotGoalRequest>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let status = match req.status {
+        Some(ref raw) if !raw.trim().is_empty() => match BotGoalStatus::parse_str(raw) {
+            Ok(s) => Some(s),
+            Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+        },
+        _ => None,
+    };
+    let linked_timer_id = if req.clear_timer {
+        Some(None)
+    } else {
+        req.linked_timer_id.map(Some)
+    };
+    let patch = BotGoalPatch {
+        title: req.title,
+        desired_state: req.desired_state,
+        status,
+        note: req.note,
+        linked_timer_id,
+    };
+    match store.update_goal(&bot.id, &goal_id, patch) {
+        Ok((goal, cancelled_timer)) => {
+            broadcast_bot_sse(
+                &state,
+                "bot_goals_changed",
+                serde_json::json!({ "bot_id": bot.id, "goal_id": goal.id }),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "bot_id": bot.id,
+                "goal": goal,
+                "cancelled_timer_id": cancelled_timer,
+            }))
+            .into_response()
+        }
+        Err(err) => json_err(StatusCode::NOT_FOUND, err),
+    }
+}
+
+/// Delete a bot goal (`DELETE /api/bots/{id}/goals/{goal_id}`); also cancels any linked timer.
+pub(super) async fn api_delete_bot_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((raw_id, goal_id)): Path<(String, String)>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    match store.delete_goal(&bot.id, &goal_id) {
+        Ok((true, cancelled_timer)) => {
+            broadcast_bot_sse(
+                &state,
+                "bot_goals_changed",
+                serde_json::json!({ "bot_id": bot.id, "goal_id": goal_id }),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "bot_id": bot.id,
+                "goal_id": goal_id,
+                "deleted": true,
+                "cancelled_timer_id": cancelled_timer,
+            }))
+            .into_response()
+        }
+        Ok((false, _)) => json_err(
+            StatusCode::NOT_FOUND,
+            format!("goal `{goal_id}` not found for bot `{}`", bot.id),
+        ),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+// ───────────── Explicit Bot-to-User Pure Messages (`bot say`) & Roll-over ─────────────
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ListBotMessagesQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// List durable pure-conversation / proactive messages for a bot (`GET /api/bots/{id}/messages`).
+pub(super) async fn api_list_bot_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<ListBotMessagesQuery>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    Json(serde_json::json!({
+        "bot_id": bot.id,
+        "messages": store.list_messages(&bot.id, limit),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateBotMessageRequest {
+    text: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    goal_id: Option<String>,
+    /// When `true`, record the message in the Bot chat stream without emitting a host notification.
+    #[serde(default)]
+    silent: bool,
+}
+
+/// Explicit Bot-to-Human message (`POST /api/bots/{id}/messages`, backing `anix-agent bot say`).
+/// Background bot runs stay silent by default; only calling this endpoint enters the human's
+/// pure Bot chat stream (and optionally emits an Attention-graded notification).
+pub(super) async fn api_create_bot_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<CreateBotMessageRequest>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let text = req.text.trim();
+    if text.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "message text must not be empty");
+    }
+    let level = normalize_outbox_level(req.level.as_deref().unwrap_or("ambient")).to_owned();
+    let mut msg = BotMessage::new(bot.id.clone(), BotMessageKind::Proactive, text);
+    msg.title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    msg.level = Some(level.clone());
+    msg.goal_id = req
+        .goal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    msg.session_id = bot.session_id.clone();
+
+    let saved = match store.append_message(&msg) {
+        Ok(m) => m,
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+
+    broadcast_bot_sse(
+        &state,
+        "bot_message",
+        serde_json::json!({ "bot_id": bot.id, "message": saved }),
+    );
+
+    let mut notification = None;
+    if !req.silent {
+        let notif_title = saved.title.clone().unwrap_or_else(|| {
+            format!(
+                "[{}] {}",
+                bot.name,
+                saved.text.lines().next().unwrap_or("Message")
+            )
+            .chars()
+            .take(80)
+            .collect()
+        });
+        let raw_payload = NotifyPayload {
+            title: notif_title,
+            body: saved.text.clone(),
+            severity: if level == "interrupt" {
+                "warn".to_owned()
+            } else {
+                "info".to_owned()
+            },
+            level,
+            bot_id: Some(bot.id.clone()),
+            request_id: None,
+        };
+        if let Ok(filtered) = apply_outbound_filters(&bot, raw_payload) {
+            notification = Some(push_bot_notification(&state, filtered));
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "ok": true,
+            "bot_id": bot.id,
+            "message": saved,
+            "notification": notification,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RolloverBotRequest {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Seamless Session Roll-over (`POST /api/bots/{id}/rollover`): archives the pure human↔bot final
+/// dialogue from the retiring underlying session into `messages.jsonl`, sleeps the idle worker,
+/// opens a fresh clean underlying session inheriting Memory + active Goals, and keeps the Bot's
+/// visible chat continuous.
+pub(super) async fn api_rollover_bot_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    body: Option<Json<RolloverBotRequest>>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let mut bot = match store.load(&raw_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let handoff_note = body
+        .and_then(|Json(r)| r.note)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let state_clone = state.clone();
+    let store_clone = store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let old_sid = bot.session_id.clone();
+        let mut archived_count = 0usize;
+        let mut to_append: Vec<BotMessage> = Vec::new();
+
+        if let Some(ref prev_sid) = old_sid {
+            let pairs = state_clone.engine.extract_pure_human_turns(prev_sid, 120);
+            for (is_user, ts, text) in pairs {
+                let kind = if is_user {
+                    BotMessageKind::ArchiveUser
+                } else {
+                    BotMessageKind::ArchiveAssistant
+                };
+                let mut m = BotMessage::new(bot.id.clone(), kind, text);
+                m.session_id = Some(prev_sid.clone());
+                if !ts.is_empty() {
+                    m.ts = ts;
+                }
+                to_append.push(m);
+                archived_count += 1;
+            }
+            let _ = state_clone
+                .engine
+                .sleep_idle_session_worker(prev_sid, Duration::ZERO);
+            BotStore::record_retired_session(&mut bot, prev_sid.clone());
+        }
+
+        // Force creation of a fresh clean session for the next shift.
+        bot.session_id = None;
+        let new_sid = ensure_or_create_bot_session(&state_clone, &store_clone, &mut bot)?;
+
+        let marker_text = handoff_note.unwrap_or_else(|| {
+            if archived_count > 0 {
+                format!("Started fresh working session (archived {archived_count} messages)")
+            } else {
+                "Started fresh working session".to_owned()
+            }
+        });
+        let mut marker = BotMessage::new(bot.id.clone(), BotMessageKind::Rollover, marker_text);
+        marker.previous_session_id = old_sid.clone();
+        marker.session_id = Some(new_sid.clone());
+        to_append.push(marker);
+
+        let _ = store_clone.append_messages(&bot.id, &to_append);
+        let _ = store_clone.save(&bot);
+        Ok::<(BotSpec, Option<String>, String, usize), String>((
+            bot,
+            old_sid,
+            new_sid,
+            archived_count,
+        ))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((updated_bot, prev_sid, new_sid, archived))) => {
+            broadcast_bot_sse(
+                &state,
+                "bot_rollover",
+                serde_json::json!({
+                    "bot_id": updated_bot.id,
+                    "previous_session_id": prev_sid,
+                    "session_id": new_sid,
+                }),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "bot": updated_bot,
+                "previous_session_id": prev_sid,
+                "session_id": new_sid,
+                "archived_messages": archived,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct PromoteSessionToBotRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    mute_in_sidebar: Option<bool>,
+}
+
+fn slugify_bot_id_candidate(raw: &str, fallback_sid: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_owned();
+    if !trimmed.is_empty() && validate_bot_id(&trimmed).is_ok() {
+        trimmed
+    } else {
+        let tail: String = fallback_sid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(10)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        format!("bot-{}", if tail.is_empty() { "session" } else { &tail })
+    }
+}
+
+/// One-click promote an existing normal `Session` into a first-class Always-On `Bot`
+/// (`POST /api/sessions/{id}/promote-bot`), preserving its full history, workspace, and engine.
+pub(super) async fn api_promote_session_to_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    body: Option<Json<PromoteSessionToBotRequest>>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "promote sessions to bots") {
+        return resp;
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let store = BotStore::open_default();
+
+    // Load current session metadata directly (works for both zero-turn drafts and rich sessions).
+    let summary = match state.engine.session_meta(&session_id) {
+        Ok(m) => m,
+        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+    };
+    if let Some(existing_bot_id) = summary
+        .source
+        .as_deref()
+        .and_then(|s| s.strip_prefix("bot:"))
+        .filter(|s| !s.is_empty())
+        && store.spec_path(existing_bot_id).is_file()
+    {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("session is already bound to bot `{existing_bot_id}`"),
+        );
+    }
+
+    let clean_title = summary
+        .title
+        .trim()
+        .trim_start_matches("[bot] ")
+        .to_owned();
+    let display_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if clean_title.is_empty() {
+                "Personal Bot".to_owned()
+            } else {
+                clean_title.clone()
+            }
+        });
+
+    let base_id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => match validate_bot_id(explicit) {
+            Ok(valid) => valid,
+            Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+        },
+        None => slugify_bot_id_candidate(&display_name, &summary.id),
+    };
+    let mut final_id = base_id.clone();
+    if req.id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        if store.spec_path(&final_id).is_file() {
+            return json_err(
+                StatusCode::CONFLICT,
+                format!("bot `{final_id}` already exists"),
+            );
+        }
+    } else {
+        let mut suffix = 2u32;
+        while store.spec_path(&final_id).is_file() && suffix < 100 {
+            let candidate = format!("{}-{suffix}", &base_id[..base_id.len().min(28)]);
+            final_id = candidate;
+            suffix += 1;
+        }
+    }
+
+    let mute = req.mute_in_sidebar.unwrap_or(true);
+    let meta = match state
+        .engine
+        .attach_session_to_bot(&summary.id, &final_id, mute)
+    {
+        Ok(m) => m,
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+
+    let mut spec = match BotSpec::new(&final_id, display_name) {
+        Ok(s) => s,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    spec.description = req
+        .description
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    spec.instructions = req
+        .instructions
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    spec.session_id = Some(meta.id.clone());
+    spec.binding.acp_profile = meta.acp_profile.clone();
+    spec.binding.model = meta.model.clone();
+    spec.binding.provider = meta.provider.clone();
+    spec.binding.effort = meta.reasoning_effort.clone();
+    spec.binding.cwd = Some(meta.cwd.clone());
+    spec.binding.policy = meta.approval_policy;
+    spec.binding.acp_mode = meta.acp_mode.clone();
+    spec.binding.session_mode = BotSessionMode::Persistent;
+    spec.binding.muted_in_sidebar = mute;
+
+    if let Err(err) = store.save(&spec) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+
+    let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
+    (
+        StatusCode::CREATED,
+        Json(compute_bot_runtime_state(&state, &spec, &store, &cfg, &principal)),
+    )
+        .into_response()
 }

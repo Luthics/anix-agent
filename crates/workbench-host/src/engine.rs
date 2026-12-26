@@ -3566,6 +3566,107 @@ impl WorkbenchEngine {
         false
     }
 
+    /// Extract the pure human↔bot final conversation turns from a session's timeline (dropping
+    /// background workflow/agent/subagent turns, reasoning, tools, and notices) so a Bot
+    /// Session Roll-over preserves seamless continuous chat history in `messages.jsonl`.
+    pub fn extract_pure_human_turns(
+        &self,
+        session_id: &str,
+        max_entries: usize,
+    ) -> Vec<(bool, String, String)> {
+        if self.ensure_session_loaded(session_id).is_err() {
+            return Vec::new();
+        }
+        let guard = self.lock_inner();
+        let Some(sess) = guard.host.session(session_id) else {
+            return Vec::new();
+        };
+        let snap = sess.timeline.snapshot();
+        let mut out: Vec<(bool, String, String)> = Vec::new();
+        let mut in_human_turn = false;
+        let mut last_assistant: Option<(String, String)> = None;
+
+        let flush_assistant = |last: &mut Option<(String, String)>,
+                               out: &mut Vec<(bool, String, String)>| {
+            if let Some((ts, txt)) = last.take()
+                && !txt.trim().is_empty()
+            {
+                out.push((false, ts, txt));
+            }
+        };
+
+        for item in &snap.items {
+            match &item.kind {
+                workbench_proto::TimelineItemKind::UserMessage {
+                    text,
+                    origin,
+                    steering,
+                    ..
+                } => {
+                    let is_human = origin.as_ref().is_none_or(|o| o.is_human());
+                    if !*steering {
+                        flush_assistant(&mut last_assistant, &mut out);
+                        in_human_turn = is_human;
+                    }
+                    if is_human && !text.trim().is_empty() {
+                        out.push((true, item.ts.clone(), text.clone()));
+                    }
+                }
+                workbench_proto::TimelineItemKind::AssistantMessage { text, .. } => {
+                    if in_human_turn && !text.trim().is_empty() {
+                        last_assistant = Some((item.ts.clone(), text.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush_assistant(&mut last_assistant, &mut out);
+        if max_entries > 0 && out.len() > max_entries {
+            let drop_n = out.len() - max_entries;
+            out.drain(..drop_n);
+        }
+        out
+    }
+
+    /// Load (if needed) and return a cloned `SessionMeta` for any persisted or active session
+    /// (including zero-turn drafts that `list_sessions()` omits).
+    pub fn session_meta(
+        &self,
+        session_id: &str,
+    ) -> Result<workbench_core::session::SessionMeta, String> {
+        let canonical_id = self.ensure_session_loaded(session_id)?;
+        let guard = self.lock_inner();
+        guard
+            .host
+            .session(&canonical_id)
+            .map(|s| s.meta.clone())
+            .ok_or_else(|| format!("session `{session_id}` not found"))
+    }
+
+    /// Attach an existing standalone session to a `Bot` (`Promote Session -> Bot`), updating its
+    /// `source = "bot:<id>"` and optional `muted_in_sidebar` flag and returning its `SessionMeta`.
+    pub fn attach_session_to_bot(
+        &self,
+        session_id: &str,
+        bot_id: &str,
+        mute_in_sidebar: bool,
+    ) -> Result<workbench_core::session::SessionMeta, String> {
+        let canonical_id = self.ensure_session_loaded(session_id)?;
+        let meta = {
+            let mut guard = self.lock_inner();
+            let Some(sess) = guard.host.session_mut(&canonical_id) else {
+                return Err(format!("session `{session_id}` not found"));
+            };
+            sess.meta.source = Some(format!("bot:{bot_id}"));
+            sess.meta.muted_in_sidebar = mute_in_sidebar;
+            sess.meta.updated_at = workbench_proto::now_rfc3339();
+            sess.persist_meta_if_materialized();
+            sess.meta.clone()
+        };
+        self.emit(ServerEvent::SessionsChanged);
+        Ok(meta)
+    }
+
     /// Snapshot all open sessions with live workers/tasks and all shared ACP mux upstream PIDs.
     pub fn runtime_inventory(&self) -> EngineRuntimeInventory {
         let now = Instant::now();
