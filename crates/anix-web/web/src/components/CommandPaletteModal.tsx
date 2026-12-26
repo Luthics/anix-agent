@@ -42,6 +42,7 @@ import {
 import { filterUserCapabilities, isLightNode } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
 import { renderPluginIcon } from '../lib/pluginIcon';
+import { formatCtrlDigitShortcut, getCtrlDigitForNavId } from '../lib/sidebarNav';
 import type { GlobalMeshNode, InstalledPluginDto } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
@@ -53,6 +54,7 @@ interface CommandPaletteModalProps {
   onClose: () => void;
   activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
   installedPlugins?: InstalledPluginDto[];
+  sidebarPinnedNavIds?: string[] | null;
   onSelectPlugin?: (pluginId: string) => void;
   activeNodeId: string | null;
   activeSessionId: string | null;
@@ -148,6 +150,7 @@ export function CommandPaletteModal({
   onClose,
   activeView,
   installedPlugins = [],
+  sidebarPinnedNavIds = null,
   onSelectPlugin,
   activeNodeId,
   activeSessionId,
@@ -507,7 +510,12 @@ export function CommandPaletteModal({
           id: 'act:toggle-view',
           title: activeView === 'hive' ? t('cmdk.act_chat') : t('cmdk.act_hive'),
           subtitle: activeView === 'hive' ? t('cmdk.act_chat_sub') : t('cmdk.act_hive_sub'),
-          shortcut: activeView === 'hive' ? '⌘1' : '⌘2',
+          shortcut:
+            activeView === 'hive'
+              ? 'Ctrl+1'
+              : formatCtrlDigitShortcut(
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:hive'),
+                ),
           icon: activeView === 'hive' ? <MessageSquare size={15} /> : <Network size={15} />,
           searchText: 'hive topology canvas mesh map chat view switch',
           onSelect: () => runAndClose(() => onChangeView(activeView === 'hive' ? 'chat' : 'hive')),
@@ -517,7 +525,12 @@ export function CommandPaletteModal({
           title: activeView === 'workflows' ? t('cmdk.act_chat') : t('cmdk.act_workflows'),
           subtitle:
             activeView === 'workflows' ? t('cmdk.act_chat_sub') : t('cmdk.act_workflows_sub'),
-          shortcut: activeView === 'workflows' ? '⌘1' : '⌘4',
+          shortcut:
+            activeView === 'workflows'
+              ? 'Ctrl+1'
+              : formatCtrlDigitShortcut(
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:workflows'),
+                ),
           icon: activeView === 'workflows' ? <MessageSquare size={15} /> : <Workflow size={15} />,
           searchText: 'workflow pipeline cron webhook trigger durable approval gate step',
           onSelect: () =>
@@ -527,7 +540,12 @@ export function CommandPaletteModal({
           id: 'act:tasks',
           title: activeView === 'tasks' ? t('cmdk.act_chat') : t('cmdk.act_tasks'),
           subtitle: activeView === 'tasks' ? t('cmdk.act_chat_sub') : t('cmdk.act_tasks_sub'),
-          shortcut: activeView === 'tasks' ? '⌘1' : '⌘5',
+          shortcut:
+            activeView === 'tasks'
+              ? 'Ctrl+1'
+              : formatCtrlDigitShortcut(
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:tasks'),
+                ),
           icon: activeView === 'tasks' ? <MessageSquare size={15} /> : <Activity size={15} />,
           searchText: 'tasks background process pid kill stalled subprocess subagent runtime cluster',
           onSelect: () =>
@@ -539,6 +557,9 @@ export function CommandPaletteModal({
             id: `act:plugin:${p.id}`,
             title: t('cmdk.act_plugin', { name: p.name }),
             subtitle: p.description || t('cmdk.act_plugin_sub', { id: p.id }),
+            shortcut: formatCtrlDigitShortcut(
+              getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, `plugin:${p.id}`),
+            ),
             icon: renderPluginIcon(p.icon, 15),
             searchText: `plugin ${p.id} ${p.name} ${p.description} ${p.namespaces.join(' ')}`,
             onSelect: () => runAndClose(() => onSelectPlugin?.(p.id)),
@@ -547,7 +568,12 @@ export function CommandPaletteModal({
           id: 'act:usage-analytics',
           title: activeView === 'usage' ? t('cmdk.act_chat') : t('cmdk.act_usage'),
           subtitle: activeView === 'usage' ? t('cmdk.act_chat_sub') : t('cmdk.act_usage_sub'),
-          shortcut: activeView === 'usage' ? '⌘1' : '⌘3',
+          shortcut:
+            activeView === 'usage'
+              ? 'Ctrl+1'
+              : formatCtrlDigitShortcut(
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:usage'),
+                ),
           icon: activeView === 'usage' ? <MessageSquare size={15} /> : <BarChart3 size={15} />,
           searchText: 'token usage analytics cost stats heatmap dashboard spend cluster hive',
           onSelect: () => runAndClose(() => onChangeView(activeView === 'usage' ? 'chat' : 'usage')),
@@ -703,6 +729,7 @@ export function CommandPaletteModal({
     transcriptMode,
     activeView,
     installedPlugins,
+    sidebarPinnedNavIds,
     onSelectPlugin,
     unreadNotifications,
     supportsWalTree,

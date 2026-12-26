@@ -1372,7 +1372,6 @@ export function Composer({
                   <Network size={13} />
                   <span>{t('composer.open_hive_topology')}</span>
                 </span>
-                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘2</span>
               </button>
             </div>
           )}
@@ -1504,7 +1503,6 @@ export function Composer({
                 }}
               >
                 <span>Hive Mesh Topology</span>
-                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘2</span>
               </button>
             </div>
           )}

@@ -140,3 +140,37 @@ export function reorderPinnedSidebarNav(
   withoutDrag.splice(insertIdx, 0, dragId);
   return withoutDrag;
 }
+
+export type NavShortcutTarget = { kind: 'chat' } | SidebarNavItem;
+
+/**
+ * Resolve `Ctrl + 1..9` dynamically against the sidebar's active pinned order:
+ * - `Ctrl+1` always jumps to Chat Workbench
+ * - `Ctrl+2..9` jump to pinned top-left nav items (core views & plugins) in user order
+ */
+export function resolveCtrlDigitTarget(
+  installedPlugins: readonly InstalledPluginDto[],
+  savedPinnedIds: readonly string[] | null,
+  digit: number,
+): NavShortcutTarget | null {
+  if (!Number.isInteger(digit) || digit < 1 || digit > 9) return null;
+  if (digit === 1) return { kind: 'chat' };
+  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds);
+  return resolved.pinned[digit - 2] ?? null;
+}
+
+/** Return the active `Ctrl + N` digit (`1..9`) for `'chat'` or a pinned nav ID, else `null`. */
+export function getCtrlDigitForNavId(
+  installedPlugins: readonly InstalledPluginDto[],
+  savedPinnedIds: readonly string[] | null,
+  navId: 'chat' | string,
+): number | null {
+  if (navId === 'chat') return 1;
+  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds);
+  const idx = resolved.pinned.findIndex((item) => item.id === navId);
+  return idx >= 0 && idx < 8 ? idx + 2 : null;
+}
+
+export function formatCtrlDigitShortcut(digit: number | null): string | undefined {
+  return digit !== null && digit >= 1 && digit <= 9 ? `Ctrl+${digit}` : undefined;
+}

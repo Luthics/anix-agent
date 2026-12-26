@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import {
   buildSidebarNavRegistry,
+  formatCtrlDigitShortcut,
+  getCtrlDigitForNavId,
   reorderPinnedSidebarNav,
+  resolveCtrlDigitTarget,
   resolveSidebarNav,
   sanitizeSidebarPinnedNavIds,
   togglePinSidebarNav,
@@ -126,5 +129,28 @@ describe('sidebarNav unified registry & customization', () => {
       JSON.stringify({ sidebarPinnedNavIds: ['plugin:board', 'core:usage', 'invalid'] }),
     );
     expect(prefs.sidebarPinnedNavIds).toEqual(['plugin:board', 'core:usage']);
+  });
+
+  test('Ctrl+1..9 dynamically follows pinned sidebar order including plugins', () => {
+    expect(resolveCtrlDigitTarget(plugins, null, 1)).toEqual({ kind: 'chat' });
+    expect(resolveCtrlDigitTarget(plugins, null, 2)).toMatchObject({ id: 'core:hive' });
+    expect(resolveCtrlDigitTarget(plugins, null, 3)).toMatchObject({ id: 'core:tasks' });
+    expect(resolveCtrlDigitTarget(plugins, null, 4)).toMatchObject({ id: 'core:workflows' });
+    expect(resolveCtrlDigitTarget(plugins, null, 5)).toMatchObject({ id: 'plugin:board' });
+    expect(resolveCtrlDigitTarget(plugins, null, 6)).toBeNull();
+
+    const custom = ['plugin:desktop-view', 'core:usage', 'core:hive'];
+    expect(resolveCtrlDigitTarget(plugins, custom, 1)).toEqual({ kind: 'chat' });
+    expect(resolveCtrlDigitTarget(plugins, custom, 2)).toMatchObject({ id: 'plugin:desktop-view' });
+    expect(resolveCtrlDigitTarget(plugins, custom, 3)).toMatchObject({ id: 'core:usage' });
+    expect(resolveCtrlDigitTarget(plugins, custom, 4)).toMatchObject({ id: 'core:hive' });
+    expect(resolveCtrlDigitTarget(plugins, custom, 5)).toBeNull();
+
+    expect(getCtrlDigitForNavId(plugins, custom, 'chat')).toBe(1);
+    expect(getCtrlDigitForNavId(plugins, custom, 'plugin:desktop-view')).toBe(2);
+    expect(getCtrlDigitForNavId(plugins, custom, 'core:usage')).toBe(3);
+    expect(getCtrlDigitForNavId(plugins, custom, 'core:tasks')).toBeNull();
+    expect(formatCtrlDigitShortcut(2)).toBe('Ctrl+2');
+    expect(formatCtrlDigitShortcut(null)).toBeUndefined();
   });
 });

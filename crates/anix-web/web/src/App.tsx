@@ -62,6 +62,7 @@ import { ACP_PROFILE_ARGS_HINT, isKnownAcpProfile } from './lib/acpProfiles';
 import { hasDeviceTools } from './lib/deviceTools';
 import { isLightNode, isOnlineWorkbenchGateway } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
+import { resolveCtrlDigitTarget } from './lib/sidebarNav';
 import type { GlobalMeshNode, InstalledPluginDto } from './types';
 
 const STARTERS = [
@@ -966,24 +967,52 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
+      const overlayOpen =
+        commandPaletteOpen ||
+        newModalOpen ||
+        spawnModalOpen ||
+        settingsModalOpen ||
+        securityModalOpen ||
+        inboxModalOpen;
+
+      if (
+        e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.isComposing &&
+        !overlayOpen
+      ) {
+        const digit =
+          e.key >= '1' && e.key <= '9'
+            ? Number(e.key)
+            : /^Digit([1-9])$/.test(e.code)
+              ? Number(e.code.slice(5))
+              : 0;
+        if (digit >= 1 && digit <= 9) {
+          const target = resolveCtrlDigitTarget(
+            installedPlugins,
+            displayPrefs.sidebarPinnedNavIds,
+            digit,
+          );
+          if (target) {
+            e.preventDefault();
+            if (target.kind === 'chat') {
+              setActiveLightNodeId(null);
+              handleChangeView('chat');
+            } else if (target.kind === 'core') {
+              handleChangeView(target.view);
+            } else {
+              handleSelectPlugin(target.plugin.id);
+            }
+            return;
+          }
+        }
+      }
+
       if (mod && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
-      } else if (mod && e.key === '1') {
-        e.preventDefault();
-        handleChangeView('chat');
-      } else if (mod && e.key === '2') {
-        e.preventDefault();
-        handleChangeView('hive');
-      } else if (mod && e.key === '3') {
-        e.preventDefault();
-        handleChangeView('usage');
-      } else if (mod && e.key === '4') {
-        e.preventDefault();
-        handleChangeView('workflows');
-      } else if (mod && e.key === '5') {
-        e.preventDefault();
-        handleChangeView('tasks');
       } else if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         if (activeView === 'chat') {
@@ -1014,8 +1043,14 @@ export function App() {
     activeView,
     commandPaletteOpen,
     displayPrefs.showDevControls,
+    displayPrefs.sidebarPinnedNavIds,
     handleChangeView,
+    handleSelectPlugin,
+    inboxModalOpen,
+    installedPlugins,
     newModalOpen,
+    securityModalOpen,
+    settingsModalOpen,
     spawnModalOpen,
     snapshot?.capabilities.supports_wal_tree,
     toolsNode,
@@ -2207,6 +2242,7 @@ export function App() {
         onClose={() => setCommandPaletteOpen(false)}
         activeView={activeView}
         installedPlugins={installedPlugins}
+        sidebarPinnedNavIds={displayPrefs.sidebarPinnedNavIds}
         onSelectPlugin={handleSelectPlugin}
         activeNodeId={activeNodeId}
         activeSessionId={snapshot?.session_id ?? null}

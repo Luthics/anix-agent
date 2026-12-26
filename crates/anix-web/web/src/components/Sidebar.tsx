@@ -57,6 +57,7 @@ import { isLightNode, isOnlineWorkbenchGateway } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
 import { renderPluginIcon } from '../lib/pluginIcon';
 import {
+  formatCtrlDigitShortcut,
   reorderPinnedSidebarNav,
   resolveSidebarNav,
   type SidebarNavItem,
@@ -256,11 +257,14 @@ export function Sidebar({
   );
 
   const describeNavItem = (item: SidebarNavItem, iconSize: number) => {
+    const pinnedIdx = resolvedNav.pinned.findIndex((p) => p.id === item.id);
+    const shortcut = formatCtrlDigitShortcut(pinnedIdx >= 0 && pinnedIdx < 8 ? pinnedIdx + 2 : null);
+    const withShortcut = (base: string) => (shortcut ? `${base} (${shortcut})` : base);
     if (item.kind === 'plugin') {
       const p = item.plugin;
       return {
         label: p.name,
-        title: p.description || t('plugins.open_tip', { name: p.name }),
+        title: withShortcut(p.description || t('plugins.open_tip', { name: p.name })),
         icon: renderPluginIcon(p.icon, iconSize),
         isActive: activeView === 'plugin' && activePluginId === p.id,
         badge: null as number | null,
@@ -274,7 +278,7 @@ export function Sidebar({
       case 'hive':
         return {
           label: t('nav.hive'),
-          title: t('sidebar.hive_topology_tip', { count: hiveOnlineCount }),
+          title: withShortcut(t('sidebar.hive_topology_tip', { count: hiveOnlineCount })),
           icon: <Network size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'hive',
           badge: hiveOnlineCount > 0 ? hiveOnlineCount : null,
@@ -286,7 +290,7 @@ export function Sidebar({
       case 'tasks':
         return {
           label: t('nav.tasks'),
-          title: t('sidebar.tasks_tip'),
+          title: withShortcut(t('sidebar.tasks_tip')),
           icon: <Activity size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'tasks',
           badge: null as number | null,
@@ -298,7 +302,7 @@ export function Sidebar({
       case 'workflows':
         return {
           label: t('nav.workflows'),
-          title: t('sidebar.workflows_tip'),
+          title: withShortcut(t('sidebar.workflows_tip')),
           icon: <Workflow size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'workflows',
           badge: null as number | null,
@@ -310,7 +314,7 @@ export function Sidebar({
       case 'usage':
         return {
           label: t('nav.usage'),
-          title: t('sidebar.usage_analytics_tip'),
+          title: withShortcut(t('sidebar.usage_analytics_tip')),
           icon: <BarChart3 size={iconSize} strokeWidth={1.75} />,
           isActive: activeView === 'usage',
           badge: null as number | null,
