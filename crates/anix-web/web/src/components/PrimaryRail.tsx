@@ -15,7 +15,6 @@ import {
   Network,
   Palette,
   PanelLeftClose,
-  PanelLeftOpen,
   Pin,
   PinOff,
   Puzzle,
@@ -49,6 +48,7 @@ import type { BotListItemDto, InstalledPluginDto, PluginBadgeDto } from '../type
 
 export interface PrimaryRailProps {
   expanded: boolean;
+  width: number;
   onToggleExpanded: () => void;
   activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage' | 'plugin';
   activeBotId: string | null;
@@ -85,6 +85,7 @@ export interface PrimaryRailProps {
 
 export function PrimaryRail({
   expanded,
+  width,
   onToggleExpanded,
   activeView,
   activeBotId,
@@ -421,6 +422,7 @@ export function PrimaryRail({
   return (
     <aside
       className={`anix-lark-rail${expanded ? ' is-expanded' : ''}`}
+      style={{ width }}
       aria-label={t('rail.primary_nav_aria')}
     >
       {/* Top Brand + Expand/Collapse Header */}
@@ -772,26 +774,15 @@ export function PrimaryRail({
       {/* Bottom Utility Cluster */}
       <div className="anix-lark-footer">
         {!expanded && (
-          <>
-            <button
-              type="button"
-              className="anix-lark-util-btn"
-              title={t('rail.expand_rail')}
-              aria-label={t('rail.expand_rail')}
-              onClick={onToggleExpanded}
-            >
-              <PanelLeftOpen size={16} strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              className="anix-lark-util-btn"
-              title={`${t('header.search')} (⌘K)`}
-              aria-label={t('header.search')}
-              onClick={onOpenCommandPalette}
-            >
-              <Search size={16} strokeWidth={1.75} />
-            </button>
-          </>
+          <button
+            type="button"
+            className="anix-lark-util-btn"
+            title={`${t('header.search')} (⌘K)`}
+            aria-label={t('header.search')}
+            onClick={onOpenCommandPalette}
+          >
+            <Search size={16} strokeWidth={1.75} />
+          </button>
         )}
 
         <button

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Bot,
   ChevronRight,
@@ -148,6 +148,43 @@ export function BotsView({
   const [detail, setDetail] = useState<BotDetailDto | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('profile');
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const [rosterWidth, setRosterWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem('anix.bots_roster_width.v1'));
+      if (Number.isFinite(raw) && raw >= 180 && raw <= 380) return Math.round(raw);
+    } catch {
+      // ignore
+    }
+    return 248;
+  });
+  const [rosterDragging, setRosterDragging] = useState(false);
+  const rosterWidthRef = useRef(rosterWidth);
+  rosterWidthRef.current = rosterWidth;
+
+  useEffect(() => {
+    if (!rosterDragging) return;
+    const onMove = (e: MouseEvent) => {
+      const left = shellRef.current?.getBoundingClientRect().left ?? 0;
+      const next = Math.min(380, Math.max(180, Math.round(e.clientX - left)));
+      rosterWidthRef.current = next;
+      setRosterWidth(next);
+    };
+    const onUp = () => {
+      setRosterDragging(false);
+      try {
+        window.localStorage.setItem('anix.bots_roster_width.v1', String(rosterWidthRef.current));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [rosterDragging]);
 
   // Optional inline Schedule Reminder popover above composer
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -551,9 +588,9 @@ export function BotsView({
   const activeBotPinned = detail ? pinnedNavIds.has(botNavId(detail.bot.id)) : false;
 
   return (
-    <div className="anix-bots-shell">
+    <div ref={shellRef} className={`anix-bots-shell${rosterDragging ? ' is-resizing-col' : ''}`}>
       {/* Column 2: Dynamic Context Secondary Pane — Bot Roster */}
-      <aside className="anix-bots-list-pane">
+      <aside className="anix-bots-list-pane" style={isMobile ? undefined : { width: rosterWidth }}>
         <div className="anix-bots-list-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             {isMobile && (
@@ -673,6 +710,24 @@ export function BotsView({
           )}
         </div>
       </aside>
+
+      {!isMobile && (
+        <div
+          className={`anix-sidebar-sash${rosterDragging ? ' dragging' : ''}`}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setRosterDragging(true);
+          }}
+          onDoubleClick={() => {
+            setRosterWidth(248);
+            try {
+              window.localStorage.setItem('anix.bots_roster_width.v1', '248');
+            } catch {
+              // ignore
+            }
+          }}
+        />
+      )}
 
       {/* Column 3: Grok-Bot Standalone Live Chat Window */}
       <section className="anix-bots-chat-pane">

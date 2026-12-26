@@ -88,6 +88,7 @@ import {
   resolveSidebarNav,
   togglePinSidebarNav,
 } from './lib/sidebarNav';
+import { useI18n } from './lib/i18n';
 import type {
   AsyncQuestionDto,
   BotListItemDto,
@@ -116,6 +117,7 @@ function HeroBrandMark() {
 }
 
 export function App() {
+  const { t } = useI18n();
   const initialRouteRef = useRef(parseAppRoute(window.location.pathname, window.location.hash));
   const initialRoute = initialRouteRef.current;
   const restoringFromPopstateRef = useRef(false);
@@ -1354,6 +1356,17 @@ export function App() {
       return false;
     }
   });
+  const [railWidth, setRailWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem('anix.rail_width.v1'));
+      if (Number.isFinite(raw) && raw >= 156 && raw <= 260) return Math.round(raw);
+    } catch {
+      // ignore
+    }
+    return 204;
+  });
+  const [railDragging, setRailDragging] = useState(false);
+  const currentRailWidth = railExpanded ? railWidth : 64;
   const toggleRailExpanded = useCallback(() => {
     setRailExpanded((prev) => {
       const next = !prev;
@@ -1366,7 +1379,15 @@ export function App() {
     });
   }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState(260);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem('anix.sidebar_width.v1'));
+      if (Number.isFinite(raw) && raw >= 200 && raw <= 420) return Math.round(raw);
+    } catch {
+      // ignore
+    }
+    return 260;
+  });
   const [sidebarDragging, setSidebarDragging] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
   const selectedGateway = hiveMesh.gateways.find(g => g.id === (activeNodeId ?? localGatewayId));
@@ -1384,22 +1405,74 @@ export function App() {
     setInspectorTab((prev) => (prev === tab ? null : tab));
   }, []);
 
-  // Resizable left sidebar sash
+  const railExpandedRef = useRef(railExpanded);
+  railExpandedRef.current = railExpanded;
+  const railWidthRef = useRef(railWidth);
+  railWidthRef.current = railWidth;
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+
+  // Level 1: Resizable Feishu primary rail sash (drag right to expand, drag left <112px to snap compact)
   useEffect(() => {
-    if (!sidebarDragging) return;
+    if (!railDragging) return;
     const onMove = (e: MouseEvent) => {
-      const railW = railExpanded ? 204 : 64;
-      const next = Math.min(400, Math.max(210, e.clientX - railW));
-      setSidebarWidth(next);
+      const x = Math.round(e.clientX);
+      if (x < 112) {
+        if (railExpandedRef.current) {
+          railExpandedRef.current = false;
+          setRailExpanded(false);
+        }
+      } else {
+        const clamped = Math.min(260, Math.max(156, x));
+        if (!railExpandedRef.current) {
+          railExpandedRef.current = true;
+          setRailExpanded(true);
+        }
+        railWidthRef.current = clamped;
+        setRailWidth(clamped);
+      }
     };
-    const onUp = () => setSidebarDragging(false);
+    const onUp = () => {
+      setRailDragging(false);
+      try {
+        window.localStorage.setItem('anix.rail_expanded.v1', railExpandedRef.current ? '1' : '0');
+        window.localStorage.setItem('anix.rail_width.v1', String(railWidthRef.current));
+      } catch {
+        // ignore
+      }
+    };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [sidebarDragging, railExpanded]);
+  }, [railDragging]);
+
+  // Level 2: Resizable secondary sidebar sash
+  useEffect(() => {
+    if (!sidebarDragging) return;
+    const onMove = (e: MouseEvent) => {
+      const railW = railExpandedRef.current ? railWidthRef.current : 64;
+      const next = Math.min(420, Math.max(200, Math.round(e.clientX - railW)));
+      sidebarWidthRef.current = next;
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      setSidebarDragging(false);
+      try {
+        window.localStorage.setItem('anix.sidebar_width.v1', String(sidebarWidthRef.current));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [sidebarDragging]);
 
   useEffect(() => {
     if (inspectorTab === 'tree' && snapshot && !snapshot.capabilities.supports_wal_tree) {
@@ -2095,10 +2168,12 @@ export function App() {
   );
 
   return (
-    <div className="anix-frame">
+    <div className={`anix-frame${railDragging || sidebarDragging ? ' is-resizing-col' : ''}`}>
       {!isMobile && (
+        <>
         <PrimaryRail
           expanded={railExpanded}
+          width={currentRailWidth}
           onToggleExpanded={toggleRailExpanded}
           activeView={activeView}
           activeBotId={selectedBotId}
@@ -2158,6 +2233,16 @@ export function App() {
           themePref={themePref}
           onChangeTheme={setThemePref}
         />
+        <div
+          className={`anix-rail-sash${railDragging ? ' dragging' : ''}`}
+          title={railExpanded ? t('rail.collapse_rail') : t('rail.expand_rail')}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setRailDragging(true);
+          }}
+          onDoubleClick={toggleRailExpanded}
+        />
+        </>
       )}
 
       {(isMobile || activeView === 'chat') && (
@@ -2251,7 +2336,18 @@ export function App() {
       {!sidebarCollapsed && !isMobile && activeView === 'chat' && (
         <div
           className={`anix-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
-          onMouseDown={() => setSidebarDragging(true)}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setSidebarDragging(true);
+          }}
+          onDoubleClick={() => {
+            setSidebarWidth(260);
+            try {
+              window.localStorage.setItem('anix.sidebar_width.v1', '260');
+            } catch {
+              // ignore
+            }
+          }}
         />
       )}
 

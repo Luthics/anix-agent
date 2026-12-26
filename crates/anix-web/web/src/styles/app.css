@@ -258,7 +258,8 @@ a:hover {
   display: none;
 }
 
-/* Invisible 8px left & right resize handles straddling the 0.5px borders */
+/* Invisible 10px resize handles straddling Level-1 rail, Level-2 sidebar, and right inspector borders */
+.anix-rail-sash,
 .anix-sidebar-sash,
 .anix-right-sash {
   position: relative;
@@ -268,34 +269,50 @@ a:hover {
   z-index: 12;
 }
 
+.anix-rail-sash {
+  z-index: 35;
+}
+
 .anix-right-sash {
   z-index: 15;
 }
 
+.anix-rail-sash::after,
 .anix-sidebar-sash::after,
 .anix-right-sash::after {
   content: '';
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -4px;
-  right: -4px;
+  left: -5px;
+  right: -5px;
   opacity: 0;
   background: linear-gradient(
       to bottom,
       transparent,
-      var(--anix-alias-label-caption) 50%,
+      color-mix(in srgb, var(--anix-alias-state-business-primary) 72%, var(--anix-alias-border-l3)) 50%,
       transparent
     )
-    center / 1px 100% no-repeat;
+    center / 2px 100% no-repeat;
   transition: opacity 120ms ease-out;
 }
 
+.anix-rail-sash:hover::after,
+.anix-rail-sash.dragging::after,
 .anix-sidebar-sash:hover::after,
 .anix-sidebar-sash.dragging::after,
 .anix-right-sash:hover::after,
 .anix-right-sash.dragging::after {
   opacity: 1;
+}
+
+.is-resizing-col {
+  user-select: none;
+  cursor: col-resize !important;
+}
+
+.is-resizing-col iframe {
+  pointer-events: none !important;
 }
 
 /* Logo row — ChatGPT Desktop style: borderless [Anix ∨] + quiet right icons */
