@@ -270,9 +270,10 @@ pub(super) async fn api_hive_mesh(
     headers: HeaderMap,
     Query(q): Query<MeshQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let Some(ref hive) = state.hive else {
         return Json(serde_json::json!({
             "ok": false,
@@ -290,7 +291,22 @@ pub(super) async fn api_hive_mesh(
     let shared = Arc::clone(&hive.mesh_shared);
     let entry = q.entry;
     match tokio::task::spawn_blocking(move || {
-        anix_hive::crawl_mesh_from_shared(&shared, entry.as_deref())
+        let mut view = anix_hive::crawl_mesh_from_shared(&shared, entry.as_deref());
+        // Fog-of-War: non-admin external users only see the local node or nodes matching their trust_domain.
+        if !principal.is_admin() {
+            let local_id = view.local_node_id.clone();
+            let dom = principal.trust_domain().to_owned();
+            view.nodes.retain(|n| {
+                local_id.as_deref() == Some(n.id.as_str())
+                    || n.labels
+                        .get("trust_domain")
+                        .is_some_and(|v| v.eq_ignore_ascii_case(&dom))
+            });
+            let visible: HashSet<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
+            view.edges
+                .retain(|e| visible.contains(e.from.as_str()) && visible.contains(e.to.as_str()));
+        }
+        view
     })
     .await
     {

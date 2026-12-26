@@ -423,6 +423,7 @@ pub(super) struct WsInitParams {
     compress: bool,
     events_only: bool,
     prompt_origin: workbench_proto::PromptOrigin,
+    principal: hive_auth::Principal,
 }
 
 pub(super) async fn ws_handler(
@@ -432,9 +433,10 @@ pub(super) async fn ws_handler(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let q_tok = params.get("token").map(String::as_str);
-    if let Err(resp) = check_auth(&state, &headers, q_tok) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q_tok) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let (verified_caller, is_remote) = verified_audit_caller(&state, &headers);
     let prompt_origin = if is_trusted_human_ingress(&state, &headers) {
         workbench_proto::PromptOrigin::Human
@@ -472,6 +474,7 @@ pub(super) async fn ws_handler(
         compress,
         events_only,
         prompt_origin,
+        principal,
     };
     if init.events_only {
         ws.on_upgrade(move |socket| handle_ws_events_only(socket, state.engine, compress))
@@ -602,6 +605,7 @@ pub(super) async fn handle_ws_client(
     let mut last_opts = init.opts;
     let compress = init.compress;
     let prompt_origin = init.prompt_origin;
+    let principal = init.principal;
 
     let init_sid = subscribed_session
         .clone()
@@ -754,7 +758,31 @@ pub(super) async fn handle_ws_client(
                             Ok(cmd) => {
                                 let eng_cmd = engine.clone();
                                 let ws_origin = prompt_origin.clone();
+                                let ws_principal = principal.clone();
                                 let res = tokio::task::spawn_blocking(move || {
+                                    if let ClientCommand::ResolveApproval { ref session_id, .. } = cmd
+                                        && !ws_principal.is_local_owner()
+                                    {
+                                        let bot_store = workbench_core::bots::BotStore::open_default();
+                                        let src = bot_store
+                                            .list()
+                                            .into_iter()
+                                            .find(|b| b.session_id.as_deref() == Some(session_id.as_str()))
+                                            .map(|b| format!("bot:{}", b.id))
+                                            .or_else(|| {
+                                                eng_cmd
+                                                    .list_sessions_filtered(true)
+                                                    .into_iter()
+                                                    .find(|s| s.id == *session_id)
+                                                    .and_then(|s| s.source)
+                                            });
+                                        if !can_approve_session(&ws_principal, src.as_deref(), &bot_store) {
+                                            return Err(format!(
+                                                "principal `{}` is not authorized to approve actions on session `{session_id}`",
+                                                ws_principal.canonical_id()
+                                            ));
+                                        }
+                                    }
                                     eng_cmd.execute_command_with_origin(cmd, ws_origin)
                                 })
                                 .await;

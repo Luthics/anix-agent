@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::cert::{now_unix_secs, write_atomic};
 use crate::crypto::{AuthError, b64_encode, ct_eq, hex_encode, random_bytes, sha256_hex};
+use crate::principal::Principal;
+
+fn default_local_provider() -> String {
+    "local-pairing".to_owned()
+}
 
 /// Cookie name storing the browser's opaque session secret (`HttpOnly; SameSite=Strict; Path=/`).
 pub const SESSION_COOKIE_NAME: &str = "anix_session";
@@ -34,6 +39,10 @@ pub struct WebSessionRecord {
     pub created_at: u64,
     pub expires_at: u64,
     pub last_used_at: u64,
+    #[serde(default = "Principal::local_owner")]
+    pub principal: Principal,
+    #[serde(default = "default_local_provider")]
+    pub provider: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub(crate) secret_hash: String,
 }
@@ -47,6 +56,10 @@ pub struct WebSessionView {
     pub created_at: u64,
     pub expires_at: u64,
     pub last_used_at: u64,
+    #[serde(default = "Principal::local_owner")]
+    pub principal: Principal,
+    #[serde(default = "default_local_provider")]
+    pub provider: String,
 }
 
 impl From<&WebSessionRecord> for WebSessionView {
@@ -58,6 +71,8 @@ impl From<&WebSessionRecord> for WebSessionView {
             created_at: r.created_at,
             expires_at: r.expires_at,
             last_used_at: r.last_used_at,
+            principal: r.principal.clone(),
+            provider: r.provider.clone(),
         }
     }
 }
@@ -175,8 +190,14 @@ impl WebAuthManager {
 
     /// Verify a browser `Cookie` header value containing `anix_session=<secret>`.
     pub fn verify_cookie_header(&self, cookie_header: &str) -> Option<String> {
+        self.verify_cookie_header_principal(cookie_header)
+            .map(|(sid, _)| sid)
+    }
+
+    /// Verify a browser `Cookie` header and return `(session_id, Principal)`.
+    pub fn verify_cookie_header_principal(&self, cookie_header: &str) -> Option<(String, Principal)> {
         let secret = extract_cookie(cookie_header, SESSION_COOKIE_NAME)?;
-        self.verify_session_secret(secret)
+        self.verify_session_secret_principal(secret)
     }
 
     fn reload_if_modified_locked(&self, state: &mut InnerState) {
@@ -208,6 +229,12 @@ impl WebAuthManager {
 
     /// Verify a raw session cookie secret (constant-time SHA-256 hash match).
     pub fn verify_session_secret(&self, secret: &str) -> Option<String> {
+        self.verify_session_secret_principal(secret)
+            .map(|(sid, _)| sid)
+    }
+
+    /// Verify a raw session cookie secret and return `(session_id, Principal)`.
+    pub fn verify_session_secret_principal(&self, secret: &str) -> Option<(String, Principal)> {
         let trimmed = secret.trim();
         if trimmed.is_empty() {
             return None;
@@ -216,7 +243,7 @@ impl WebAuthManager {
         let now = now_unix_secs();
         let mut guard = self.inner.lock().ok()?;
         self.reload_if_modified_locked(&mut guard);
-        let mut matched_id = None;
+        let mut matched = None;
         let mut should_persist = false;
         for rec in &mut guard.sessions {
             if rec.expires_at > now && ct_eq(rec.secret_hash.as_bytes(), hash.as_bytes()) {
@@ -224,14 +251,43 @@ impl WebAuthManager {
                     rec.last_used_at = now;
                     should_persist = true;
                 }
-                matched_id = Some(rec.session_id.clone());
+                matched = Some((rec.session_id.clone(), rec.principal.clone()));
                 break;
             }
         }
         if should_persist {
             let _ = self.persist_locked(&mut guard);
         }
-        matched_id
+        matched
+    }
+
+    /// Issue a revocable browser session bound to a verified [`Principal`] (used by pluggable
+    /// Auth Providers such as OIDC/Feishu/GitHub callbacks).
+    pub fn issue_session_for_principal(
+        &self,
+        principal: Principal,
+        provider: impl Into<String>,
+        label: Option<String>,
+        user_agent: impl Into<String>,
+        ttl_secs: Option<u64>,
+    ) -> Result<(String, WebSessionView), AuthError> {
+        let now = now_unix_secs();
+        let ua = user_agent.into();
+        let provider_str = provider.into();
+        let clean_label = label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{} ({})", principal.display_label(), short_ua(&ua)));
+        let ttl = ttl_secs
+            .unwrap_or(DEFAULT_SESSION_TTL_SECS)
+            .clamp(60, 90 * 24 * 3600);
+        let (rec, secret) =
+            Self::mint_session_with_principal(clean_label, ua, now, ttl, principal, provider_str);
+        let view = WebSessionView::from(&rec);
+        let mut guard = self.inner.lock().expect("web auth lock");
+        guard.sessions.retain(|s| s.expires_at > now);
+        guard.sessions.push(rec);
+        self.persist_locked(&mut guard)?;
+        Ok((secret, view))
     }
 
     /// Start a new 6-digit browser device pairing challenge (`POST /api/auth/pair/start`).
@@ -451,9 +507,21 @@ impl WebAuthManager {
 
     /// Format a secure `Set-Cookie` header value (`HttpOnly; SameSite=Strict; Path=/; Max-Age=...`).
     pub fn build_set_cookie_header(secret: &str, secure: bool) -> String {
+        Self::build_set_cookie_header_with_options(secret, secure, DEFAULT_SESSION_TTL_SECS, false)
+    }
+
+    /// Format a secure `Set-Cookie` header with explicit `Max-Age` and `SameSite=Lax` option
+    /// (SSO / OIDC redirect callbacks use `SameSite=Lax` so top-level IdP redirects land cleanly).
+    pub fn build_set_cookie_header_with_options(
+        secret: &str,
+        secure: bool,
+        max_age_secs: u64,
+        same_site_lax: bool,
+    ) -> String {
         let sec = if secure { "; Secure" } else { "" };
+        let same_site = if same_site_lax { "Lax" } else { "Strict" };
         format!(
-            "{SESSION_COOKIE_NAME}={secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age={DEFAULT_SESSION_TTL_SECS}{sec}"
+            "{SESSION_COOKIE_NAME}={secret}; HttpOnly; SameSite={same_site}; Path=/; Max-Age={max_age_secs}{sec}"
         )
     }
 
@@ -463,6 +531,24 @@ impl WebAuthManager {
     }
 
     fn mint_session(label: String, user_agent: String, now: u64) -> (WebSessionRecord, String) {
+        Self::mint_session_with_principal(
+            label,
+            user_agent,
+            now,
+            DEFAULT_SESSION_TTL_SECS,
+            Principal::LocalOwner,
+            default_local_provider(),
+        )
+    }
+
+    fn mint_session_with_principal(
+        label: String,
+        user_agent: String,
+        now: u64,
+        ttl_secs: u64,
+        principal: Principal,
+        provider: String,
+    ) -> (WebSessionRecord, String) {
         let session_id = format!("ws_{}", hex_encode(&random_bytes::<8>()));
         let secret = b64_encode(&random_bytes::<32>());
         let rec = WebSessionRecord {
@@ -470,8 +556,10 @@ impl WebAuthManager {
             label,
             user_agent,
             created_at: now,
-            expires_at: now + DEFAULT_SESSION_TTL_SECS,
+            expires_at: now.saturating_add(ttl_secs),
             last_used_at: now,
+            principal,
+            provider,
             secret_hash: sha256_hex(secret.as_bytes()),
         };
         (rec, secret)

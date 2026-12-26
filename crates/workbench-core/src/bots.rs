@@ -47,6 +47,24 @@ pub fn validate_bot_id(raw: &str) -> Result<String, String> {
     Ok(clean)
 }
 
+/// Normalize and bound a list of principal match rules (for `BotSpec.approvers` / `allowed_members`).
+pub fn normalize_principal_rules(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let clean = item.trim();
+        if clean.is_empty() || clean.len() > 256 || clean.chars().any(char::is_control) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == clean) {
+            out.push(clean.to_owned());
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
 /// Declarative A2A-compatible skill advertised on a bot's `AgentCard`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotSkillSpec {
@@ -198,6 +216,14 @@ pub struct BotSpec {
     pub skills: Vec<BotSkillSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Explicit approval allowlist rules for human-in-the-loop tool approvals, bot requests, and
+    /// async questions (e.g. `["role:admin", "user:alice", "https://idp#u1"]` or `["*"]`).
+    /// When empty, defaults fail-closed to `LocalOwner` + `role:admin`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
+    /// Optional member visibility allowlist for `private` or restricted `federated` bots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_members: Vec<String>,
     #[serde(default)]
     pub binding: BotBindingSpec,
     /// Reserved pluggable inbound filter hook IDs (MVP: empty = pass-through).
@@ -238,6 +264,8 @@ impl BotSpec {
             export: BotExportScope::Private,
             skills: Vec::new(),
             tags: Vec::new(),
+            approvers: Vec::new(),
+            allowed_members: Vec::new(),
             binding: BotBindingSpec::default(),
             inbound_filters: Vec::new(),
             outbound_filters: Vec::new(),

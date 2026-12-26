@@ -1566,6 +1566,29 @@ export interface BotBindingSpecDto {
   muted_in_sidebar: boolean;
 }
 
+export type PrincipalDto =
+  | { kind: 'local_owner' }
+  | { kind: 'node'; node_id: string; role: string; tags?: string[]; trust_domain: string }
+  | {
+      kind: 'user';
+      issuer: string;
+      subject: string;
+      display_name?: string;
+      email?: string | null;
+      roles?: string[];
+      org?: string | null;
+      trust_domain: string;
+      provider?: string;
+    };
+
+export interface AuthProviderDescriptorDto {
+  id: string;
+  kind: 'pairing' | 'redirect' | 'proxy' | 'forward' | string;
+  label: string;
+  icon?: string | null;
+  login_url?: string | null;
+}
+
 export interface BotSpecDto {
   id: string;
   name: string;
@@ -1575,6 +1598,8 @@ export interface BotSpecDto {
   export: 'private' | 'federated' | 'public';
   skills?: BotSkillSpecDto[];
   tags?: string[];
+  approvers?: string[];
+  allowed_members?: string[];
   binding: BotBindingSpecDto;
   inbound_filters?: string[];
   outbound_filters?: string[];
@@ -1669,6 +1694,7 @@ export interface BotRequestDto {
   expires_at_unix?: number | null;
   dedup_key?: string | null;
   resolution?: BotRequestResolutionDto | null;
+  can_approve?: boolean;
 }
 
 export type AsyncQuestionStatus = 'pending' | 'answered' | 'cancelled' | 'expired';
@@ -1686,6 +1712,7 @@ export interface AsyncQuestionDto {
   answer?: string | null;
   answered_by?: string | null;
   resolved_at_unix?: number | null;
+  can_approve?: boolean;
 }
 
 export interface BotListItemDto {
@@ -1698,6 +1725,8 @@ export interface BotListItemDto {
   scheduled_timers: number;
   trigger_count: number;
   memory_bytes: number;
+  can_approve?: boolean;
+  can_manage?: boolean;
 }
 
 export interface BotDetailDto extends BotListItemDto {
@@ -1729,6 +1758,8 @@ export interface CreateBotRequestDto {
   enabled?: boolean;
   export?: 'private' | 'federated' | 'public';
   tags?: string[];
+  approvers?: string[];
+  allowed_members?: string[];
   binding?: BotBindingPatchDto;
   memory?: string;
 }
@@ -1740,6 +1771,8 @@ export interface UpdateBotRequestDto {
   enabled?: boolean;
   export?: 'private' | 'federated' | 'public';
   tags?: string[];
+  approvers?: string[];
+  allowed_members?: string[];
   binding?: BotBindingPatchDto;
 }
 

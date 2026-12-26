@@ -418,7 +418,11 @@ pub(super) async fn api_put_plugin_permissions(
     Query(q): Query<TokenQuery>,
     Json(body): Json<PutPluginPermissionsBody>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "modify plugin permissions") {
         return resp;
     }
     if is_remote_hive_caller(&headers) {
@@ -501,9 +505,10 @@ async fn plugin_service_proxy_inner(
     req: Request,
 ) -> Response {
     let query_opt = req.uri().query().map(str::to_owned);
-    if let Err(resp) = check_auth(&state, req.headers(), query_token_str(query_opt.as_deref())) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, req.headers(), query_token_str(query_opt.as_deref())) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let method = req.method().clone();
     let required_access = if method == hyper::Method::GET || method == hyper::Method::HEAD {
         PluginAccessLevel::Read
@@ -516,7 +521,13 @@ async fn plugin_service_proxy_inner(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let caller_id = caller_label_from_headers(req.headers());
+    let caller_id = if is_remote_hive_caller(req.headers()) {
+        caller_label_from_headers(req.headers())
+    } else if principal.is_local_owner() {
+        "local".to_owned()
+    } else {
+        principal.canonical_id()
+    };
     let req_headers_clone = req.headers().clone();
     let local_ipc = state.local_ipc;
     let plugins_dir = state.engine.plugins_dir();
@@ -636,11 +647,18 @@ async fn ws_plugin_service_proxy_inner(
     ws: WebSocketUpgrade,
 ) -> Response {
     let query_opt = uri.query().map(str::to_owned);
-    if let Err(resp) = check_auth(&state, &headers, query_token_str(query_opt.as_deref())) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, query_token_str(query_opt.as_deref())) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
-    let caller_id = caller_label_from_headers(&headers);
+    let caller_id = if is_remote_hive_caller(&headers) {
+        caller_label_from_headers(&headers)
+    } else if principal.is_local_owner() {
+        "local".to_owned()
+    } else {
+        principal.canonical_id()
+    };
     let local_ipc = state.local_ipc;
     let plugins_dir = state.engine.plugins_dir();
     let perms_path = state.engine.plugin_permissions_path();

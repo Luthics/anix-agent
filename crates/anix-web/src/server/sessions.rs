@@ -82,17 +82,23 @@ pub(super) async fn api_list_sessions(
     headers: HeaderMap,
     Query(q): Query<SessionsListQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let include_archived = q.include_archived.unwrap_or(false);
     let sess_gen = state.engine.sessions_generation();
+    let scope_tag = if principal.is_admin() {
+        String::new()
+    } else {
+        format!("-u{}", hive_auth::sha256_hex(principal.canonical_id().as_bytes())[..12].to_owned())
+    };
     let etag = if include_archived {
-        format!("\"sg-{sess_gen}-all\"")
+        format!("\"sg-{sess_gen}-all{scope_tag}\"")
     } else {
         // Include a 15-minute bucket so finished subagents transition cleanly to cold even on idle hosts.
         let bucket = (workbench_core::models::now_unix_secs().max(0) as u64) / 900;
-        format!("\"sg-{sess_gen}-hot-{bucket}\"")
+        format!("\"sg-{sess_gen}-hot-{bucket}{scope_tag}\"")
     };
     if etag_matches(&headers, &etag) {
         return (
@@ -105,7 +111,15 @@ pub(super) async fn api_list_sessions(
             .into_response();
     }
     let engine = state.engine.clone();
-    match tokio::task::spawn_blocking(move || engine.list_sessions_filtered(include_archived)).await
+    match tokio::task::spawn_blocking(move || {
+        let mut list = engine.list_sessions_filtered(include_archived);
+        if !principal.is_admin() {
+            let bot_store = workbench_core::bots::BotStore::open_default();
+            list.retain(|s| can_view_session(&principal, s.source.as_deref(), &bot_store));
+        }
+        list
+    })
+    .await
     {
         Ok(list) => {
             let mut resp = Json(list).into_response();
@@ -126,10 +140,14 @@ pub(super) async fn api_create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
-    Json(req): Json<CreateSessionRequest>,
+    Json(mut req): Json<CreateSessionRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if !principal.is_admin() && req.source.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        req.source = Some(format!("principal:{}", principal.canonical_id()));
     }
     match state.engine.create_session(req) {
         Ok(snap) => (StatusCode::CREATED, Json(snap)).into_response(),
@@ -331,9 +349,10 @@ pub(super) async fn api_get_session(
     Path(id): Path<String>,
     Query(q): Query<SessionGetQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let engine = state.engine.clone();
     let opts = SnapshotOptions {
         limit_turns: q.limit_turns,
@@ -343,7 +362,15 @@ pub(super) async fn api_get_session(
     match tokio::task::spawn_blocking(move || engine.open_or_get_session_with_options(&id, opts))
         .await
     {
-        Ok(Ok(snap)) => Json(snap).into_response(),
+        Ok(Ok(snap)) => {
+            if !principal.is_admin() {
+                let bot_store = workbench_core::bots::BotStore::open_default();
+                if !can_view_session(&principal, snap.source.as_deref(), &bot_store) {
+                    return json_err(StatusCode::NOT_FOUND, "session not found");
+                }
+            }
+            Json(snap).into_response()
+        }
         Ok(Err(msg)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": msg })),
@@ -2079,8 +2106,34 @@ pub(super) async fn api_session_approve(
     Query(q): Query<TokenQuery>,
     Json(req): Json<ApproveSessionApiRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if !principal.is_local_owner() {
+        let bot_store = workbench_core::bots::BotStore::open_default();
+        let sess_source = bot_store
+            .list()
+            .into_iter()
+            .find(|b| b.session_id.as_deref() == Some(id.as_str()))
+            .map(|b| format!("bot:{}", b.id))
+            .or_else(|| {
+                state
+                    .engine
+                    .list_sessions_filtered(true)
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| s.source)
+            });
+        if !can_approve_session(&principal, sess_source.as_deref(), &bot_store) {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "principal `{}` is not authorized to approve tool actions for session `{id}`",
+                    principal.canonical_id()
+                ),
+            );
+        }
     }
     let approval_id = req.approval_id.trim().to_owned();
     if approval_id.is_empty() {

@@ -17,6 +17,9 @@ use workbench_core::bots::BotStore;
 use workbench_host::engine::PromptSubmission;
 use workbench_proto::{PromptDelivery, PromptOrigin};
 
+use super::authz::{
+    authoritative_resolved_by, can_approve_session, can_view_session, resolve_principal,
+};
 use super::bots::push_bot_notification;
 use super::{AppState, TokenQuery, check_auth, json_err};
 
@@ -62,18 +65,53 @@ fn find_owning_bot_id(session_id: &str) -> Option<String> {
         .map(|b| b.id)
 }
 
+fn resolve_session_source(state: &AppState, session_id: &str) -> Option<String> {
+    if let Some(bot_id) = find_owning_bot_id(session_id) {
+        return Some(format!("bot:{bot_id}"));
+    }
+    state
+        .engine
+        .list_sessions_filtered(true)
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .and_then(|s| s.source)
+}
+
 pub(super) async fn api_list_session_questions(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let bot_store = BotStore::open_default();
+    let source = resolve_session_source(&state, &session_id);
+    if !can_view_session(&principal, source.as_deref(), &bot_store) {
+        return json_err(StatusCode::NOT_FOUND, format!("session `{session_id}` not found"));
     }
+    let can_approve = can_approve_session(&principal, source.as_deref(), &bot_store);
     let store = AsyncQuestionStore::open_default();
     match store.list(&session_id) {
-        Ok(questions) => Json(serde_json::json!({ "questions": questions })).into_response(),
+        Ok(questions) => {
+            let items: Vec<serde_json::Value> = questions
+                .into_iter()
+                .map(|q| {
+                    let mut val = serde_json::to_value(q).unwrap_or(serde_json::Value::Null);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("can_approve".to_owned(), serde_json::json!(can_approve));
+                    }
+                    val
+                })
+                .collect();
+            Json(serde_json::json!({
+                "can_approve": can_approve,
+                "questions": items,
+            }))
+            .into_response()
+        }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
     }
 }
@@ -159,20 +197,26 @@ pub(super) async fn api_respond_session_question(
     Query(q): Query<TokenQuery>,
     Json(body): Json<RespondAsyncQuestionBody>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let bot_store = BotStore::open_default();
+    let source = resolve_session_source(&state, &session_id);
+    if !can_approve_session(&principal, source.as_deref(), &bot_store) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            format!(
+                "principal `{}` is not authorized to respond to questions on session `{session_id}`",
+                principal.canonical_id()
+            ),
+        );
     }
     let cancel = matches!(
         body.decision.trim().to_ascii_lowercase().as_str(),
         "cancel" | "dismiss"
     );
-    let resolved_by = body
-        .resolved_by
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("human:webui")
-        .to_owned();
+    let resolved_by = authoritative_resolved_by(&principal, body.resolved_by.as_deref());
 
     let resolved = {
         let _guard = question_cas_lock().lock().ok();

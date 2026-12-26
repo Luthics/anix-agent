@@ -49,6 +49,10 @@ fn default_status_interval_secs() -> u64 {
     30
 }
 
+fn default_auth_verify_cache_secs() -> u64 {
+    30
+}
+
 fn default_theme_base() -> String {
     "both".to_owned()
 }
@@ -152,6 +156,65 @@ pub struct PluginPermissionSpec {
     /// Coarse access class (`read` vs `write`) enforced at the host proxy & Hive ACL boundary.
     #[serde(default = "default_read_access")]
     pub access: PluginAccessLevel,
+}
+
+/// Optional declarative Auth Provider contract exposed by a plugin with `manifest.service`.
+///
+/// SECURITY INVARIANT: Declaring `"auth"` in `manifest.json` NEVER activates the plugin as a
+/// trusted authentication provider by itself — the host administrator must explicitly enable
+/// the plugin in `auth.toml` (or `ANIX_AUTH_PLUGINS`), which enforces a per-provider
+/// `trust_domain` and `allowed_roles` ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginAuthSpec {
+    /// Human-readable label shown on the WebUI Sign-In screen (e.g. `"Sign in with Company SSO"`).
+    #[serde(default)]
+    pub label: String,
+    /// Optional Lucide icon hint (e.g. `"key-round"`, `"shield-check"`).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Public login initiation route on `manifest.service` (e.g. `"/login"`), mapped to
+    /// `/api/auth/p/<plugin_id><login_path>` when host-enabled.
+    #[serde(default)]
+    pub login_path: Option<String>,
+    /// Public OAuth/OIDC/SSO callback route on `manifest.service` (e.g. `"/callback"`).
+    /// Responding with `200` + `Content-Type: application/vnd.anix.auth-result+json`
+    /// causes `anix-web` to clamp the Principal and mint a revocable `HttpOnly` session cookie.
+    #[serde(default)]
+    pub callback_path: Option<String>,
+    /// Optional logout route on `manifest.service` (e.g. `"/logout"`).
+    #[serde(default)]
+    pub logout_path: Option<String>,
+    /// Optional stateless forward-auth verify route on `manifest.service` (e.g. `"/verify"`)
+    /// called with forwarded auth headers/cookies (with short cache TTL) to resolve a Principal.
+    #[serde(default)]
+    pub verify_path: Option<String>,
+    /// Cache TTL in seconds for `verify_path` responses (`0..=300`, default `30`).
+    #[serde(default = "default_auth_verify_cache_secs")]
+    pub verify_cache_secs: u64,
+}
+
+impl PluginAuthSpec {
+    /// Returns `true` ONLY when `rel_path` exactly matches an explicitly declared public auth route
+    /// (`login_path`, `callback_path`, or `logout_path`). Never allows arbitrary service endpoints!
+    pub fn is_public_route(&self, rel_path: &str) -> bool {
+        let norm = rel_path.trim_end_matches('/');
+        let matches_opt = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(|p| p.trim_end_matches('/'))
+                .is_some_and(|p| !p.is_empty() && p == norm)
+        };
+        matches_opt(&self.login_path)
+            || matches_opt(&self.callback_path)
+            || matches_opt(&self.logout_path)
+    }
+
+    pub fn is_callback_route(&self, rel_path: &str) -> bool {
+        let norm = rel_path.trim_end_matches('/');
+        self.callback_path
+            .as_deref()
+            .map(|p| p.trim_end_matches('/'))
+            .is_some_and(|p| !p.is_empty() && p == norm)
+    }
 }
 
 /// Optional on-demand local HTTP service managed and reverse-proxied by `anix-web`.
@@ -290,6 +353,9 @@ pub struct PluginManifest {
     /// Optional on-demand local HTTP service proxied under `/api/plugins/<id>/service/*`.
     #[serde(default)]
     pub service: Option<PluginServiceSpec>,
+    /// Optional pluggable Auth Provider specification (requires `service` + explicit host enable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<PluginAuthSpec>,
     /// Optional Hive cluster capability & label declarations (accepts either a single object or array).
     #[serde(
         default,
@@ -476,6 +542,24 @@ pub fn validate_plugin_label(raw_key: &str, raw_val: &str) -> Result<(String, St
         return Err(format!("invalid plugin label value for `{key}`"));
     }
     Ok((key, val.to_owned()))
+}
+
+/// Validate a relative Auth Plugin HTTP route declared in `manifest.auth.*_path`.
+pub fn validate_plugin_auth_path(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.len() > 128
+        || !clean.starts_with('/')
+        || clean.starts_with("//")
+        || clean.contains("..")
+        || clean.contains('\\')
+        || clean.contains('?')
+        || clean.contains('#')
+        || clean.chars().any(char::is_control)
+    {
+        return Err(format!("invalid plugin auth path `{raw}`"));
+    }
+    Ok(clean.to_owned())
 }
 
 /// Validate a same-origin HTTP status path declared in `manifest.status.path`.
@@ -1016,6 +1100,40 @@ fn load_plugin_from_dir(dir: &Path) -> Result<InstalledPlugin, String> {
         .service
         .as_ref()
         .is_some_and(|s| resolve_contained_plugin_exe(dir, &s.bin).is_ok());
+
+    manifest.auth = if has_service {
+        manifest.auth.and_then(|mut auth| {
+            let clean_opt = |opt: Option<String>| -> Result<Option<String>, ()> {
+                match opt {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        validate_plugin_auth_path(&raw).map(Some).map_err(|_| ())
+                    }
+                    _ => Ok(None),
+                }
+            };
+            auth.login_path = clean_opt(auth.login_path).ok()?;
+            auth.callback_path = clean_opt(auth.callback_path).ok()?;
+            auth.logout_path = clean_opt(auth.logout_path).ok()?;
+            auth.verify_path = clean_opt(auth.verify_path).ok()?;
+            if auth.login_path.is_none() && auth.verify_path.is_none() {
+                return None;
+            }
+            auth.label = auth.label.trim().to_owned();
+            if auth.label.is_empty() {
+                auth.label = manifest.name.clone();
+            }
+            auth.icon = auth
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            auth.verify_cache_secs = auth.verify_cache_secs.min(300);
+            Some(auth)
+        })
+    } else {
+        None
+    };
 
     Ok(InstalledPlugin {
         manifest,

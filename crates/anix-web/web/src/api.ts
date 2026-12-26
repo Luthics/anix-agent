@@ -157,6 +157,8 @@ export interface AuthStatusDto {
   auth_required: boolean;
   authenticated: boolean;
   pairing_enabled: boolean;
+  principal?: import('./types').PrincipalDto | null;
+  providers?: import('./types').AuthProviderDescriptorDto[];
   ui_build?: string;
 }
 

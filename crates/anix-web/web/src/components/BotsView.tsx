@@ -201,6 +201,8 @@ export function BotsView({
   const [editDesc, setEditDesc] = useState('');
   const [editInstr, setEditInstr] = useState('');
   const [editExport, setEditExport] = useState<'private' | 'federated' | 'public'>('private');
+  const [editApprovers, setEditApprovers] = useState('');
+  const [editAllowedMembers, setEditAllowedMembers] = useState('');
   const [editPolicy, setEditPolicy] = useState<'auto' | 'ask' | 'plan'>('auto');
   const [editAcpProfile, setEditAcpProfile] = useState('');
   const [editIdleSleep, setEditIdleSleep] = useState('300');
@@ -273,6 +275,8 @@ export function BotsView({
         setEditDesc(d.bot.description);
         setEditInstr(d.bot.instructions);
         setEditExport(d.bot.export);
+        setEditApprovers((d.bot.approvers ?? []).join(', '));
+        setEditAllowedMembers((d.bot.allowed_members ?? []).join(', '));
         setEditPolicy(d.bot.binding.policy);
         setEditAcpProfile(d.bot.binding.acp_profile ?? '');
         setEditIdleSleep(String(d.bot.binding.idle_sleep_secs ?? 300));
@@ -447,6 +451,11 @@ export function BotsView({
     if (!detail) return;
     setSavingSpec(true);
     try {
+      const parseRules = (raw: string) =>
+        raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
       await updateBot(
         detail.bot.id,
         {
@@ -454,6 +463,8 @@ export function BotsView({
           description: editDesc.trim(),
           instructions: editInstr.trim(),
           export: editExport,
+          approvers: parseRules(editApprovers),
+          allowed_members: parseRules(editAllowedMembers),
           binding: {
             policy: editPolicy,
             acp_profile: editAcpProfile.trim(),
@@ -1068,6 +1079,7 @@ export function BotsView({
                       <span className="anix-bots-field-label">{t('bots.field_export')}</span>
                       <select
                         className="anix-input"
+                        disabled={detail.can_manage === false}
                         value={editExport}
                         onChange={(e) =>
                           setEditExport(e.target.value as 'private' | 'federated' | 'public')
@@ -1078,36 +1090,60 @@ export function BotsView({
                         <option value="public">{t('bots.export_public')}</option>
                       </select>
                     </label>
+                    <label className="anix-bots-field">
+                      <span className="anix-bots-field-label">{t('bots.field_approvers')}</span>
+                      <input
+                        className="anix-input"
+                        disabled={detail.can_manage === false}
+                        placeholder={t('bots.field_approvers_ph')}
+                        value={editApprovers}
+                        onChange={(e) => setEditApprovers(e.target.value)}
+                      />
+                    </label>
+                    <label className="anix-bots-field">
+                      <span className="anix-bots-field-label">{t('bots.field_allowed_members')}</span>
+                      <input
+                        className="anix-input"
+                        disabled={detail.can_manage === false}
+                        placeholder={t('bots.field_allowed_members_ph')}
+                        value={editAllowedMembers}
+                        onChange={(e) => setEditAllowedMembers(e.target.value)}
+                      />
+                    </label>
                     <pre className="anix-bots-a2a-pre" style={{ borderRadius: 8, border: '0.5px solid var(--anix-alias-border-l1)' }}>
                       {agentCardText}
                     </pre>
                   </div>
                 </details>
 
-                <button
-                  type="button"
-                  className="anix-btn primary"
-                  disabled={savingSpec}
-                  onClick={() => void handleSaveSpec()}
-                >
-                  <Save size={13.5} />
-                  <span>{t('bots.save_btn')}</span>
-                </button>
+                {detail.can_manage !== false && (
+                  <>
+                    <button
+                      type="button"
+                      className="anix-btn primary"
+                      disabled={savingSpec}
+                      onClick={() => void handleSaveSpec()}
+                    >
+                      <Save size={13.5} />
+                      <span>{t('bots.save_btn')}</span>
+                    </button>
 
-                <div className="anix-bots-drawer-danger-row">
-                  <button type="button" className="anix-btn sm" onClick={handleToggleEnabled}>
-                    <Power size={12.5} />
-                    <span>{detail.bot.enabled ? t('bots.disable') : t('bots.enable')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="anix-btn subtle danger sm"
-                    onClick={handleDeleteBot}
-                  >
-                    <Trash2 size={12.5} />
-                    <span>{t('bots.delete')}</span>
-                  </button>
-                </div>
+                    <div className="anix-bots-drawer-danger-row">
+                      <button type="button" className="anix-btn sm" onClick={handleToggleEnabled}>
+                        <Power size={12.5} />
+                        <span>{detail.bot.enabled ? t('bots.disable') : t('bots.enable')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="anix-btn subtle danger sm"
+                        onClick={handleDeleteBot}
+                      >
+                        <Trash2 size={12.5} />
+                        <span>{t('bots.delete')}</span>
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             )}
 

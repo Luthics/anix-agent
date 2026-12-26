@@ -52,10 +52,19 @@ async fn run_config_mutation<F>(
 where
     F: FnOnce(AppState, String, bool) -> Result<String, String> + Send + 'static,
 {
-    if let Err(resp) = check_auth(&state, headers, token) {
+    let principal = match resolve_principal(&state, headers, token) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "modify node configuration") {
         return resp;
     }
-    let (caller, is_remote) = verified_audit_caller(&state, headers);
+    let (verified_caller, is_remote) = verified_audit_caller(&state, headers);
+    let caller = if is_remote || principal.is_local_owner() {
+        verified_caller
+    } else {
+        principal.audit_label()
+    };
     let st = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let summary = f(st.clone(), caller, is_remote)?;

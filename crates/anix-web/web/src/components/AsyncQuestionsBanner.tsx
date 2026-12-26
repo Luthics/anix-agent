@@ -83,6 +83,7 @@ export function AsyncQuestionsBanner({
     <div className="anix-async-q-wrap" role="region" aria-label={t('ask_async.region_label')}>
       {pendingQuestions.map((q) => {
         const busy = busyId === q.id;
+        const canApprove = q.can_approve !== false;
         const val = drafts[q.id] ?? '';
         return (
           <div key={q.id} className="anix-async-q-card">
@@ -92,62 +93,73 @@ export function AsyncQuestionsBanner({
                 <span>{q.title}</span>
                 <span className="anix-bots-code-chip">{t('ask_async.badge')}</span>
               </div>
-              <button
-                type="button"
-                className="anix-icon-btn"
-                disabled={busy}
-                title={t('common.cancel')}
-                onClick={() => void submitQuestion(q, 'cancel')}
-              >
-                <X size={13} />
-              </button>
+              {canApprove && (
+                <button
+                  type="button"
+                  className="anix-icon-btn"
+                  disabled={busy}
+                  title={t('common.cancel')}
+                  onClick={() => void submitQuestion(q, 'cancel')}
+                >
+                  <X size={13} />
+                </button>
+              )}
             </div>
             {q.prompt && <div className="anix-async-q-prompt">{q.prompt}</div>}
-            {q.choices && q.choices.length > 0 && (
-              <div className="anix-async-q-choices">
-                {q.choices.map((ch) => (
-                  <button
-                    key={ch}
-                    type="button"
-                    className="anix-btn sm"
-                    disabled={busy}
-                    onClick={() => void submitQuestion(q, 'answer', ch)}
-                  >
-                    {ch}
-                  </button>
-                ))}
+            {!canApprove ? (
+              <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
+                {t('bots.approval_restricted')}
               </div>
+            ) : (
+              <>
+                {q.choices && q.choices.length > 0 && (
+                  <div className="anix-async-q-choices">
+                    {q.choices.map((ch) => (
+                      <button
+                        key={ch}
+                        type="button"
+                        className="anix-btn sm"
+                        disabled={busy}
+                        onClick={() => void submitQuestion(q, 'answer', ch)}
+                      >
+                        {ch}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="anix-async-q-input-row">
+                  <input
+                    type="text"
+                    className="anix-input"
+                    placeholder={t('bots.req_answer_ph')}
+                    value={val}
+                    onChange={(e) => setDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey && val.trim()) {
+                        e.preventDefault();
+                        void submitQuestion(q, 'answer');
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="anix-btn primary sm"
+                    disabled={busy || !val.trim()}
+                    onClick={() => void submitQuestion(q, 'answer')}
+                  >
+                    <Send size={12} />
+                    <span>{t('bots.req_send_answer')}</span>
+                  </button>
+                </div>
+              </>
             )}
-            <div className="anix-async-q-input-row">
-              <input
-                type="text"
-                className="anix-input"
-                placeholder={t('bots.req_answer_ph')}
-                value={val}
-                onChange={(e) => setDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && val.trim()) {
-                    e.preventDefault();
-                    void submitQuestion(q, 'answer');
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="anix-btn primary sm"
-                disabled={busy || !val.trim()}
-                onClick={() => void submitQuestion(q, 'answer')}
-              >
-                <Send size={12} />
-                <span>{t('bots.req_send_answer')}</span>
-              </button>
-            </div>
           </div>
         );
       })}
 
       {pendingBotReqs.map((req) => {
         const busy = busyId === req.id;
+        const canApprove = req.can_approve !== false;
         const isPropose = req.kind === 'propose';
         const val = drafts[req.id] ?? '';
         return (
@@ -167,79 +179,89 @@ export function AsyncQuestionsBanner({
                   {isPropose ? t('bots.req_kind_propose') : t('bots.req_kind_ask')}
                 </span>
               </div>
-              <button
-                type="button"
-                className="anix-icon-btn"
-                disabled={busy}
-                title={t('common.cancel')}
-                onClick={() => void submitBotReq(req, 'cancel')}
-              >
-                <X size={13} />
-              </button>
-            </div>
-            {req.prompt && <div className="anix-async-q-prompt">{req.prompt}</div>}
-            {req.action?.cmd && <pre className="anix-bots-code-pre">{req.action.cmd}</pre>}
-            {req.choices && req.choices.length > 0 && (
-              <div className="anix-async-q-choices">
-                {req.choices.map((ch) => (
-                  <button
-                    key={ch}
-                    type="button"
-                    className="anix-btn sm"
-                    disabled={busy}
-                    onClick={() => void submitBotReq(req, 'answer', ch)}
-                  >
-                    {ch}
-                  </button>
-                ))}
-              </div>
-            )}
-            <div className="anix-async-q-input-row">
-              <input
-                type="text"
-                className="anix-input"
-                placeholder={isPropose ? t('bots.req_note_ph') : t('bots.req_answer_ph')}
-                value={val}
-                onChange={(e) => setDrafts((prev) => ({ ...prev, [req.id]: e.target.value }))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !isPropose && val.trim()) {
-                    e.preventDefault();
-                    void submitBotReq(req, 'answer');
-                  }
-                }}
-              />
-              {isPropose ? (
-                <>
-                  <button
-                    type="button"
-                    className="anix-btn primary sm"
-                    disabled={busy}
-                    onClick={() => void submitBotReq(req, 'approve')}
-                  >
-                    <Check size={12.5} />
-                    <span>{t('bots.req_approve')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="anix-btn sm"
-                    disabled={busy}
-                    onClick={() => void submitBotReq(req, 'reject')}
-                  >
-                    {t('bots.req_reject')}
-                  </button>
-                </>
-              ) : (
+              {canApprove && (
                 <button
                   type="button"
-                  className="anix-btn primary sm"
-                  disabled={busy || !val.trim()}
-                  onClick={() => void submitBotReq(req, 'answer')}
+                  className="anix-icon-btn"
+                  disabled={busy}
+                  title={t('common.cancel')}
+                  onClick={() => void submitBotReq(req, 'cancel')}
                 >
-                  <Send size={12} />
-                  <span>{t('bots.req_send_answer')}</span>
+                  <X size={13} />
                 </button>
               )}
             </div>
+            {req.prompt && <div className="anix-async-q-prompt">{req.prompt}</div>}
+            {req.action?.cmd && <pre className="anix-bots-code-pre">{req.action.cmd}</pre>}
+            {!canApprove ? (
+              <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
+                {t('bots.approval_restricted')}
+              </div>
+            ) : (
+              <>
+                {req.choices && req.choices.length > 0 && (
+                  <div className="anix-async-q-choices">
+                    {req.choices.map((ch) => (
+                      <button
+                        key={ch}
+                        type="button"
+                        className="anix-btn sm"
+                        disabled={busy}
+                        onClick={() => void submitBotReq(req, 'answer', ch)}
+                      >
+                        {ch}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="anix-async-q-input-row">
+                  <input
+                    type="text"
+                    className="anix-input"
+                    placeholder={isPropose ? t('bots.req_note_ph') : t('bots.req_answer_ph')}
+                    value={val}
+                    onChange={(e) => setDrafts((prev) => ({ ...prev, [req.id]: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !isPropose && val.trim()) {
+                        e.preventDefault();
+                        void submitBotReq(req, 'answer');
+                      }
+                    }}
+                  />
+                  {isPropose ? (
+                    <>
+                      <button
+                        type="button"
+                        className="anix-btn primary sm"
+                        disabled={busy}
+                        onClick={() => void submitBotReq(req, 'approve')}
+                      >
+                        <Check size={12.5} />
+                        <span>{t('bots.req_approve')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="anix-btn sm"
+                        disabled={busy}
+                        onClick={() => void submitBotReq(req, 'reject')}
+                      >
+                        {t('bots.req_reject')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="anix-btn primary sm"
+                      disabled={busy || !val.trim()}
+                      onClick={() => void submitBotReq(req, 'answer')}
+                    >
+                      <Send size={12} />
+                      <span>{t('bots.req_send_answer')}</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         );
       })}

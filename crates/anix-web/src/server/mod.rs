@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt, stream};
-use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
+use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async};
 #[cfg(test)]
 use hive_wire::device::NodeCapabilityAction;
 use hive_wire::device::{NodeDescribeSchema, ToolInvokeRequest, ToolInvokeResponse};
@@ -276,50 +276,7 @@ fn check_auth(
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<(), Response> {
-    if state.local_ipc {
-        if let Some(expected) = state.internal_ipc_token.as_deref() {
-            if let Some(auth) = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "))
-                && ct_eq(auth.as_bytes(), expected.as_bytes())
-            {
-                return Ok(());
-            }
-            if let Some(qt) = query_token
-                && ct_eq(qt.as_bytes(), expected.as_bytes())
-            {
-                return Ok(());
-            }
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                [(header::CONTENT_TYPE, "application/json")],
-                r#"{"ok":false,"error":"internal IPC authentication required"}"#,
-            )
-                .into_response());
-        }
-        return Ok(());
-    }
-    if !state.auth_required {
-        return Ok(());
-    }
-    // Primary and only human browser auth: `HttpOnly; SameSite=Strict` session cookie.
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
-        && state.web_auth.verify_cookie_header(cookie_hdr).is_some()
-    {
-        return Ok(());
-    }
-    let body = serde_json::json!({
-        "ok": false,
-        "error": "authentication required",
-        "auth_mode": "pairing",
-    });
-    Err((
-        StatusCode::UNAUTHORIZED,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_vec(&body).unwrap_or_default(),
-    )
-        .into_response())
+    authz::resolve_principal(state, headers, query_token).map(|_| ())
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -339,6 +296,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/{*path}", get(serve_asset))
         .route("/auth/redeem", get(auth_redeem_one_time))
         .route("/api/auth/status", get(api_auth_status))
+        .route("/api/auth/p/{id}/{*rest}", any(api_auth_plugin_dispatch))
         .route("/api/auth/pair/start", post(api_auth_pair_start))
         .route("/api/auth/pair/poll", get(api_auth_pair_poll))
         .route("/api/auth/logout", post(api_auth_logout))
@@ -603,6 +561,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/media/{id}", get(api_get_media))
         .route("/ws", get(ws_handler))
         .fallback(get(serve_spa_fallback))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            forward_auth_middleware,
+        ))
         .with_state(state);
 
     let router = match mesh_router {
@@ -718,6 +680,8 @@ mod assets;
 mod attention;
 mod async_questions;
 mod auth;
+mod auth_providers;
+mod authz;
 mod bots;
 mod cluster_events;
 mod config;
@@ -744,6 +708,8 @@ pub(crate) use assets::*;
 use async_questions::*;
 use attention::*;
 use auth::*;
+use auth_providers::*;
+use authz::*;
 use bots::*;
 pub use cluster_events::ClusterEventHub;
 use cluster_events::*;

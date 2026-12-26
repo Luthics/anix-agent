@@ -28,6 +28,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use workbench_core::bots::{BotEnvelope, BotEventKind, BotEventTrust, BotStore, validate_bot_id};
 
+use super::authz::{require_admin, resolve_principal};
 use super::{AppState, TokenQuery, check_auth, json_err, verified_audit_caller};
 
 /// Result of dispatching any centralized trigger entry to its configured target.
@@ -762,7 +763,11 @@ pub(super) async fn api_run_trigger_now(
     Path(raw_name): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "run triggers manually") {
         return resp;
     }
     let (_, is_remote) = verified_audit_caller(&state, &headers);
@@ -867,7 +872,11 @@ pub(super) async fn api_put_trigger(
     Query(q): Query<TokenQuery>,
     Json(req): Json<UpsertTriggerRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "configure triggers") {
         return resp;
     }
     let (_, is_remote) = verified_audit_caller(&state, &headers);
@@ -1192,7 +1201,11 @@ pub(super) async fn api_toggle_trigger(
     Query(q): Query<TokenQuery>,
     Json(req): Json<ToggleTriggerRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "toggle triggers") {
         return resp;
     }
     let (_, is_remote) = verified_audit_caller(&state, &headers);
@@ -1236,7 +1249,11 @@ pub(super) async fn api_delete_trigger(
     Path(raw_name): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "delete triggers") {
         return resp;
     }
     let (_, is_remote) = verified_audit_caller(&state, &headers);

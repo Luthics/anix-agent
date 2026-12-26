@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Copy, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Check, Copy, ExternalLink, KeyRound, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import {
   fetchAuthStatus,
   pollDevicePairing,
@@ -7,6 +7,8 @@ import {
   type PairingChallengeDto,
 } from '../api';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { useI18n } from '../lib/i18n';
+import type { AuthProviderDescriptorDto } from '../types';
 
 const PAIRING_STORAGE_KEY = 'anix.pairing.challenge';
 
@@ -56,27 +58,24 @@ interface AuthTokenModalProps {
 }
 
 export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
+  const { t } = useI18n();
   const [challenge, setChallenge] = useState<PairingChallengeDto | null>(null);
+  const [providers, setProviders] = useState<AuthProviderDescriptorDto[]>([]);
+  const [pairingEnabled, setPairingEnabled] = useState(true);
+  const [showPairing, setShowPairing] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const onPairedRef = useRef(onPaired);
   onPairedRef.current = onPaired;
 
-  const beginPairing = useCallback(async (forceNew = false) => {
+  const startOrResumePairing = useCallback(async (forceNew = false) => {
     setPairError(null);
     if (forceNew) {
       saveStoredChallenge(null);
       setChallenge(null);
     }
     try {
-      const st = await fetchAuthStatus();
-      if (st.authenticated) {
-        saveStoredChallenge(null);
-        onPairedRef.current();
-        return;
-      }
-
       if (!forceNew) {
         const stored = readStoredChallenge();
         if (stored) {
@@ -93,14 +92,38 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
           saveStoredChallenge(null);
         }
       }
-
       const ch = await startDevicePairing();
       saveStoredChallenge(ch);
       setChallenge(ch);
     } catch {
-      setPairError('Could not start device pairing — check that the Anix host is reachable.');
+      setPairError(t('auth.pairing_failed'));
     }
-  }, []);
+  }, [t]);
+
+  const beginPairing = useCallback(async (forceNew = false) => {
+    setPairError(null);
+    try {
+      const st = await fetchAuthStatus();
+      if (st.authenticated) {
+        saveStoredChallenge(null);
+        onPairedRef.current();
+        return;
+      }
+      const list = st.providers ?? [];
+      setProviders(list);
+      const canPair = st.pairing_enabled !== false;
+      setPairingEnabled(canPair);
+      const hasRedirectSso = list.some((p) => p.kind === 'redirect' && p.login_url);
+      if (canPair && (!hasRedirectSso || forceNew)) {
+        setShowPairing(true);
+        await startOrResumePairing(forceNew);
+      } else {
+        setShowPairing(false);
+      }
+    } catch {
+      setPairError(t('auth.pairing_failed'));
+    }
+  }, [startOrResumePairing, t]);
 
   useEffect(() => {
     if (!open) return;
@@ -132,7 +155,10 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
 
   if (!open) return null;
 
+  const redirectProviders = providers.filter((p) => p.kind === 'redirect' && p.login_url);
+  const hasProxyProvider = providers.some((p) => p.kind === 'proxy');
   const approveCmd = challenge ? `anix-agent web approve ${challenge.code}` : '';
+  const nextPath = `${window.location.pathname}${window.location.search}` || '/';
 
   const handleCopyCmd = () => {
     if (!approveCmd) return;
@@ -148,29 +174,96 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
       className="anix-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Pair browser with Anix host"
+      aria-label={t('auth.sign_in_title')}
     >
       <div className="anix-modal" style={{ maxWidth: 440 }}>
         <div className="anix-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={16} />
-            <span style={{ fontWeight: 600, fontSize: 14.5 }}>Pair This Browser</span>
+            <span style={{ fontWeight: 600, fontSize: 14.5 }}>
+              {redirectProviders.length > 0 ? t('auth.sign_in_title') : t('auth.pair_title')}
+            </span>
           </div>
         </div>
 
         <div className="anix-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <p
-            style={{
-              margin: 0,
-              fontSize: 13,
-              color: 'var(--anix-alias-label-secondary)',
-              lineHeight: 1.5,
-            }}
-          >
-            Approve this browser in your host terminal to receive a revocable{' '}
-            <code style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 12 }}>HttpOnly</code>{' '}
-            session cookie (zero tokens in URLs).
-          </p>
+          {redirectProviders.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <p
+                style={{
+                  margin: 0,
+                  fontSize: 13,
+                  color: 'var(--anix-alias-label-secondary)',
+                  lineHeight: 1.5,
+                }}
+              >
+                {t('auth.sign_in_desc')}
+              </p>
+              {redirectProviders.map((prov) => {
+                const sep = prov.login_url!.includes('?') ? '&' : '?';
+                const href = `${prov.login_url}${sep}next=${encodeURIComponent(nextPath)}`;
+                return (
+                  <a
+                    key={prov.id}
+                    href={href}
+                    className="anix-btn primary"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      height: 38,
+                      textDecoration: 'none',
+                    }}
+                  >
+                    <KeyRound size={14} />
+                    <span>{prov.label || prov.id}</span>
+                    <ExternalLink size={12.5} style={{ opacity: 0.75 }} />
+                  </a>
+                );
+              })}
+            </div>
+          )}
+
+          {hasProxyProvider && redirectProviders.length === 0 && !pairingEnabled && (
+            <p
+              style={{
+                margin: 0,
+                fontSize: 13,
+                color: 'var(--anix-alias-label-secondary)',
+                lineHeight: 1.5,
+              }}
+            >
+              {t('auth.proxy_required')}
+            </p>
+          )}
+
+          {pairingEnabled && redirectProviders.length > 0 && !showPairing && (
+            <button
+              type="button"
+              className="anix-btn subtle"
+              style={{ alignSelf: 'center', fontSize: 12 }}
+              onClick={() => {
+                setShowPairing(true);
+                void startOrResumePairing(false);
+              }}
+            >
+              {t('auth.or_pairing')}
+            </button>
+          )}
+
+          {pairingEnabled && showPairing && (
+            <p
+              style={{
+                margin: 0,
+                fontSize: 13,
+                color: 'var(--anix-alias-label-secondary)',
+                lineHeight: 1.5,
+              }}
+            >
+              {t('auth.pair_desc')}
+            </p>
+          )}
 
           {challenge && challenge.status === 'pending' && (
             <>

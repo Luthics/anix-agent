@@ -20,13 +20,18 @@ use serde::Deserialize;
 use workbench_core::bots::{
     BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotRequest,
     BotRequestAction, BotRequestKind, BotRequestResolution, BotRequestStatus, BotSessionMode,
-    BotSkillSpec, BotSpec, BotStore, format_bot_event_prompt, validate_bot_id,
+    BotSkillSpec, BotSpec, BotStore, format_bot_event_prompt, normalize_principal_rules,
+    validate_bot_id,
 };
 use workbench_host::engine::PromptSubmission;
 use workbench_proto::{
     ApprovalPolicy, CreateSessionRequest, PromptDelivery, PromptOrigin, now_rfc3339, now_unix_secs,
 };
 
+use super::authz::{
+    authoritative_resolved_by, can_access_bot_session, can_approve_bot, can_view_bot,
+    require_admin, resolve_principal,
+};
 use super::triggers::format_unified_trigger_redacted;
 use super::{AppState, TokenQuery, check_auth, json_err};
 
@@ -119,6 +124,7 @@ fn compute_bot_runtime_state(
     bot: &BotSpec,
     bot_store: &BotStore,
     triggers_cfg: &anix_workflow::config::WorkflowsConfig,
+    principal: &hive_auth::Principal,
 ) -> serde_json::Value {
     let (alive, busy) = bot
         .session_id
@@ -156,7 +162,17 @@ fn compute_bot_runtime_state(
         "scheduled_timers": scheduled_timers,
         "trigger_count": trigger_count,
         "memory_bytes": memory_bytes,
+        "can_approve": can_approve_bot(principal, bot),
+        "can_manage": principal.is_admin(),
     })
+}
+
+fn annotate_bot_request_json(req: &BotRequest, can_approve: bool) -> serde_json::Value {
+    let mut val = serde_json::to_value(req).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("can_approve".to_owned(), serde_json::json!(can_approve));
+    }
+    val
 }
 
 fn ensure_or_create_bot_session(
@@ -348,21 +364,23 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
     }
 }
 
-/// List all Always-On bots with live runtime status (`GET /api/bots`).
+/// List visible Always-On bots with live runtime status (`GET /api/bots`).
 pub(super) async fn api_list_bots(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     let items: Vec<serde_json::Value> = store
         .list()
         .iter()
-        .map(|b| compute_bot_runtime_state(&state, b, &store, &cfg))
+        .filter(|b| can_view_bot(&principal, b))
+        .map(|b| compute_bot_runtime_state(&state, b, &store, &cfg, &principal))
         .collect();
     Json(serde_json::json!({ "bots": items })).into_response()
 }
@@ -459,6 +477,10 @@ pub(super) struct CreateBotRequest {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    approvers: Vec<String>,
+    #[serde(default)]
+    allowed_members: Vec<String>,
+    #[serde(default)]
     binding: Option<BotBindingPatch>,
     #[serde(default)]
     inbound_filters: Vec<String>,
@@ -475,7 +497,11 @@ pub(super) async fn api_create_bot(
     Query(q): Query<TokenQuery>,
     Json(req): Json<CreateBotRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "create bots") {
         return resp;
     }
     let clean_id = match validate_bot_id(&req.id) {
@@ -513,6 +539,8 @@ pub(super) async fn api_create_bot(
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
         .collect();
+    spec.approvers = normalize_principal_rules(req.approvers);
+    spec.allowed_members = normalize_principal_rules(req.allowed_members);
     spec.inbound_filters = req.inbound_filters;
     spec.outbound_filters = req.outbound_filters;
     if let Some(patch) = req.binding
@@ -530,7 +558,7 @@ pub(super) async fn api_create_bot(
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     (
         StatusCode::CREATED,
-        Json(compute_bot_runtime_state(&state, &spec, &store, &cfg)),
+        Json(compute_bot_runtime_state(&state, &spec, &store, &cfg, &principal)),
     )
         .into_response()
 }
@@ -542,13 +570,14 @@ pub(super) async fn api_get_bot(
     Path(raw_id): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
-        Ok(b) => b,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     let triggers: Vec<serde_json::Value> = cfg
@@ -558,11 +587,20 @@ pub(super) async fn api_get_bot(
         .map(|(name, e)| format_unified_trigger_redacted(name, e))
         .collect();
     let timers = store.list_timers(&bot.id);
-    let requests = store.list_requests(&bot.id, false);
-    let memory = store.read_memory(&bot.id);
+    let approver = can_approve_bot(&principal, &bot);
+    let requests: Vec<serde_json::Value> = store
+        .list_requests(&bot.id, false)
+        .iter()
+        .map(|r| annotate_bot_request_json(r, approver))
+        .collect();
+    let memory = if can_access_bot_session(&principal, &bot) {
+        store.read_memory(&bot.id)
+    } else {
+        String::new()
+    };
     let node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
     let agent_card = bot.to_a2a_agent_card(None, node_id);
-    let mut summary = compute_bot_runtime_state(&state, &bot, &store, &cfg);
+    let mut summary = compute_bot_runtime_state(&state, &bot, &store, &cfg, &principal);
     if let Some(obj) = summary.as_object_mut() {
         obj.insert("memory".to_owned(), serde_json::json!(memory));
         obj.insert("timers".to_owned(), serde_json::json!(timers));
@@ -590,6 +628,10 @@ pub(super) struct UpdateBotRequest {
     #[serde(default)]
     tags: Option<Vec<String>>,
     #[serde(default)]
+    approvers: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_members: Option<Vec<String>>,
+    #[serde(default)]
     binding: Option<BotBindingPatch>,
     #[serde(default)]
     inbound_filters: Option<Vec<String>>,
@@ -605,7 +647,11 @@ pub(super) async fn api_update_bot(
     Query(q): Query<TokenQuery>,
     Json(req): Json<UpdateBotRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "update bots") {
         return resp;
     }
     let store = BotStore::open_default();
@@ -645,6 +691,12 @@ pub(super) async fn api_update_bot(
             .filter(|t| !t.is_empty())
             .collect();
     }
+    if let Some(approvers) = req.approvers {
+        spec.approvers = normalize_principal_rules(approvers);
+    }
+    if let Some(allowed_members) = req.allowed_members {
+        spec.allowed_members = normalize_principal_rules(allowed_members);
+    }
     if let Some(in_f) = req.inbound_filters {
         spec.inbound_filters = in_f;
     }
@@ -660,7 +712,7 @@ pub(super) async fn api_update_bot(
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
-    Json(compute_bot_runtime_state(&state, &spec, &store, &cfg)).into_response()
+    Json(compute_bot_runtime_state(&state, &spec, &store, &cfg, &principal)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -678,7 +730,11 @@ pub(super) async fn api_delete_bot(
     Path(raw_id): Path<String>,
     Query(q): Query<DeleteBotQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "delete bots") {
         return resp;
     }
     let clean_id = match validate_bot_id(&raw_id) {
@@ -713,13 +769,14 @@ pub(super) async fn api_get_bot_card(
     Path(raw_id): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
-        Ok(b) => b,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     let node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
     Json(bot.to_a2a_agent_card(None, node_id)).into_response()
@@ -738,7 +795,11 @@ pub(super) async fn api_put_bot_memory(
     Query(q): Query<TokenQuery>,
     Json(req): Json<UpdateBotMemoryRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "edit bot memory") {
         return resp;
     }
     let store = BotStore::open_default();
@@ -782,13 +843,14 @@ pub(super) async fn api_ensure_bot_session(
     Path(raw_id): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let mut bot = match store.load(&raw_id) {
-        Ok(b) => b,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     let state_clone = state.clone();
     let store_clone = store.clone();
@@ -817,13 +879,14 @@ pub(super) async fn api_wake_bot(
     Query(q): Query<TokenQuery>,
     Json(req): Json<WakeBotRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
-        Ok(b) => b,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     if req.prompt.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "prompt must not be empty");
@@ -898,13 +961,14 @@ pub(super) async fn api_list_bot_timers(
     Path(raw_id): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
-        Ok(b) => b,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     Json(serde_json::json!({
         "bot_id": bot.id,
@@ -920,7 +984,11 @@ pub(super) async fn api_cancel_bot_timer(
     Path((raw_id, timer_id)): Path<(String, String)>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "cancel bot timers") {
         return resp;
     }
     let store = BotStore::open_default();
@@ -1026,26 +1094,37 @@ pub(super) struct ListBotRequestsQuery {
     pending_only: Option<bool>,
 }
 
-/// List asynchronous requests across all bots on this node (`GET /api/bot-requests`).
+/// List asynchronous requests across all visible bots on this node (`GET /api/bot-requests`).
 pub(super) async fn api_list_all_bot_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<ListBotRequestsQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let pending_only = q.pending_only.unwrap_or(true);
     let store = BotStore::open_default();
-    let mut all = Vec::new();
+    let mut pairs: Vec<(BotRequest, bool)> = Vec::new();
     for bot in store.list() {
-        all.extend(store.list_requests(&bot.id, pending_only));
+        if !can_view_bot(&principal, &bot) {
+            continue;
+        }
+        let approver = can_approve_bot(&principal, &bot);
+        for req in store.list_requests(&bot.id, pending_only) {
+            pairs.push((req, approver));
+        }
     }
-    all.sort_by(|a, b| {
+    pairs.sort_by(|(a, _), (b, _)| {
         b.created_at_unix
             .cmp(&a.created_at_unix)
             .then_with(|| b.id.cmp(&a.id))
     });
+    let all: Vec<serde_json::Value> = pairs
+        .iter()
+        .map(|(req, ok)| annotate_bot_request_json(req, *ok))
+        .collect();
     Json(serde_json::json!({ "requests": all })).into_response()
 }
 
@@ -1056,18 +1135,26 @@ pub(super) async fn api_list_bot_requests(
     Path(raw_id): Path<String>,
     Query(q): Query<ListBotRequestsQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
-        Ok(b) => b,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     let pending_only = q.pending_only.unwrap_or(false);
+    let approver = can_approve_bot(&principal, &bot);
+    let requests: Vec<serde_json::Value> = store
+        .list_requests(&bot.id, pending_only)
+        .iter()
+        .map(|r| annotate_bot_request_json(r, approver))
+        .collect();
     Json(serde_json::json!({
         "bot_id": bot.id,
-        "requests": store.list_requests(&bot.id, pending_only),
+        "can_approve": approver,
+        "requests": requests,
     }))
     .into_response()
 }
@@ -1238,13 +1325,14 @@ pub(super) async fn api_respond_bot_request(
     Query(q): Query<TokenQuery>,
     Json(body): Json<RespondBotRequestBody>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
-        Ok(b) => b,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     let existing = match store.load_request(&bot.id, &raw_req_id) {
         Ok(r) => r,
@@ -1254,6 +1342,16 @@ pub(super) async fn api_respond_bot_request(
         return json_err(
             StatusCode::FORBIDDEN,
             "this bot request is `human_only` and may not be resolved by an agent caller",
+        );
+    }
+    if !can_approve_bot(&principal, &bot) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            format!(
+                "principal `{}` is not authorized to resolve requests for bot `{}`",
+                principal.canonical_id(),
+                bot.id
+            ),
         );
     }
 
@@ -1322,13 +1420,7 @@ pub(super) async fn api_respond_bot_request(
         }
     }
 
-    let resolved_by = body
-        .resolved_by
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("human:webui")
-        .to_owned();
+    let resolved_by = authoritative_resolved_by(&principal, body.resolved_by.as_deref());
     let answer = body
         .answer
         .as_deref()

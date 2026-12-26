@@ -9,11 +9,17 @@
 pub mod acl;
 pub mod cert;
 pub mod crypto;
+pub mod principal;
 pub mod relay_e2e;
 pub mod transport;
 pub mod web_auth;
 
 pub use acl::{AclDecision, AclEngine, AclRule, Action, NodeTarget, VerifiedCaller};
+pub use principal::{
+    DEFAULT_PROXY_MAX_SKEW_SECS, HEADER_PROXY_PRINCIPAL, HEADER_PROXY_PRINCIPAL_SIG,
+    MAX_PRINCIPAL_CLAIM_BYTES, Principal, ProxyPrincipalClaim, TRUST_DOMAIN_FEDERATED,
+    TRUST_DOMAIN_LOCAL, hmac_sha256, sign_proxy_principal, verify_proxy_principal,
+};
 pub use cert::{
     AdminAuthority, AdminLedger, AdminMember, CertVerifier, CrlPayload, EnrollOutcome,
     EnrollRequest, EnrollResponse, EnrolledBundle, EnrollmentTicket, IdentityStore,

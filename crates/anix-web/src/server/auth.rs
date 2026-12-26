@@ -33,12 +33,10 @@ pub(super) fn is_https_request(headers: &HeaderMap) -> bool {
 }
 
 pub(super) async fn api_auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let cookie_ok = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|c| state.web_auth.verify_cookie_header(c))
-        .is_some();
-    let authenticated = !state.auth_required || cookie_ok;
+    let cfg = load_host_auth_config_for_state(&state);
+    let providers = list_active_auth_providers(&state, &cfg);
+    let resolved = resolve_principal(&state, &headers, None).ok();
+    let authenticated = resolved.is_some();
     (
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -46,9 +44,11 @@ pub(super) async fn api_auth_status(State(state): State<AppState>, headers: Head
         ],
         serde_json::to_vec(&serde_json::json!({
             "ok": true,
-            "auth_required": state.auth_required,
+            "auth_required": state.auth_required || cfg.enforces_strict_auth(),
             "authenticated": authenticated,
-            "pairing_enabled": true,
+            "principal": resolved,
+            "pairing_enabled": cfg.local_pairing,
+            "providers": providers,
             "ui_build": embedded_ui_build_id(),
         }))
         .unwrap_or_default(),
@@ -60,6 +60,13 @@ pub(super) async fn api_auth_pair_start(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
+    let cfg = load_host_auth_config_for_state(&state);
+    if !cfg.local_pairing {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "local browser pairing is disabled on this host",
+        );
+    }
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -252,122 +259,5 @@ pub(super) async fn api_auth_revoke_session(
             })),
         )
             .into_response(),
-    }
-}
-
-/// True when the incoming HTTP/WS request originated from an authenticated human WebUI surface
-/// (`!state.local_ipc` standalone WebUI, `proxy.rs` stamping `x-anix-ingress: human`, or an
-/// authenticated cluster `Admin` forwarding a remote WebUI session).
-pub(super) fn is_trusted_human_ingress(state: &AppState, headers: &HeaderMap) -> bool {
-    if !state.local_ipc {
-        return true;
-    }
-    headers
-        .get("x-anix-ingress")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("human"))
-}
-
-/// Derive an authoritative [`workbench_proto::PromptOrigin`] for `POST /api/sessions/{id}/send`.
-///
-/// Never allows untrusted callers (MCP, CLI, remote non-human peers, or requests with explicit
-/// `from_session` / `hop > 0`) to claim `Human` provenance, and binds remote `node_id` strictly to
-/// the cryptographically verified Hive caller rather than self-reported `from_session` prefixes.
-pub(super) fn resolve_send_prompt_origin(
-    state: &AppState,
-    headers: &HeaderMap,
-    from_session: Option<&str>,
-    hop: u8,
-    intent: Option<workbench_proto::AgentMessageIntent>,
-    message_id: Option<String>,
-    in_reply_to: Option<String>,
-) -> workbench_proto::PromptOrigin {
-    let (verified_caller, is_remote) = verified_audit_caller(state, headers);
-    let clean_from = from_session.map(str::trim).filter(|s| !s.is_empty());
-    if clean_from.is_none()
-        && hop == 0
-        && intent.is_none()
-        && in_reply_to.is_none()
-        && is_trusted_human_ingress(state, headers)
-    {
-        return workbench_proto::PromptOrigin::Human;
-    }
-    let (node_id, session_id) = if is_remote {
-        let bare_sid = clean_from.map(|raw| {
-            raw.rsplit_once(':')
-                .map(|(_, sid)| sid.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(raw)
-                .to_owned()
-        });
-        (Some(verified_caller), bare_sid)
-    } else {
-        match clean_from {
-            Some(raw) => match raw.split_once(':') {
-                Some((n, sid)) if !n.trim().is_empty() && !sid.trim().is_empty() => {
-                    (Some(n.trim().to_owned()), Some(sid.trim().to_owned()))
-                }
-                _ => (None, Some(raw.to_owned())),
-            },
-            None => (None, None),
-        }
-    };
-    workbench_proto::PromptOrigin::Agent {
-        node_id,
-        session_id,
-        hop: hop.saturating_add(1),
-        intent,
-        message_id,
-        in_reply_to,
-    }
-}
-
-/// Returns `true` only when the HTTP caller matches the target delegated child's true owning
-/// parent session so third-party peer `send`/`wait` calls cannot suppress the real parent's
-/// automatic wakeup or mark its completion as consumed.
-pub(super) fn is_true_parent_owner(
-    state: &AppState,
-    headers: &HeaderMap,
-    from_session: Option<&str>,
-    parent_node: Option<&str>,
-    parent_session_id: Option<&str>,
-) -> bool {
-    let Some(expected_parent_sid) = parent_session_id.map(str::trim).filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    let (verified_caller, is_remote) = verified_audit_caller(state, headers);
-    let clean_from = from_session.map(str::trim).filter(|s| !s.is_empty());
-    let local_node = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
-    let expected_remote_node = parent_node
-        .map(str::trim)
-        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local") && local_node != Some(*n));
-
-    if let Some(exp_node) = expected_remote_node {
-        if !is_remote || !verified_caller.eq_ignore_ascii_case(exp_node) {
-            return false;
-        }
-        let caller_sid = clean_from.map(|raw| {
-            raw.rsplit_once(':')
-                .map(|(_, s)| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(raw)
-        });
-        // Remote owning node: match parent session ID when provided; if omitted on a legacy
-        // client from the owning node, preserve existing behavior.
-        caller_sid.is_none_or(|sid| sid == expected_parent_sid)
-    } else {
-        if is_remote {
-            return false;
-        }
-        let Some(raw) = clean_from else {
-            return false;
-        };
-        let caller_sid = raw
-            .rsplit_once(':')
-            .map(|(_, s)| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(raw);
-        caller_sid == expected_parent_sid
     }
 }

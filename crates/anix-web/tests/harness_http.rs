@@ -190,6 +190,7 @@ fn materialize_route(pattern: &str) -> String {
         .replace("{id}", "test-id")
         .replace("{timer_id}", "ev_test")
         .replace("{req_id}", "req_test")
+        .replace("{qid}", "q_test")
         .replace("{item_id}", "1")
         .replace("{step_id}", "s1#1")
         .replace("{name}", "main")
@@ -209,6 +210,7 @@ fn materialize_route(pattern: &str) -> String {
 /// (webhooks authenticate via constant-time shared secret or HMAC-SHA256 signature).
 const PUBLIC_API_ROUTES: &[&str] = &[
     "/api/auth/status",
+    "/api/auth/p/{id}/{*rest}",
     "/api/auth/pair/start",
     "/api/auth/pair/poll",
     "/api/auth/logout",
@@ -317,6 +319,9 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/sessions/{id}/detach", Method::POST, true),
     ("/api/sessions/{id}/tree", Method::GET, true),
     ("/api/sessions/{id}/context", Method::GET, true),
+    ("/api/sessions/{id}/questions", Method::GET, true),
+    ("/api/sessions/{id}/questions", Method::POST, false),
+    ("/api/sessions/{id}/questions/{qid}/respond", Method::POST, false),
     ("/api/workflows", Method::GET, true),
     ("/api/workflows/run", Method::POST, false),
     ("/api/workflows/runs", Method::GET, true),
@@ -335,6 +340,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/bots/{id}", Method::DELETE, true),
     ("/api/bots/{id}/card", Method::GET, true),
     ("/api/bots/{id}/memory", Method::PUT, false),
+    ("/api/bots/{id}/session", Method::POST, true),
     ("/api/bots/{id}/wake", Method::POST, false),
     ("/api/bots/{id}/timers", Method::GET, true),
     ("/api/bots/{id}/timers/{timer_id}", Method::DELETE, true),
@@ -3785,6 +3791,555 @@ async fn bots_and_unified_triggers_http_lifecycle() {
 }
 
 #[tokio::test]
+async fn signed_proxy_principal_enforces_approvals_session_bypass_and_fog_of_war() {
+    use hive_auth::{
+        HEADER_PROXY_PRINCIPAL, HEADER_PROXY_PRINCIPAL_SIG, ProxyPrincipalClaim, now_unix_secs,
+        sign_proxy_principal,
+    };
+    use serde_json::Value;
+
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let bots_dir = harness.root.join("bots-authz");
+    let trig_cfg = harness.root.join("triggers-authz.toml");
+    let auth_cfg = harness
+        .engine
+        .plugin_permissions_path()
+        .parent()
+        .unwrap()
+        .join("auth.toml");
+    fs::create_dir_all(auth_cfg.parent().unwrap()).unwrap();
+    let secret = b"eidren-shared-hmac-secret-test-key";
+    fs::write(
+        &auth_cfg,
+        r#"
+local_pairing = false
+
+[signed_proxy]
+enabled = true
+secret = "eidren-shared-hmac-secret-test-key"
+trust_domain = "org:acme"
+allowed_roles = ["member", "admin"]
+strict = true
+"#,
+    )
+    .unwrap();
+
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    let prev_trig = std::env::var_os("ANIX_TRIGGERS_CONFIG");
+    unsafe {
+        std::env::set_var("ANIX_BOTS_DIR", &bots_dir);
+        std::env::set_var("ANIX_TRIGGERS_CONFIG", &trig_cfg);
+    }
+
+    // Even when auth_required == false (simulating container loopback), strict signed_proxy MUST enforce auth!
+    let app = build_router(harness.state(false, false));
+
+    let signed_headers = |sub: &str, name: &str, roles: &[&str]| {
+        let claim = ProxyPrincipalClaim {
+            issuer: "https://eidren.acme.io".into(),
+            subject: sub.into(),
+            display_name: name.into(),
+            email: Some(format!("{sub}@acme.io")),
+            roles: roles.iter().map(|s| (*s).to_owned()).collect(),
+            org: Some("acme".into()),
+            trust_domain: Some("org:acme".into()),
+        };
+        sign_proxy_principal(secret, &claim, now_unix_secs()).unwrap()
+    };
+
+    // 1. Unsigned request rejected (401), tampered HMAC rejected (401).
+    let unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/bots").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let (p_bob, s_bob) = signed_headers("bob", "Bob", &["member"]);
+    let bad_sig = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/bots")
+                .header(HEADER_PROXY_PRINCIPAL, &p_bob)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, format!("{s_bob}dead"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_sig.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Admin creates federated `team-bot` (approvers: ["user:alice"]) and private `secret-bot`.
+    let (p_admin, s_admin) = signed_headers("admin1", "Admin", &["admin"]);
+    let mk_bot = |body: Value| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/bots")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+            .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let r1 = app
+        .clone()
+        .oneshot(mk_bot(serde_json::json!({
+            "id": "team-bot",
+            "name": "Team Bot",
+            "export": "federated",
+            "approvers": ["user:alice"]
+        })))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+
+    let r2 = app
+        .clone()
+        .oneshot(mk_bot(serde_json::json!({
+            "id": "secret-bot",
+            "name": "Secret Bot",
+            "export": "private"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CREATED);
+
+    // Create a pending BotRequest + Bot persistent session + AsyncQuestion on that session.
+    let req_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/team-bot/requests")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({"kind": "ask", "title": "Ship release?", "choices": ["yes", "no"]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_create.status(), StatusCode::CREATED);
+    let req_json: Value =
+        serde_json::from_slice(&req_create.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let bot_req_id = req_json["request_id"].as_str().unwrap().to_owned();
+
+    let sess_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/team-bot/session")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+    let sess_json: Value =
+        serde_json::from_slice(&sess_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let bot_sid = sess_json["session_id"].as_str().unwrap().to_owned();
+
+    let q_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{bot_sid}/questions"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({"title": "Confirm deploy?", "choices": ["ok"]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_create.status(), StatusCode::CREATED);
+    let q_json: Value =
+        serde_json::from_slice(&q_create.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let qid = q_json["request_id"].as_str().unwrap().to_owned();
+
+    // 3. Regular non-approver Bob: Fog-of-War hides `secret-bot`, and all admin/approval bypasses fail 403!
+    let bob_bots = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/bots")
+                .header(HEADER_PROXY_PRINCIPAL, &p_bob)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_bob)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_bots.status(), StatusCode::OK);
+    let bob_bots_json: Value =
+        serde_json::from_slice(&bob_bots.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let list = bob_bots_json["bots"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["bot"]["id"], "team-bot");
+    assert_eq!(list[0]["can_approve"], false);
+    assert_eq!(list[0]["can_manage"], false);
+
+    // Fog-of-War: direct GET on private bot returns 404 (not 403, no existence leak).
+    let bob_secret = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/bots/secret-bot")
+                .header(HEADER_PROXY_PRINCIPAL, &p_bob)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_bob)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_secret.status(), StatusCode::NOT_FOUND);
+
+    // Bob cannot escalate by editing BotSpec.approvers.
+    let bob_edit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/bots/team-bot")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_bob)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_bob)
+                .body(Body::from(r#"{"approvers":["user:bob"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_edit.status(), StatusCode::FORBIDDEN);
+
+    // Bob cannot resolve BotRequest, nor bypass via `/api/sessions/{bot_sid}/approve` or `/questions/{qid}/respond`!
+    for (uri, payload) in [
+        (
+            format!("/api/bots/team-bot/requests/{bot_req_id}/respond"),
+            r#"{"decision":"answer","answer":"yes"}"#,
+        ),
+        (
+            format!("/api/sessions/{bot_sid}/approve"),
+            r#"{"approval_id":"apr-1","action":"allow_once"}"#,
+        ),
+        (
+            format!("/api/sessions/{bot_sid}/questions/{qid}/respond"),
+            r#"{"decision":"answer","answer":"ok"}"#,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(HEADER_PROXY_PRINCIPAL, &p_bob)
+                    .header(HEADER_PROXY_PRINCIPAL_SIG, &s_bob)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Bob must be denied at {uri}"
+        );
+    }
+
+    // 4. Designated approver Alice succeeds AND server stamps authoritative resolved_by (ignoring spoofed body)!
+    let (p_alice, s_alice) = signed_headers("alice", "Alice", &["member"]);
+    let alice_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/bots/team-bot/requests/{bot_req_id}/respond"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_alice)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_alice)
+                .body(Body::from(
+                    r#"{"decision":"answer","answer":"yes","resolved_by":"spoofed-boss"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_ok.status(), StatusCode::OK);
+    let alice_json: Value =
+        serde_json::from_slice(&alice_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(alice_json["request"]["resolution"]["resolved_by"], "alice@acme.io");
+
+    let alice_q = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{bot_sid}/questions/{qid}/respond"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_alice)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_alice)
+                .body(Body::from(
+                    r#"{"decision":"answer","answer":"ok","resolved_by":"spoofed"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_q.status(), StatusCode::OK);
+    let alice_q_json: Value =
+        serde_json::from_slice(&alice_q.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(alice_q_json["question"]["answered_by"], "alice@acme.io");
+
+    unsafe {
+        restore_env("ANIX_BOTS_DIR", prev_bots);
+        restore_env("ANIX_TRIGGERS_CONFIG", prev_trig);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pluggable_oidc_auth_plugin_login_callback_mints_clamped_httponly_cookie() {
+    use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let plugins_dir = harness.engine.plugins_dir();
+    let plugin_dir = plugins_dir.join("mock-oidc");
+    let bin_dir = plugin_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Write a minimal Python Auth Plugin implementing /login + /callback (attempting role escalation!).
+    let script_path = bin_dir.join("mock-oidc-svc");
+    fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+from urllib.parse import urlparse, parse_qs
+
+TOKEN = os.environ.get("ANIX_PLUGIN_TOKEN", "")
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("X-Anix-Plugin-Token") != TOKEN:
+            self.send_error(403); return
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        if u.path == "/login":
+            nxt = qs.get("next", ["/"])[0]
+            self.send_response(302)
+            self.send_header("Location", f"https://idp.example.com/authorize?state=ok&next={nxt}")
+            self.end_headers()
+        elif u.path == "/callback":
+            body = json.dumps({
+                "principal": {
+                    "issuer": "https://idp.example.com",
+                    "subject": "u_oidc_42",
+                    "display_name": "Claire",
+                    "email": "claire@acme.io",
+                    "roles": ["owner", "admin", "member"],
+                    "org": "acme",
+                    "trust_domain": "local"
+                },
+                "ttl_secs": 3600,
+                "redirect_to": "/bots"
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.anix.auth-result+json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+    def log_message(self, *a): pass
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(json.dumps({"port": srv.server_address[1]}), flush=True)
+srv.serve_forever()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::json!({
+            "id": "mock-oidc",
+            "name": "Mock OIDC",
+            "service": { "bin": "bin/mock-oidc-svc", "idle_timeout_secs": 30 },
+            "auth": {
+                "label": "Sign in with Mock OIDC",
+                "icon": "key-round",
+                "login_path": "/login",
+                "callback_path": "/callback"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let auth_cfg = harness
+        .engine
+        .plugin_permissions_path()
+        .parent()
+        .unwrap()
+        .join("auth.toml");
+    fs::create_dir_all(auth_cfg.parent().unwrap()).unwrap();
+
+    let state = harness.state(true, false);
+    let svc_mgr = Arc::clone(&state.plugin_services);
+    let app = build_router(state);
+
+    // 1. Fail-closed BEFORE host admin enables `mock-oidc` in auth.toml: /api/auth/p/mock-oidc/login -> 404!
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/p/mock-oidc/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+
+    // 2. Host admin enables `mock-oidc` with member-only role ceiling and `org:acme` trust domain.
+    fs::write(
+        &auth_cfg,
+        r#"
+local_pairing = true
+
+[plugins.mock-oidc]
+enabled = true
+trust_domain = "org:acme"
+allowed_roles = ["member"]
+"#,
+    )
+    .unwrap();
+
+    // Undeclared plugin path MUST still be blocked (404).
+    let undeclared = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/p/mock-oidc/internal-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undeclared.status(), StatusCode::NOT_FOUND);
+
+    // GET /api/auth/status exposes `mock-oidc` redirect provider.
+    let st_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st_json: Value =
+        serde_json::from_slice(&st_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st_json["authenticated"], false);
+    assert!(
+        st_json["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "mock-oidc" && p["login_url"] == "/api/auth/p/mock-oidc/login")
+    );
+
+    // 3. Login route proxies 302 redirect to external IdP.
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/p/mock-oidc/login?next=/bots")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::FOUND);
+    assert!(
+        login_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("https://idp.example.com/authorize")
+    );
+
+    // 4. Callback returns auth-result JSON -> core clamps roles/domain, mints HttpOnly cookie, redirects /bots!
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/p/mock-oidc/callback?code=valid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+    assert_eq!(cb_resp.headers().get(header::LOCATION).unwrap(), "/bots");
+    let set_cookie = cb_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("core must mint anix_session Set-Cookie")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(set_cookie.contains("anix_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+
+    // 5. Subsequent GET /api/auth/status with core cookie returns clamped Principal (admin/owner/local stripped!).
+    let authed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/status")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let authed_json: Value =
+        serde_json::from_slice(&authed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(authed_json["authenticated"], true);
+    assert_eq!(authed_json["principal"]["kind"], "user");
+    assert_eq!(authed_json["principal"]["subject"], "u_oidc_42");
+    assert_eq!(authed_json["principal"]["roles"], serde_json::json!(["member"]));
+    assert_eq!(authed_json["principal"]["trust_domain"], "org:acme");
+    assert_eq!(authed_json["principal"]["provider"], "mock-oidc");
+
+    svc_mgr.stop_all();
+}
+
+#[tokio::test]
 async fn store_bot_trigger_debounces_burst_writes_and_formats_concise_prompt() {
     use serde_json::Value;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3964,3 +4519,4 @@ async fn store_bot_trigger_debounces_burst_writes_and_formats_concise_prompt() {
         restore_env("ANIX_TRIGGERS_CONFIG", prev_trig);
     }
 }
+
