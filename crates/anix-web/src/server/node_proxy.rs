@@ -16,240 +16,6 @@ pub(super) fn query_token_str(query: Option<&str>) -> Option<&str> {
     None
 }
 
-pub(super) const DIRECT_POOL_IDLE_TTL: Duration = Duration::from_secs(50);
-pub(super) const DIRECT_POOL_MAX_PER_ADDR: usize = 4;
-
-pub(super) type DirectHttpSender = hyper::client::conn::http1::SendRequest<Body>;
-pub(super) type DirectHttpIdleMap = HashMap<String, Vec<(Instant, DirectHttpSender)>>;
-
-pub(super) struct DirectHttpPool {
-    idle: StdMutex<DirectHttpIdleMap>,
-}
-
-impl DirectHttpPool {
-    fn new() -> Self {
-        Self {
-            idle: StdMutex::new(HashMap::new()),
-        }
-    }
-
-    async fn checkout(&self, key: &str) -> Option<hyper::client::conn::http1::SendRequest<Body>> {
-        let now = Instant::now();
-        loop {
-            let candidate = {
-                let mut map = self.idle.lock().ok()?;
-                let list = map.get_mut(key)?;
-                list.retain(|(ts, s)| {
-                    now.saturating_duration_since(*ts) < DIRECT_POOL_IDLE_TTL && !s.is_closed()
-                });
-                let popped = list.pop().map(|(_, s)| s);
-                if list.is_empty() {
-                    map.remove(key);
-                }
-                popped
-            };
-            let mut sender = candidate?;
-            if sender.ready().await.is_ok() && !sender.is_closed() {
-                return Some(sender);
-            }
-        }
-    }
-
-    fn checkin(&self, key: String, sender: hyper::client::conn::http1::SendRequest<Body>) {
-        if sender.is_closed() {
-            return;
-        }
-        if let Ok(mut map) = self.idle.lock() {
-            let now = Instant::now();
-            let list = map.entry(key).or_default();
-            list.retain(|(ts, s)| {
-                now.saturating_duration_since(*ts) < DIRECT_POOL_IDLE_TTL && !s.is_closed()
-            });
-            if list.len() < DIRECT_POOL_MAX_PER_ADDR {
-                list.push((now, sender));
-            }
-        }
-    }
-}
-
-pub(super) fn direct_http_pool() -> &'static Arc<DirectHttpPool> {
-    static POOL: OnceLock<Arc<DirectHttpPool>> = OnceLock::new();
-    POOL.get_or_init(|| Arc::new(DirectHttpPool::new()))
-}
-
-pub(super) struct PooledIncomingBody {
-    inner: hyper::body::Incoming,
-    pool: Arc<DirectHttpPool>,
-    key: String,
-    sender: Option<hyper::client::conn::http1::SendRequest<Body>>,
-    eof: bool,
-}
-
-impl PooledIncomingBody {
-    fn maybe_return(&mut self) {
-        if self.eof
-            && let Some(sender) = self.sender.take()
-        {
-            self.pool.checkin(self.key.clone(), sender);
-        }
-    }
-}
-
-impl Drop for PooledIncomingBody {
-    fn drop(&mut self) {
-        self.maybe_return();
-    }
-}
-
-impl hyper::body::Body for PooledIncomingBody {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let res = Pin::new(&mut self.inner).poll_frame(cx);
-        match &res {
-            Poll::Ready(None) => {
-                self.eof = true;
-                self.maybe_return();
-            }
-            Poll::Ready(Some(Ok(_))) if self.inner.is_end_stream() => {
-                self.eof = true;
-                self.maybe_return();
-            }
-            Poll::Ready(Some(Err(_))) => {
-                self.sender = None;
-            }
-            _ => {}
-        }
-        res
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-pub(super) async fn connect_direct_http_sender(
-    node_id: &str,
-    addr: &str,
-    connect_timeout: Duration,
-    pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
-) -> Result<hyper::client::conn::http1::SendRequest<Body>, (StatusCode, String)> {
-    match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
-        Ok(Ok(tcp)) => {
-            let _ = tcp.set_nodelay(true);
-            if let Some(pq_cfg) = pq_cfg {
-                match tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, &pq_cfg))
-                    .await
-                {
-                    Ok(Ok(pq_stream)) => {
-                        let io = hyper_util::rt::TokioIo::new(pq_stream);
-                        match hyper::client::conn::http1::handshake(io).await {
-                            Ok((s, conn)) => {
-                                tokio::spawn(async move {
-                                    let _ = conn.await;
-                                });
-                                Ok(s)
-                            }
-                            Err(err) => Err((
-                                StatusCode::BAD_GATEWAY,
-                                format!("HTTP handshake with node `{node_id}` failed: {err}"),
-                            )),
-                        }
-                    }
-                    Ok(Err(err)) => Err((
-                        StatusCode::BAD_GATEWAY,
-                        format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
-                    )),
-                    Err(_) => Err((
-                        StatusCode::GATEWAY_TIMEOUT,
-                        format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
-                    )),
-                }
-            } else {
-                let io = hyper_util::rt::TokioIo::new(tcp);
-                match hyper::client::conn::http1::handshake(io).await {
-                    Ok((s, conn)) => {
-                        tokio::spawn(async move {
-                            let _ = conn.await;
-                        });
-                        Ok(s)
-                    }
-                    Err(err) => Err((
-                        StatusCode::BAD_GATEWAY,
-                        format!("handshake with node `{node_id}` failed: {err}"),
-                    )),
-                }
-            }
-        }
-        Ok(Err(err)) => Err((
-            StatusCode::BAD_GATEWAY,
-            format!("cannot connect to node `{node_id}` ({addr}): {err}"),
-        )),
-        Err(_) => Err((
-            StatusCode::GATEWAY_TIMEOUT,
-            format!("timed out connecting to node `{node_id}` ({addr})"),
-        )),
-    }
-}
-
-pub(super) fn build_proxy_upstream_request(
-    method: &hyper::Method,
-    upstream_uri: &Uri,
-    src_headers: &HeaderMap,
-    addr: &str,
-    token: Option<&str>,
-    human_ingress: bool,
-    body: Body,
-) -> Option<hyper::Request<Body>> {
-    let mut out_req = hyper::Request::builder()
-        .method(method.clone())
-        .uri(upstream_uri.clone());
-    if let Some(hdrs) = out_req.headers_mut() {
-        for (name, val) in src_headers {
-            let lower = name.as_str().to_ascii_lowercase();
-            if !is_hop_by_hop_hdr(name)
-                && name != header::HOST
-                && name != header::AUTHORIZATION
-                && lower != "x-hive-token"
-                && lower != "x-anix-verified-caller"
-                && lower != "x-anix-ingress"
-                && lower != "x-anix-acl-plugin-access"
-                && !lower.starts_with("x-anix-plugin-")
-                && lower != "x-anix-caller"
-            {
-                hdrs.append(name.clone(), val.clone());
-            }
-        }
-        if human_ingress {
-            hdrs.insert(
-                HeaderName::from_static("x-anix-ingress"),
-                HeaderValue::from_static("human"),
-            );
-        }
-        if let Ok(hv) = HeaderValue::from_str(addr) {
-            hdrs.insert(header::HOST, hv);
-        }
-        if let Some(tok) = token {
-            if let Ok(hv) = HeaderValue::from_str(tok) {
-                hdrs.insert(HeaderName::from_static("x-hive-token"), hv);
-            }
-            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-                hdrs.insert(header::AUTHORIZATION, hv);
-            }
-        }
-        hdrs.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
-    }
-    out_req.body(body).ok()
-}
-
 pub(super) async fn api_node_http_proxy(
     State(state): State<AppState>,
     Path((node_id, rest)): Path<(String, String)>,
@@ -437,30 +203,7 @@ async fn api_node_http_proxy_inner(
                 };
                 match upstream_resp {
                     Ok(r) => {
-                        let (mut resp_parts, resp_body) = r.into_parts();
-                        let server_wants_close = resp_parts
-                            .headers
-                            .get(header::CONNECTION)
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-                        resp_parts
-                            .headers
-                            .retain(|name, _| !is_hop_by_hop_hdr(name));
-                        if server_wants_close || active_sender.is_closed() {
-                            return Response::from_parts(resp_parts, Body::new(resp_body));
-                        }
-                        if resp_body.is_end_stream() {
-                            pool.checkin(pool_key, active_sender);
-                            return Response::from_parts(resp_parts, Body::new(resp_body));
-                        }
-                        let wrapped = PooledIncomingBody {
-                            inner: resp_body,
-                            pool: Arc::clone(pool),
-                            key: pool_key,
-                            sender: Some(active_sender),
-                            eof: false,
-                        };
-                        return Response::from_parts(resp_parts, Body::new(wrapped));
+                        return wrap_pooled_http_response(r, pool, pool_key, active_sender);
                     }
                     Err(err) => {
                         drop(active_sender);
@@ -785,78 +528,21 @@ pub(super) async fn pump_remote_ws<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio_tungstenite::tungstenite::Message as TungMsg;
-
-    let (mut client_tx, mut client_rx) = client_ws.split();
-    let (mut up_tx, mut up_rx) = upstream_ws.split();
-
-    let c2u = async {
-        while let Some(Ok(msg)) = client_rx.next().await {
-            let mapped = match msg {
-                Message::Text(t) => TungMsg::Text(t.as_str().into()),
-                Message::Binary(b) => TungMsg::Binary(b),
-                Message::Ping(p) => TungMsg::Ping(p),
-                Message::Pong(p) => TungMsg::Pong(p),
-                Message::Close(_) => {
-                    let _ = up_tx.send(TungMsg::Close(None)).await;
-                    break;
-                }
-            };
-            if up_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    let u2c = async {
-        while let Some(Ok(msg)) = up_rx.next().await {
-            let mapped = match msg {
-                TungMsg::Text(t) => encode_ws_outgoing(t.to_string(), client_gz),
-                TungMsg::Binary(b) => Message::Binary(b),
-                TungMsg::Ping(p) => Message::Ping(p),
-                TungMsg::Pong(p) => Message::Pong(p),
-                TungMsg::Close(_) => {
-                    let _ = client_tx.send(Message::Close(None)).await;
-                    break;
-                }
-                TungMsg::Frame(_) => continue,
-            };
-            if client_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = c2u => {}
-        _ = u2c => {}
-    }
+    anix_hive::pump_axum_tungstenite_ws(
+        client_ws,
+        upstream_ws,
+        |_| anix_hive::WsForwardDecision::Forward,
+        move |t| encode_ws_outgoing(t, client_gz),
+        std::future::pending::<()>(),
+    )
+    .await;
 }
 
 fn map_remote_plugin_ws_err(node_id: &str, err: tokio_tungstenite::tungstenite::Error) -> Response {
-    match err {
-        tokio_tungstenite::tungstenite::Error::Http(resp) => {
-            let status = resp.status();
-            let content_type = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let body = resp.into_body().unwrap_or_default();
-            let mut builder = Response::builder().status(status);
-            if let Some(ct) = content_type {
-                builder = builder.header(header::CONTENT_TYPE, ct);
-            }
-            builder
-                .body(Body::from(body))
-                .unwrap_or_else(|_| status.into_response())
-        }
-        other => (
-            StatusCode::BAD_GATEWAY,
-            format!("remote node `{node_id}` plugin websocket handshake failed: {other}"),
-        )
-            .into_response(),
-    }
+    anix_hive::map_tungstenite_http_err(
+        err,
+        &format!("remote node `{node_id}` plugin websocket handshake failed"),
+    )
 }
 
 pub(super) async fn ws_node_plugin_service_proxy_root(

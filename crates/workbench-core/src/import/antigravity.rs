@@ -653,3 +653,116 @@ fn summarize_agy_tool_args(args: Option<&Value>) -> String {
     }
     single_line_truncate(&v.to_string(), 140)
 }
+
+/// Single-pass parser for Antigravity `transcript.jsonl` usage & session telemetry,
+/// shared by `session::inspect_acp_session_telemetry` and `usage_stats`.
+pub(crate) fn parse_agy_transcript_telemetry(
+    path: &Path,
+    conv_id: &str,
+    brain_dir: Option<&Path>,
+) -> Option<super::TranscriptUsageTelemetry> {
+    let file = File::open(path).ok()?;
+    let mut out = super::TranscriptUsageTelemetry {
+        session_id: conv_id.to_owned(),
+        updated_unix: {
+            let m = file_mtime_epoch_and_rfc3339(path).0;
+            if m > 0 {
+                m
+            } else {
+                workbench_proto::now_unix_secs()
+            }
+        },
+        ..Default::default()
+    };
+
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_resp = trimmed.contains("\"PLANNER_RESPONSE\"");
+        let is_user = out.first_user.is_none() && trimmed.contains("\"USER_INPUT\"");
+        if !is_resp && !is_user {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match v.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") if out.first_user.is_none() => {
+                if let Some(c) = v.get("content").and_then(Value::as_str)
+                    && let Some(clean) = super::clean_prompt_title(c)
+                {
+                    out.first_user = Some(clean);
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                out.turn_count = out.turn_count.saturating_add(1);
+                let mut turn_model = "agy".to_owned();
+                if let Some(raw_m) = v.get("model").and_then(Value::as_str)
+                    && !raw_m.trim().is_empty()
+                {
+                    let (base, eff) = split_agy_model_and_effort(raw_m);
+                    turn_model = base.clone();
+                    out.last_model = Some(base);
+                    out.last_effort = eff;
+                }
+                let in_tok = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cache_tok = v
+                    .get("cache_read_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let out_tok = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let step_ctx = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
+                if step_ctx > 0 {
+                    out.last_ctx_tokens = Some(step_ctx);
+                }
+                let ts_str = v.get("created_at").and_then(Value::as_str);
+                if let Some(ts) = ts_str {
+                    out.last_ts = Some(ts.to_owned());
+                }
+                let unix_secs = ts_str
+                    .and_then(parse_rfc3339_epoch)
+                    .unwrap_or(out.updated_unix);
+                if unix_secs > out.updated_unix {
+                    out.updated_unix = unix_secs;
+                }
+                let has_visible_text = v
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| !c.trim().is_empty());
+                if in_tok > 0 || cache_tok > 0 || out_tok > 0 || has_visible_text {
+                    out.turns.push(super::TranscriptTurnUsage {
+                        unix_secs,
+                        model: turn_model,
+                        usage: TokenUsage {
+                            input_tokens: in_tok.saturating_add(cache_tok),
+                            output_tokens: out_tok,
+                            cached_tokens: (cache_tok > 0).then_some(cache_tok),
+                            cache_write_tokens: None,
+                            reasoning_tokens: None,
+                            cost: None,
+                        },
+                        has_visible_text,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(dir) = brain_dir {
+        out.title = fs::read_to_string(dir.join("metadata.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                v.get("title")
+                    .or_else(|| v.get("summary"))
+                    .and_then(Value::as_str)
+                    .map(|s| workbench_proto::truncate_single_line(s, 72))
+            })
+            .filter(|s| !s.is_empty());
+    }
+
+    Some(out)
+}

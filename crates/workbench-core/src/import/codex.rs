@@ -24,12 +24,12 @@ use super::{
 const MAX_FAST_HEADER_SCAN_LINES: usize = 260;
 
 #[derive(Debug, Clone, Default)]
-struct CodexIndexEntry {
-    thread_name: Option<String>,
-    updated_at: Option<String>,
+pub(crate) struct CodexIndexEntry {
+    pub(crate) thread_name: Option<String>,
+    pub(crate) updated_at: Option<String>,
 }
 
-fn load_codex_session_index(codex_dir: &Path) -> HashMap<String, CodexIndexEntry> {
+pub(crate) fn load_codex_session_index(codex_dir: &Path) -> HashMap<String, CodexIndexEntry> {
     let mut map = HashMap::new();
     let Ok(f) = File::open(codex_dir.join("session_index.jsonl")) else {
         return map;
@@ -275,7 +275,8 @@ impl ImportAdapter for CodexAdapter {
                     if original_cwd.is_none()
                         && let Some(c) = payload.get("cwd").and_then(Value::as_str)
                     {
-                        let clean = strip_windows_verbatim_prefix(c).trim();
+                        let stripped = strip_windows_verbatim_prefix(c);
+                        let clean = stripped.trim();
                         if !clean.is_empty() {
                             original_cwd = Some(clean.to_owned());
                         }
@@ -290,7 +291,8 @@ impl ImportAdapter for CodexAdapter {
                     if original_cwd.is_none()
                         && let Some(c) = payload.get("cwd").and_then(Value::as_str)
                     {
-                        let clean = strip_windows_verbatim_prefix(c).trim();
+                        let stripped = strip_windows_verbatim_prefix(c);
+                        let clean = stripped.trim();
                         if !clean.is_empty() {
                             original_cwd = Some(clean.to_owned());
                         }
@@ -528,7 +530,8 @@ fn scan_codex_file(path: &Path, fast_header_only: bool) -> Option<CachedTranscri
                 if cwd.is_none()
                     && let Some(c) = pl.get("cwd").and_then(Value::as_str)
                 {
-                    let clean = strip_windows_verbatim_prefix(c).trim();
+                    let stripped = strip_windows_verbatim_prefix(c);
+                    let clean = stripped.trim();
                     if !clean.is_empty() {
                         cwd = Some(clean.to_owned());
                     }
@@ -538,7 +541,8 @@ fn scan_codex_file(path: &Path, fast_header_only: bool) -> Option<CachedTranscri
                 if cwd.is_none()
                     && let Some(c) = pl.get("cwd").and_then(Value::as_str)
                 {
-                    let clean = strip_windows_verbatim_prefix(c).trim();
+                    let stripped = strip_windows_verbatim_prefix(c);
+                    let clean = stripped.trim();
                     if !clean.is_empty() {
                         cwd = Some(clean.to_owned());
                     }
@@ -694,4 +698,178 @@ fn is_codex_injected_context(trimmed: &str) -> bool {
         || trimmed.starts_with("# AGENTS.md instructions for ")
         || trimmed.starts_with("<INSTRUCTIONS>")
         || trimmed.starts_with("The following is the Codex agent history")
+}
+
+/// Single-pass parser for Codex `.jsonl[.zst]` rollout usage & session telemetry,
+/// shared by `session::inspect_acp_session_telemetry` and `usage_stats`.
+pub(crate) fn parse_codex_rollout_telemetry(path: &Path) -> Option<super::TranscriptUsageTelemetry> {
+    let reader = open_maybe_zstd_reader(path).ok()?;
+    let raw_stem = path.file_name()?.to_str()?;
+    let mut out = super::TranscriptUsageTelemetry {
+        session_id: raw_stem
+            .strip_suffix(".jsonl.zst")
+            .or_else(|| raw_stem.strip_suffix(".jsonl"))
+            .unwrap_or(raw_stem)
+            .to_owned(),
+        updated_unix: {
+            let m = file_mtime_epoch_and_rfc3339(path).0;
+            if m > 0 {
+                m
+            } else {
+                workbench_proto::now_unix_secs()
+            }
+        },
+        ..Default::default()
+    };
+    let mut cur_model = "codex".to_owned();
+    // Codex emits cumulative `total_token_usage` on every `token_count` event; compute deltas from
+    // `total_token_usage` so duplicate/intermediate `token_count` frames never double-count.
+    let mut prev_total = (0u64, 0u64, 0u64, 0u64, 0u64);
+
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_meta_or_usage = trimmed.contains("\"session_meta\"")
+            || trimmed.contains("\"turn_context\"")
+            || trimmed.contains("\"token_count\"");
+        if line.len() > 512 * 1024 && !is_meta_or_usage {
+            continue;
+        }
+        let want = is_meta_or_usage
+            || (out.first_user.is_none() && trimmed.contains("\"response_item\""));
+        if !want {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(pl) = v.get("payload") else {
+            continue;
+        };
+        match v.get("type").and_then(Value::as_str) {
+            Some("session_meta") => {
+                if let Some(sid) = pl
+                    .get("id")
+                    .or_else(|| pl.get("session_id"))
+                    .and_then(Value::as_str)
+                    && !sid.is_empty()
+                {
+                    out.session_id = sid.to_owned();
+                }
+                if out.cwd.is_none()
+                    && let Some(c) = pl.get("cwd").and_then(Value::as_str)
+                {
+                    let stripped = strip_windows_verbatim_prefix(c);
+                    let clean = stripped.trim();
+                    if !clean.is_empty() {
+                        out.cwd = Some(clean.to_owned());
+                    }
+                }
+            }
+            Some("turn_context") => {
+                if let Some(m) = pl.get("model").and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    cur_model = m.trim().to_owned();
+                    out.last_model = Some(cur_model.clone());
+                }
+            }
+            Some("response_item")
+                if out.first_user.is_none()
+                    && pl.get("type").and_then(Value::as_str) == Some("message")
+                    && pl.get("role").and_then(Value::as_str) == Some("user") =>
+            {
+                if let Some(arr) = pl.get("content").and_then(Value::as_array) {
+                    for b in arr {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            let s = t.trim();
+                            if !s.is_empty()
+                                && !s.starts_with('<')
+                                && !s.starts_with("# AGENTS.md")
+                                && let Some(clean) = super::clean_prompt_title(s)
+                            {
+                                out.first_user = Some(clean);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Some("event_msg") if pl.get("type").and_then(Value::as_str) == Some("token_count") => {
+                let Some(info) = pl.get("info") else {
+                    continue;
+                };
+                out.turn_count = out.turn_count.saturating_add(1);
+                if let Some(last_u) = info
+                    .get("last_token_usage")
+                    .and_then(workbench_proto::parse_acp_usage_value)
+                {
+                    let step = last_u.input_tokens.saturating_add(last_u.output_tokens);
+                    if step > 0 {
+                        out.last_ctx_tokens = Some(step);
+                    }
+                }
+                if let Some(w) = info.get("model_context_window").and_then(Value::as_u64)
+                    && w > 0
+                {
+                    out.ctx_window = Some(w.min(u32::MAX as u64) as u32);
+                }
+                let Some(tot) = info
+                    .get("total_token_usage")
+                    .and_then(workbench_proto::parse_acp_usage_value)
+                else {
+                    continue;
+                };
+                out.total_usage_override = Some(tot);
+                let cur_tuple = (
+                    tot.input_tokens,
+                    tot.output_tokens,
+                    tot.cached_tokens.unwrap_or(0),
+                    tot.cache_write_tokens.unwrap_or(0),
+                    tot.reasoning_tokens.unwrap_or(0),
+                );
+                let d_in = cur_tuple.0.saturating_sub(prev_total.0);
+                let d_out = cur_tuple.1.saturating_sub(prev_total.1);
+                let d_cached = cur_tuple.2.saturating_sub(prev_total.2);
+                let d_write = cur_tuple.3.saturating_sub(prev_total.3);
+                let d_reason = cur_tuple.4.saturating_sub(prev_total.4);
+                prev_total = (
+                    prev_total.0.max(cur_tuple.0),
+                    prev_total.1.max(cur_tuple.1),
+                    prev_total.2.max(cur_tuple.2),
+                    prev_total.3.max(cur_tuple.3),
+                    prev_total.4.max(cur_tuple.4),
+                );
+                if d_in == 0 && d_out == 0 {
+                    continue;
+                }
+                let unix_secs = v
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(parse_rfc3339_epoch)
+                    .unwrap_or(out.updated_unix);
+                if unix_secs > out.updated_unix {
+                    out.updated_unix = unix_secs;
+                }
+                out.turns.push(super::TranscriptTurnUsage {
+                    unix_secs,
+                    model: cur_model.clone(),
+                    usage: anix_proto::provider::TokenUsage {
+                        input_tokens: d_in,
+                        output_tokens: d_out,
+                        cached_tokens: (d_cached > 0).then_some(d_cached),
+                        cache_write_tokens: (d_write > 0).then_some(d_write),
+                        reasoning_tokens: (d_reason > 0).then_some(d_reason),
+                        cost: None,
+                    },
+                    has_visible_text: true,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Some(out)
 }

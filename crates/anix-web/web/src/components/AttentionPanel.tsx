@@ -15,7 +15,7 @@ import { BACKEND_DISPLAY_LABELS } from '../lib/acpProfiles';
 import {
   computeHourlyRhythm,
   computeHourlyScaleMaxSecs,
-  fmtDuration,
+  fmtDurationSecs,
   fmtLocalClockRange,
   formatHourlyAxisTick,
   summarizeAttentionSpans,
@@ -247,11 +247,11 @@ export function AttentionPanel({
     ? `${String(hoveredHourSlot.hour).padStart(2, '0')}:00–${String((hoveredHourSlot.hour + 1) % 24).padStart(2, '0')}:00 · ${
         rhythmMode === 'avg' && summary.activeDays > 1
           ? t('attention.rhythm_hover_avg', {
-              avg: fmtDuration(hoveredHourSlot.totalSecs),
-              total: fmtDuration(hoveredHourSlot.sumTotalSecs),
+              avg: fmtDurationSecs(hoveredHourSlot.totalSecs),
+              total: fmtDurationSecs(hoveredHourSlot.sumTotalSecs),
             })
-          : fmtDuration(hoveredHourSlot.totalSecs)
-      } (${fmtDuration(hoveredHourSlot.desktopSecs)} ${t('attention.device_desktop')} · ${fmtDuration(hoveredHourSlot.mobileSecs)} ${t('attention.device_mobile')})`
+          : fmtDurationSecs(hoveredHourSlot.totalSecs)
+      } (${fmtDurationSecs(hoveredHourSlot.desktopSecs)} ${t('attention.device_desktop')} · ${fmtDurationSecs(hoveredHourSlot.mobileSecs)} ${t('attention.device_mobile')})`
     : null;
 
   return (
@@ -325,10 +325,10 @@ export function AttentionPanel({
         <div className="anix-usage-metric-strip">
           <div className="anix-usage-metric-cell">
             <span className="anix-usage-metric-lbl">{t('attention.kpi_time')}</span>
-            <span className="anix-usage-metric-val">{fmtDuration(summary.totalSecs)}</span>
+            <span className="anix-usage-metric-val">{fmtDurationSecs(summary.totalSecs)}</span>
             <span className="anix-usage-metric-sub">
               {summary.activeDays > 0
-                ? t('attention.kpi_per_active_day', { duration: fmtDuration(avgDailySecs) })
+                ? t('attention.kpi_per_active_day', { duration: fmtDurationSecs(avgDailySecs) })
                 : t('attention.kpi_no_spans')}
             </span>
           </div>
@@ -338,8 +338,8 @@ export function AttentionPanel({
             <span className="anix-usage-metric-val">{readingPct.toFixed(0)}%</span>
             <span className="anix-usage-metric-sub">
               {t('attention.kpi_read_type', {
-                read: fmtDuration(summary.byKind.reading),
-                type: fmtDuration(summary.byKind.composing),
+                read: fmtDurationSecs(summary.byKind.reading),
+                type: fmtDurationSecs(summary.byKind.composing),
               })}
             </span>
           </div>
@@ -362,17 +362,17 @@ export function AttentionPanel({
           <div className="anix-usage-metric-cell">
             <span className="anix-usage-metric-lbl">{t('attention.kpi_focus_depth')}</span>
             <span className="anix-usage-metric-val">
-              {summary.longestFocusSecs > 0 ? fmtDuration(summary.longestFocusSecs) : '—'}
+              {summary.longestFocusSecs > 0 ? fmtDurationSecs(summary.longestFocusSecs) : '—'}
             </span>
             <span className="anix-usage-metric-sub">
               {summary.avgFocusSecs > 0
                 ? t('attention.kpi_focus_avg', {
-                    avg: fmtDuration(summary.avgFocusSecs),
+                    avg: fmtDurationSecs(summary.avgFocusSecs),
                     pct: mobilePct.toFixed(0),
                   })
                 : t('attention.kpi_desk_mob', {
-                    desk: fmtDuration(summary.desktopSecs),
-                    mob: fmtDuration(summary.mobileSecs),
+                    desk: fmtDurationSecs(summary.desktopSecs),
+                    mob: fmtDurationSecs(summary.mobileSecs),
                   })}
             </span>
           </div>
@@ -387,7 +387,7 @@ export function AttentionPanel({
                 <span className="anix-usage-panel-hover-inline">
                   {hoveredBlock.date} ·{' '}
                   {fmtLocalClockRange(hoveredBlock.startSec, hoveredBlock.endSec)} (
-                  {fmtDuration(hoveredBlock.durationSecs)}) ·{' '}
+                  {fmtDurationSecs(hoveredBlock.durationSecs)}) ·{' '}
                   {kindLabel(hoveredBlock.span.kind)} ·{' '}
                   {hoveredBlock.span.device === 'mobile'
                     ? t('attention.device_mobile')
@@ -490,14 +490,14 @@ export function AttentionPanel({
                                   );
                                 }
                               }}
-                              title={`${fmtLocalClockRange(blk.startSec, blk.endSec)} (${fmtDuration(blk.durationSecs)}) · ${KIND_LABELS[blk.span.kind]} · ${blk.span.device} · ${labelForSpan(blk.span)}`}
+                              title={`${fmtLocalClockRange(blk.startSec, blk.endSec)} (${fmtDurationSecs(blk.durationSecs)}) · ${KIND_LABELS[blk.span.kind]} · ${blk.span.device} · ${labelForSpan(blk.span)}`}
                             />
                           );
                         })}
                       </div>
 
                       <span className="anix-attn-day-dur">
-                        <strong>{fmtDuration(day.totalSecs)}</strong>
+                        <strong>{fmtDurationSecs(day.totalSecs)}</strong>
                         {day.switches > 0 && (
                           <span className="anix-attn-day-sw">{day.switches}sw</span>
                         )}
@@ -543,7 +543,7 @@ export function AttentionPanel({
                                   )}
                                   <span>{blk.span.device === 'mobile' ? 'Mob' : 'Desk'}</span>
                                 </span>
-                                <strong>{fmtDuration(blk.durationSecs)}</strong>
+                                <strong>{fmtDurationSecs(blk.durationSecs)}</strong>
                                 {openable && <ArrowUpRight size={12} />}
                               </span>
                             </div>
@@ -711,7 +711,7 @@ export function AttentionPanel({
           <section className="anix-usage-surface anix-usage-comp-card">
             <div className="anix-usage-panel-head">
               <span className="anix-usage-panel-title">{t('attention.activity_mix')}</span>
-              <span className="anix-usage-meta-mono">{fmtDuration(summary.totalSecs)}</span>
+              <span className="anix-usage-meta-mono">{fmtDurationSecs(summary.totalSecs)}</span>
             </div>
 
             <div className="anix-usage-comp-bar">
@@ -723,7 +723,7 @@ export function AttentionPanel({
                       key={it.key}
                       className="anix-usage-comp-seg"
                       style={{ width: `${Math.max(2, it.pct)}%`, background: it.color }}
-                      title={`${it.label}: ${fmtDuration(it.value)} (${it.pct.toFixed(1)}%)`}
+                      title={`${it.label}: ${fmtDurationSecs(it.value)} (${it.pct.toFixed(1)}%)`}
                     />
                   ))
               ) : (
@@ -739,7 +739,7 @@ export function AttentionPanel({
                     <span>{it.label}</span>
                   </span>
                   <span className="anix-usage-comp-stat-val">
-                    <strong>{fmtDuration(it.value)}</strong>
+                    <strong>{fmtDurationSecs(it.value)}</strong>
                     <span>{it.pct.toFixed(0)}%</span>
                   </span>
                 </div>
@@ -765,7 +765,7 @@ export function AttentionPanel({
                         width: `${Math.max(2, desktopPct)}%`,
                         background: DEVICE_COLORS.desktop,
                       }}
-                      title={`Desktop: ${fmtDuration(summary.desktopSecs)} (${desktopPct.toFixed(1)}%)`}
+                      title={`Desktop: ${fmtDurationSecs(summary.desktopSecs)} (${desktopPct.toFixed(1)}%)`}
                     />
                   )}
                   {summary.mobileSecs > 0 && (
@@ -775,7 +775,7 @@ export function AttentionPanel({
                         width: `${Math.max(2, mobilePct)}%`,
                         background: DEVICE_COLORS.mobile,
                       }}
-                      title={`Mobile / PWA: ${fmtDuration(summary.mobileSecs)} (${mobilePct.toFixed(1)}%)`}
+                      title={`Mobile / PWA: ${fmtDurationSecs(summary.mobileSecs)} (${mobilePct.toFixed(1)}%)`}
                     />
                   )}
                 </>
@@ -791,7 +791,7 @@ export function AttentionPanel({
                   <span>{t('attention.device_desktop')}</span>
                 </span>
                 <span className="anix-usage-comp-stat-val">
-                  <strong>{fmtDuration(summary.desktopSecs)}</strong>
+                  <strong>{fmtDurationSecs(summary.desktopSecs)}</strong>
                   <span>{desktopPct.toFixed(0)}%</span>
                 </span>
               </div>
@@ -801,7 +801,7 @@ export function AttentionPanel({
                   <span>{t('attention.device_mobile')}</span>
                 </span>
                 <span className="anix-usage-comp-stat-val">
-                  <strong>{fmtDuration(summary.mobileSecs)}</strong>
+                  <strong>{fmtDurationSecs(summary.mobileSecs)}</strong>
                   <span>{mobilePct.toFixed(0)}%</span>
                 </span>
               </div>
@@ -874,8 +874,8 @@ export function AttentionPanel({
                   </span>
                 </div>
                 <div className="anix-usage-session-right">
-                  <strong>{fmtDuration(s.total_secs)}</strong>
-                  <span>{t('attention.read_dur', { duration: fmtDuration(s.reading_secs) })}</span>
+                  <strong>{fmtDurationSecs(s.total_secs)}</strong>
+                  <span>{t('attention.read_dur', { duration: fmtDurationSecs(s.reading_secs) })}</span>
                   <ArrowUpRight size={13} className="anix-usage-row-arrow" />
                 </div>
               </div>

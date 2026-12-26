@@ -203,103 +203,6 @@ pub(super) async fn api_config_test_providers(
     }
 }
 
-pub(super) async fn call_internal_json_on_remote_node(
-    hive: &HiveWebState,
-    node_id: &str,
-    method: &str,
-    api_path: &str,
-    payload: &[u8],
-) -> Result<Vec<u8>, String> {
-    let shared = Arc::clone(&hive.mesh_shared);
-    let target = node_id.to_owned();
-    let direct_addr =
-        tokio::task::spawn_blocking(move || anix_hive::resolve_node_http_addr(&shared, &target))
-            .await
-            .ok()
-            .flatten();
-    let relay_fallback = hive
-        .mesh_shared
-        .relay_client()
-        .filter(|r| r.has_peer(node_id));
-
-    if direct_addr.is_none() && relay_fallback.is_none() {
-        return Err(format!("node `{node_id}` is unreachable"));
-    }
-
-    let clean_path = api_path.trim_start_matches('/');
-    if let Some(ref addr) = direct_addr {
-        let timeout = if relay_fallback.is_some() {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(6)
-        };
-        if let Ok(mut sender) = super::node_proxy::connect_direct_http_sender(
-            node_id,
-            addr,
-            timeout,
-            hive.mesh_shared.pq_config(),
-        )
-        .await
-        {
-            let uri = format!("/v1/workbench/{clean_path}")
-                .parse::<Uri>()
-                .map_err(|e| format!("invalid URI: {e}"))?;
-            let mut builder = hyper::Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONNECTION, "close");
-            if let Ok(hv) = HeaderValue::from_str(addr) {
-                builder = builder.header(header::HOST, hv);
-            }
-            if let Some(tok) = hive.mesh_shared.token() {
-                if let Ok(hv) = HeaderValue::from_str(&tok) {
-                    builder = builder.header("x-hive-token", hv);
-                }
-                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-                    builder = builder.header(header::AUTHORIZATION, hv);
-                }
-            }
-            let req = builder
-                .body(Body::from(payload.to_vec()))
-                .map_err(|e| format!("build request: {e}"))?;
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| format!("request failed: {e}"))?;
-            let status = resp.status();
-            let body_bytes = axum::body::to_bytes(Body::new(resp.into_body()), 1024 * 1024)
-                .await
-                .unwrap_or_default();
-            if status.is_success() {
-                return Ok(body_bytes.to_vec());
-            }
-            let msg = String::from_utf8_lossy(&body_bytes);
-            return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
-        }
-    }
-
-    if let Some(relay) = relay_fallback {
-        let resp = relay
-            .tunnel_http(
-                node_id,
-                method.to_owned(),
-                format!("/{clean_path}"),
-                vec![("content-type".into(), "application/json".into())],
-                payload.to_vec(),
-                Duration::from_secs(20),
-            )
-            .await?;
-        if (200..300).contains(&resp.status) {
-            return Ok(resp.body);
-        }
-        let msg = String::from_utf8_lossy(&resp.body);
-        return Err(format!("HTTP {}: {}", resp.status, msg.trim()));
-    }
-
-    Err(format!("failed connecting to `{node_id}`"))
-}
-
 pub(super) async fn api_config_update_agent(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -840,21 +743,10 @@ pub(super) async fn api_config_cluster_promote(
     .await
     .unwrap_or(0);
 
-    let online_peers: Vec<String> = state
+    let online_peers = state
         .hive
         .as_ref()
-        .map(|h| {
-            h.mesh_shared
-                .topology_snapshot()
-                .peers
-                .into_iter()
-                .filter(|p| {
-                    (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
-                        && !anix_hive::is_edge_device_peer(&p.id, &p.capabilities, &p.labels)
-                })
-                .map(|p| p.id)
-                .collect()
-        })
+        .map(online_desktop_peer_ids)
         .unwrap_or_default();
 
     if let Some(ref hive) = state.hive {
@@ -1151,17 +1043,7 @@ pub(super) async fn pull_fresher_cluster_baseline_from_peers(
     .await
     .unwrap_or(0);
 
-    let peers: Vec<String> = hive
-        .mesh_shared
-        .topology_snapshot()
-        .peers
-        .into_iter()
-        .filter(|p| {
-            (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
-                && !anix_hive::is_edge_device_peer(&p.id, &p.capabilities, &p.labels)
-        })
-        .map(|p| p.id)
-        .collect();
+    let peers = online_desktop_peer_ids(hive);
 
     let mut best_peer: Option<(String, u64)> = None;
     for peer_id in peers {

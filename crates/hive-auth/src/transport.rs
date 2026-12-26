@@ -490,140 +490,304 @@ impl<S: Write> Write for PqSyncStream<S> {
     }
 }
 
+/// Sans-I/O client-side `APQT/1` handshake state machine shared by sync and async transports.
+struct ClientHandshake {
+    ephem_kem: KemKeypair,
+    f1_bytes: Vec<u8>,
+}
+
+impl ClientHandshake {
+    fn start(cfg: &PqServerConfig) -> Result<(Self, Vec<u8>), AuthError> {
+        let ephem_kem = KemKeypair::generate();
+        let client_hello = ClientHello {
+            client_nonce: random_bytes::<32>(),
+            ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
+            cluster_fp: cfg.verifier.cluster_fp(),
+            ring_epoch: cfg.verifier.ring_epoch(),
+            crl_rev: cfg.verifier.crl_rev(),
+            policy_rev: cfg.verifier.policy_rev(),
+        };
+        let f1_bytes = serde_json::to_vec(&client_hello)
+            .map_err(|e| AuthError::Handshake(format!("encode client hello: {e}")))?;
+        let wire_f1 = f1_bytes.clone();
+        Ok((Self { ephem_kem, f1_bytes }, wire_f1))
+    }
+
+    fn finish(
+        self,
+        cfg: &PqServerConfig,
+        f2a_bytes: &[u8],
+        f2b_ct: &[u8],
+    ) -> Result<(Vec<u8>, RecordCipherState, PqHandshakeResult), AuthError> {
+        let server_hello: ServerHelloClear = serde_json::from_slice(f2a_bytes)
+            .map_err(|e| AuthError::Handshake(format!("decode server hello: {e}")))?;
+
+        let mut ss = self.ephem_kem.decapsulate(&server_hello.kem_ct)?;
+        let mut hs_input = Vec::with_capacity(self.f1_bytes.len() + f2a_bytes.len());
+        hs_input.extend_from_slice(&self.f1_bytes);
+        hs_input.extend_from_slice(f2a_bytes);
+        let hs_transcript = sha256(&hs_input);
+        let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
+
+        let f2b_plain = aead_open(
+            &hs_keys.s2c_key,
+            &build_nonce(&hs_keys.s2c_iv, 0),
+            b"apqt-f2b",
+            f2b_ct,
+        )?;
+        let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
+            .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
+        cfg.apply_ring_updates(&server_auth.ring_updates)?;
+        cfg.apply_crl_update(server_auth.crl_update.clone())?;
+        cfg.apply_policy_update(server_auth.policy_update.clone())?;
+
+        let verified_server = cfg
+            .verifier
+            .verify_cert(&server_auth.cert, now_unix_secs())?;
+        let server_digest = build_server_auth_digest(
+            &hs_transcript,
+            &server_auth.cert,
+            server_auth.crl_update.as_ref(),
+        )?;
+        verified_server.sign_pk.verify_domain_b64(
+            DOMAIN_SERVER_AUTH,
+            &server_digest,
+            &server_auth.sig_b64,
+        )?;
+
+        let client_crl_update = if server_auth
+            .crl_update
+            .as_ref()
+            .map(|c| c.payload.rev)
+            .unwrap_or(0)
+            < cfg.verifier.crl_rev()
+        {
+            Some(cfg.verifier.current_crl())
+        } else {
+            None
+        };
+        let client_digest = build_client_auth_digest(
+            &hs_transcript,
+            &f2b_plain,
+            &cfg.cert,
+            client_crl_update.as_ref(),
+        )?;
+        let client_sig = cfg
+            .identity
+            .signing
+            .sign_domain_b64(DOMAIN_CLIENT_AUTH, &client_digest);
+        let client_policy_update = if server_auth
+            .policy_update
+            .as_ref()
+            .map(|p| p.payload.rev)
+            .unwrap_or(0)
+            < cfg.verifier.policy_rev()
+        {
+            cfg.verifier.current_policy()
+        } else {
+            None
+        };
+        let client_ring_updates = if cfg.verifier.ring_epoch() > server_auth.ring_epoch {
+            cfg.verifier.ring_updates_since(server_auth.ring_epoch)
+        } else {
+            Vec::new()
+        };
+        let client_auth = AuthFlight {
+            cert: (*cfg.cert).clone(),
+            ring_epoch: cfg.verifier.ring_epoch(),
+            ring_updates: client_ring_updates,
+            crl_update: client_crl_update,
+            policy_update: client_policy_update,
+            sig_b64: client_sig,
+        };
+        let f3_plain = serde_json::to_vec(&client_auth)
+            .map_err(|e| AuthError::Handshake(format!("encode client auth: {e}")))?;
+        let f3_ct = aead_seal(
+            &hs_keys.c2s_key,
+            &build_nonce(&hs_keys.c2s_iv, 0),
+            b"apqt-f3",
+            &f3_plain,
+        )?;
+
+        let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
+        final_in.extend_from_slice(&hs_transcript);
+        final_in.extend_from_slice(&f2b_plain);
+        final_in.extend_from_slice(&f3_plain);
+        let final_transcript = sha256(&final_in);
+        let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
+        ss.zeroize();
+
+        let peer = PqHandshakeResult::new(
+            verified_server.caller,
+            server_auth.cert,
+            Arc::clone(&cfg.verifier),
+        );
+        Ok((f3_ct, RecordCipherState::for_client(&app_keys), peer))
+    }
+}
+
+/// Sans-I/O server-side `APQT/1` handshake state machine shared by sync and async transports.
+struct ServerHandshake {
+    ss: [u8; 32],
+    hs_transcript: [u8; 32],
+    hs_keys: DirectionalKeys,
+    f2b_plain: Vec<u8>,
+}
+
+impl ServerHandshake {
+    fn accept_client_hello(
+        cfg: &PqServerConfig,
+        f1_bytes: &[u8],
+    ) -> Result<(Self, Vec<u8>, Vec<u8>), AuthError> {
+        let client_hello: ClientHello = serde_json::from_slice(f1_bytes)
+            .map_err(|e| AuthError::Handshake(format!("decode client hello: {e}")))?;
+        let local_cluster_fp = cfg.verifier.cluster_fp();
+        if !ct_eq(
+            client_hello.cluster_fp.as_bytes(),
+            local_cluster_fp.as_bytes(),
+        ) {
+            return Err(AuthError::CertRejected("cluster_fp mismatch".into()));
+        }
+        let client_ek = KemPublicKey::from_bytes(&client_hello.ephem_kem_ek)?;
+        let (kem_ct, ss) = client_ek.encapsulate();
+
+        let server_hello = ServerHelloClear {
+            server_nonce: random_bytes::<32>(),
+            kem_ct,
+        };
+        let f2a_bytes = serde_json::to_vec(&server_hello)
+            .map_err(|e| AuthError::Handshake(format!("encode server hello: {e}")))?;
+
+        let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
+        hs_input.extend_from_slice(f1_bytes);
+        hs_input.extend_from_slice(&f2a_bytes);
+        let hs_transcript = sha256(&hs_input);
+        let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
+
+        let ring_updates = if cfg.verifier.ring_epoch() > client_hello.ring_epoch {
+            cfg.verifier.ring_updates_since(client_hello.ring_epoch)
+        } else {
+            Vec::new()
+        };
+        let crl_update = if cfg.verifier.crl_rev() > client_hello.crl_rev {
+            Some(cfg.verifier.current_crl())
+        } else {
+            None
+        };
+        let policy_update = if cfg.verifier.policy_rev() > client_hello.policy_rev {
+            cfg.verifier.current_policy()
+        } else {
+            None
+        };
+        let server_digest =
+            build_server_auth_digest(&hs_transcript, &cfg.cert, crl_update.as_ref())?;
+        let server_sig = cfg
+            .identity
+            .signing
+            .sign_domain_b64(DOMAIN_SERVER_AUTH, &server_digest);
+        let server_auth = AuthFlight {
+            cert: (*cfg.cert).clone(),
+            ring_epoch: cfg.verifier.ring_epoch(),
+            ring_updates,
+            crl_update,
+            policy_update,
+            sig_b64: server_sig,
+        };
+        let f2b_plain = serde_json::to_vec(&server_auth)
+            .map_err(|e| AuthError::Handshake(format!("encode server auth: {e}")))?;
+        let f2b_ct = aead_seal(
+            &hs_keys.s2c_key,
+            &build_nonce(&hs_keys.s2c_iv, 0),
+            b"apqt-f2b",
+            &f2b_plain,
+        )?;
+        Ok((
+            Self {
+                ss,
+                hs_transcript,
+                hs_keys,
+                f2b_plain,
+            },
+            f2a_bytes,
+            f2b_ct,
+        ))
+    }
+
+    fn finish(
+        mut self,
+        cfg: &PqServerConfig,
+        f3_ct: &[u8],
+    ) -> Result<(RecordCipherState, PqHandshakeResult), AuthError> {
+        let f3_plain = aead_open(
+            &self.hs_keys.c2s_key,
+            &build_nonce(&self.hs_keys.c2s_iv, 0),
+            b"apqt-f3",
+            f3_ct,
+        )?;
+        let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
+            .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
+        cfg.apply_ring_updates(&client_auth.ring_updates)?;
+        cfg.apply_crl_update(client_auth.crl_update.clone())?;
+        cfg.apply_policy_update(client_auth.policy_update.clone())?;
+
+        let verified_client = cfg
+            .verifier
+            .verify_cert(&client_auth.cert, now_unix_secs())?;
+        let client_digest = build_client_auth_digest(
+            &self.hs_transcript,
+            &self.f2b_plain,
+            &client_auth.cert,
+            client_auth.crl_update.as_ref(),
+        )?;
+        verified_client.sign_pk.verify_domain_b64(
+            DOMAIN_CLIENT_AUTH,
+            &client_digest,
+            &client_auth.sig_b64,
+        )?;
+
+        let mut final_in = Vec::with_capacity(32 + self.f2b_plain.len() + f3_plain.len());
+        final_in.extend_from_slice(&self.hs_transcript);
+        final_in.extend_from_slice(&self.f2b_plain);
+        final_in.extend_from_slice(&f3_plain);
+        let final_transcript = sha256(&final_in);
+        let app_keys = derive_directional_keys(&self.ss, &final_transcript, INFO_APP_KEYS)?;
+        self.ss.zeroize();
+
+        let peer = PqHandshakeResult::new(
+            verified_client.caller,
+            client_auth.cert,
+            Arc::clone(&cfg.verifier),
+        );
+        Ok((RecordCipherState::for_server(&app_keys), peer))
+    }
+}
+
+impl Drop for ServerHandshake {
+    fn drop(&mut self) {
+        self.ss.zeroize();
+    }
+}
+
 /// Perform synchronous client-side `APQT/1` mutual-auth PQ handshake.
 pub fn connect_pq_sync<S: Read + Write>(
     mut stream: S,
     cfg: &PqServerConfig,
 ) -> Result<PqSyncStream<S>, AuthError> {
-    let ephem_kem = KemKeypair::generate();
-    let client_hello = ClientHello {
-        client_nonce: random_bytes::<32>(),
-        ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
-        cluster_fp: cfg.verifier.cluster_fp(),
-        ring_epoch: cfg.verifier.ring_epoch(),
-        crl_rev: cfg.verifier.crl_rev(),
-        policy_rev: cfg.verifier.policy_rev(),
-    };
-    let f1_bytes = serde_json::to_vec(&client_hello)
-        .map_err(|e| AuthError::Handshake(format!("encode client hello: {e}")))?;
-
+    let (hs, f1_bytes) = ClientHandshake::start(cfg)?;
     stream.write_all(APQT_PREFACE)?;
     write_sync_frame(&mut stream, &f1_bytes)?;
 
-    // Flight 2a (cleartext server nonce + ML-KEM-768 ciphertext)
     let f2a_bytes = read_sync_frame(&mut stream)?;
-    let server_hello: ServerHelloClear = serde_json::from_slice(&f2a_bytes)
-        .map_err(|e| AuthError::Handshake(format!("decode server hello: {e}")))?;
-
-    let mut ss = ephem_kem.decapsulate(&server_hello.kem_ct)?;
-    let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
-    hs_input.extend_from_slice(&f1_bytes);
-    hs_input.extend_from_slice(&f2a_bytes);
-    let hs_transcript = sha256(&hs_input);
-    let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
-
-    // Flight 2b (encrypted ServerAuth)
     let f2b_ct = read_sync_frame(&mut stream)?;
-    let f2b_plain = aead_open(
-        &hs_keys.s2c_key,
-        &build_nonce(&hs_keys.s2c_iv, 0),
-        b"apqt-f2b",
-        &f2b_ct,
-    )?;
-    let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
-        .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
-    cfg.apply_ring_updates(&server_auth.ring_updates)?;
-    cfg.apply_crl_update(server_auth.crl_update.clone())?;
-    cfg.apply_policy_update(server_auth.policy_update.clone())?;
-
-    let verified_server = cfg
-        .verifier
-        .verify_cert(&server_auth.cert, now_unix_secs())?;
-    let server_digest = build_server_auth_digest(
-        &hs_transcript,
-        &server_auth.cert,
-        server_auth.crl_update.as_ref(),
-    )?;
-    verified_server.sign_pk.verify_domain_b64(
-        DOMAIN_SERVER_AUTH,
-        &server_digest,
-        &server_auth.sig_b64,
-    )?;
-
-    // Flight 3 (encrypted ClientAuth)
-    let client_crl_update = if server_auth
-        .crl_update
-        .as_ref()
-        .map(|c| c.payload.rev)
-        .unwrap_or(0)
-        < cfg.verifier.crl_rev()
-    {
-        Some(cfg.verifier.current_crl())
-    } else {
-        None
-    };
-    let client_digest = build_client_auth_digest(
-        &hs_transcript,
-        &f2b_plain,
-        &cfg.cert,
-        client_crl_update.as_ref(),
-    )?;
-    let client_sig = cfg
-        .identity
-        .signing
-        .sign_domain_b64(DOMAIN_CLIENT_AUTH, &client_digest);
-    let client_policy_update = if server_auth
-        .policy_update
-        .as_ref()
-        .map(|p| p.payload.rev)
-        .unwrap_or(0)
-        < cfg.verifier.policy_rev()
-    {
-        cfg.verifier.current_policy()
-    } else {
-        None
-    };
-    let client_ring_updates = if cfg.verifier.ring_epoch() > server_auth.ring_epoch {
-        cfg.verifier.ring_updates_since(server_auth.ring_epoch)
-    } else {
-        Vec::new()
-    };
-    let client_auth = AuthFlight {
-        cert: (*cfg.cert).clone(),
-        ring_epoch: cfg.verifier.ring_epoch(),
-        ring_updates: client_ring_updates,
-        crl_update: client_crl_update,
-        policy_update: client_policy_update,
-        sig_b64: client_sig,
-    };
-    let f3_plain = serde_json::to_vec(&client_auth)
-        .map_err(|e| AuthError::Handshake(format!("encode client auth: {e}")))?;
-    let f3_ct = aead_seal(
-        &hs_keys.c2s_key,
-        &build_nonce(&hs_keys.c2s_iv, 0),
-        b"apqt-f3",
-        &f3_plain,
-    )?;
+    let (f3_ct, cipher, peer) = hs.finish(cfg, &f2a_bytes, &f2b_ct)?;
     write_sync_frame(&mut stream, &f3_ct)?;
-
-    let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
-    final_in.extend_from_slice(&hs_transcript);
-    final_in.extend_from_slice(&f2b_plain);
-    final_in.extend_from_slice(&f3_plain);
-    let final_transcript = sha256(&final_in);
-    let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
-    ss.zeroize();
 
     Ok(PqSyncStream {
         inner: stream,
-        cipher: RecordCipherState::for_client(&app_keys),
+        cipher,
         read_buf: Vec::new(),
         read_pos: 0,
-        peer: PqHandshakeResult::new(
-            verified_server.caller,
-            server_auth.cert,
-            Arc::clone(&cfg.verifier),
-        ),
+        peer,
     })
 }
 
@@ -644,118 +808,19 @@ pub fn accept_pq_sync<S: Read + Write>(
     }
 
     let f1_bytes = read_sync_frame(&mut stream)?;
-    let client_hello: ClientHello = serde_json::from_slice(&f1_bytes)
-        .map_err(|e| AuthError::Handshake(format!("decode client hello: {e}")))?;
-    let local_cluster_fp = cfg.verifier.cluster_fp();
-    if !ct_eq(
-        client_hello.cluster_fp.as_bytes(),
-        local_cluster_fp.as_bytes(),
-    ) {
-        return Err(AuthError::CertRejected("cluster_fp mismatch".into()));
-    }
-    let client_ek = KemPublicKey::from_bytes(&client_hello.ephem_kem_ek)?;
-    let (kem_ct, mut ss) = client_ek.encapsulate();
-
-    let server_hello = ServerHelloClear {
-        server_nonce: random_bytes::<32>(),
-        kem_ct,
-    };
-    let f2a_bytes = serde_json::to_vec(&server_hello)
-        .map_err(|e| AuthError::Handshake(format!("encode server hello: {e}")))?;
-
-    let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
-    hs_input.extend_from_slice(&f1_bytes);
-    hs_input.extend_from_slice(&f2a_bytes);
-    let hs_transcript = sha256(&hs_input);
-    let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
-
-    let ring_updates = if cfg.verifier.ring_epoch() > client_hello.ring_epoch {
-        cfg.verifier.ring_updates_since(client_hello.ring_epoch)
-    } else {
-        Vec::new()
-    };
-    let crl_update = if cfg.verifier.crl_rev() > client_hello.crl_rev {
-        Some(cfg.verifier.current_crl())
-    } else {
-        None
-    };
-    let policy_update = if cfg.verifier.policy_rev() > client_hello.policy_rev {
-        cfg.verifier.current_policy()
-    } else {
-        None
-    };
-    let server_digest = build_server_auth_digest(&hs_transcript, &cfg.cert, crl_update.as_ref())?;
-    let server_sig = cfg
-        .identity
-        .signing
-        .sign_domain_b64(DOMAIN_SERVER_AUTH, &server_digest);
-    let server_auth = AuthFlight {
-        cert: (*cfg.cert).clone(),
-        ring_epoch: cfg.verifier.ring_epoch(),
-        ring_updates,
-        crl_update,
-        policy_update,
-        sig_b64: server_sig,
-    };
-    let f2b_plain = serde_json::to_vec(&server_auth)
-        .map_err(|e| AuthError::Handshake(format!("encode server auth: {e}")))?;
-    let f2b_ct = aead_seal(
-        &hs_keys.s2c_key,
-        &build_nonce(&hs_keys.s2c_iv, 0),
-        b"apqt-f2b",
-        &f2b_plain,
-    )?;
-
+    let (hs, f2a_bytes, f2b_ct) = ServerHandshake::accept_client_hello(cfg, &f1_bytes)?;
     write_sync_frame(&mut stream, &f2a_bytes)?;
     write_sync_frame(&mut stream, &f2b_ct)?;
 
-    // Flight 3 (encrypted ClientAuth)
     let f3_ct = read_sync_frame(&mut stream)?;
-    let f3_plain = aead_open(
-        &hs_keys.c2s_key,
-        &build_nonce(&hs_keys.c2s_iv, 0),
-        b"apqt-f3",
-        &f3_ct,
-    )?;
-    let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
-        .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
-    cfg.apply_ring_updates(&client_auth.ring_updates)?;
-    cfg.apply_crl_update(client_auth.crl_update.clone())?;
-    cfg.apply_policy_update(client_auth.policy_update.clone())?;
-
-    let verified_client = cfg
-        .verifier
-        .verify_cert(&client_auth.cert, now_unix_secs())?;
-    let client_digest = build_client_auth_digest(
-        &hs_transcript,
-        &f2b_plain,
-        &client_auth.cert,
-        client_auth.crl_update.as_ref(),
-    )?;
-    verified_client.sign_pk.verify_domain_b64(
-        DOMAIN_CLIENT_AUTH,
-        &client_digest,
-        &client_auth.sig_b64,
-    )?;
-
-    let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
-    final_in.extend_from_slice(&hs_transcript);
-    final_in.extend_from_slice(&f2b_plain);
-    final_in.extend_from_slice(&f3_plain);
-    let final_transcript = sha256(&final_in);
-    let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
-    ss.zeroize();
+    let (cipher, peer) = hs.finish(cfg, &f3_ct)?;
 
     Ok(PqSyncStream {
         inner: stream,
-        cipher: RecordCipherState::for_server(&app_keys),
+        cipher,
         read_buf: Vec::new(),
         read_pos: 0,
-        peer: PqHandshakeResult::new(
-            verified_client.caller,
-            client_auth.cert,
-            Arc::clone(&cfg.verifier),
-        ),
+        peer,
     })
 }
 
@@ -1001,125 +1066,18 @@ mod async_pq {
         mut stream: S,
         cfg: &PqServerConfig,
     ) -> Result<AsyncPqStream<S>, AuthError> {
-        let ephem_kem = KemKeypair::generate();
-        let client_hello = ClientHello {
-            client_nonce: random_bytes::<32>(),
-            ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
-            cluster_fp: cfg.verifier.cluster_fp(),
-            ring_epoch: cfg.verifier.ring_epoch(),
-            crl_rev: cfg.verifier.crl_rev(),
-            policy_rev: cfg.verifier.policy_rev(),
-        };
-        let f1_bytes = serde_json::to_vec(&client_hello)
-            .map_err(|e| AuthError::Handshake(format!("encode client hello: {e}")))?;
-
+        let (hs, f1_bytes) = ClientHandshake::start(cfg)?;
         stream.write_all(APQT_PREFACE).await?;
         write_async_frame(&mut stream, &f1_bytes).await?;
 
         let f2a_bytes = read_async_frame(&mut stream).await?;
-        let server_hello: ServerHelloClear = serde_json::from_slice(&f2a_bytes)
-            .map_err(|e| AuthError::Handshake(format!("decode server hello: {e}")))?;
-
-        let mut ss = ephem_kem.decapsulate(&server_hello.kem_ct)?;
-        let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
-        hs_input.extend_from_slice(&f1_bytes);
-        hs_input.extend_from_slice(&f2a_bytes);
-        let hs_transcript = sha256(&hs_input);
-        let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
-
         let f2b_ct = read_async_frame(&mut stream).await?;
-        let f2b_plain = aead_open(
-            &hs_keys.s2c_key,
-            &build_nonce(&hs_keys.s2c_iv, 0),
-            b"apqt-f2b",
-            &f2b_ct,
-        )?;
-        let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
-            .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
-        cfg.apply_ring_updates(&server_auth.ring_updates)?;
-        cfg.apply_crl_update(server_auth.crl_update.clone())?;
-        cfg.apply_policy_update(server_auth.policy_update.clone())?;
-
-        let verified_server = cfg
-            .verifier
-            .verify_cert(&server_auth.cert, now_unix_secs())?;
-        let server_digest = build_server_auth_digest(
-            &hs_transcript,
-            &server_auth.cert,
-            server_auth.crl_update.as_ref(),
-        )?;
-        verified_server.sign_pk.verify_domain_b64(
-            DOMAIN_SERVER_AUTH,
-            &server_digest,
-            &server_auth.sig_b64,
-        )?;
-
-        let client_crl_update = if server_auth
-            .crl_update
-            .as_ref()
-            .map(|c| c.payload.rev)
-            .unwrap_or(0)
-            < cfg.verifier.crl_rev()
-        {
-            Some(cfg.verifier.current_crl())
-        } else {
-            None
-        };
-        let client_digest = build_client_auth_digest(
-            &hs_transcript,
-            &f2b_plain,
-            &cfg.cert,
-            client_crl_update.as_ref(),
-        )?;
-        let client_sig = cfg
-            .identity
-            .signing
-            .sign_domain_b64(DOMAIN_CLIENT_AUTH, &client_digest);
-        let client_policy_update = if server_auth
-            .policy_update
-            .as_ref()
-            .map(|p| p.payload.rev)
-            .unwrap_or(0)
-            < cfg.verifier.policy_rev()
-        {
-            cfg.verifier.current_policy()
-        } else {
-            None
-        };
-        let client_ring_updates = if cfg.verifier.ring_epoch() > server_auth.ring_epoch {
-            cfg.verifier.ring_updates_since(server_auth.ring_epoch)
-        } else {
-            Vec::new()
-        };
-        let client_auth = AuthFlight {
-            cert: (*cfg.cert).clone(),
-            ring_epoch: cfg.verifier.ring_epoch(),
-            ring_updates: client_ring_updates,
-            crl_update: client_crl_update,
-            policy_update: client_policy_update,
-            sig_b64: client_sig,
-        };
-        let f3_plain = serde_json::to_vec(&client_auth)
-            .map_err(|e| AuthError::Handshake(format!("encode client auth: {e}")))?;
-        let f3_ct = aead_seal(
-            &hs_keys.c2s_key,
-            &build_nonce(&hs_keys.c2s_iv, 0),
-            b"apqt-f3",
-            &f3_plain,
-        )?;
+        let (f3_ct, cipher, peer) = hs.finish(cfg, &f2a_bytes, &f2b_ct)?;
         write_async_frame(&mut stream, &f3_ct).await?;
-
-        let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
-        final_in.extend_from_slice(&hs_transcript);
-        final_in.extend_from_slice(&f2b_plain);
-        final_in.extend_from_slice(&f3_plain);
-        let final_transcript = sha256(&final_in);
-        let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
-        ss.zeroize();
 
         Ok(AsyncPqStream {
             inner: stream,
-            cipher: RecordCipherState::for_client(&app_keys),
+            cipher,
             read_phase: ReadPhase::Header {
                 buf: [0u8; 4],
                 filled: 0,
@@ -1128,11 +1086,7 @@ mod async_pq {
             plain_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
-            peer: PqHandshakeResult::new(
-                verified_server.caller,
-                server_auth.cert,
-                Arc::clone(&cfg.verifier),
-            ),
+            peer,
         })
     }
 
@@ -1151,111 +1105,16 @@ mod async_pq {
         }
 
         let f1_bytes = read_async_frame(&mut stream).await?;
-        let client_hello: ClientHello = serde_json::from_slice(&f1_bytes)
-            .map_err(|e| AuthError::Handshake(format!("decode client hello: {e}")))?;
-        let local_cluster_fp = cfg.verifier.cluster_fp();
-        if !ct_eq(
-            client_hello.cluster_fp.as_bytes(),
-            local_cluster_fp.as_bytes(),
-        ) {
-            return Err(AuthError::CertRejected("cluster_fp mismatch".into()));
-        }
-        let client_ek = KemPublicKey::from_bytes(&client_hello.ephem_kem_ek)?;
-        let (kem_ct, mut ss) = client_ek.encapsulate();
-
-        let server_hello = ServerHelloClear {
-            server_nonce: random_bytes::<32>(),
-            kem_ct,
-        };
-        let f2a_bytes = serde_json::to_vec(&server_hello)
-            .map_err(|e| AuthError::Handshake(format!("encode server hello: {e}")))?;
-
-        let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
-        hs_input.extend_from_slice(&f1_bytes);
-        hs_input.extend_from_slice(&f2a_bytes);
-        let hs_transcript = sha256(&hs_input);
-        let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
-
-        let ring_updates = if cfg.verifier.ring_epoch() > client_hello.ring_epoch {
-            cfg.verifier.ring_updates_since(client_hello.ring_epoch)
-        } else {
-            Vec::new()
-        };
-        let crl_update = if cfg.verifier.crl_rev() > client_hello.crl_rev {
-            Some(cfg.verifier.current_crl())
-        } else {
-            None
-        };
-        let policy_update = if cfg.verifier.policy_rev() > client_hello.policy_rev {
-            cfg.verifier.current_policy()
-        } else {
-            None
-        };
-        let server_digest =
-            build_server_auth_digest(&hs_transcript, &cfg.cert, crl_update.as_ref())?;
-        let server_sig = cfg
-            .identity
-            .signing
-            .sign_domain_b64(DOMAIN_SERVER_AUTH, &server_digest);
-        let server_auth = AuthFlight {
-            cert: (*cfg.cert).clone(),
-            ring_epoch: cfg.verifier.ring_epoch(),
-            ring_updates,
-            crl_update,
-            policy_update,
-            sig_b64: server_sig,
-        };
-        let f2b_plain = serde_json::to_vec(&server_auth)
-            .map_err(|e| AuthError::Handshake(format!("encode server auth: {e}")))?;
-        let f2b_ct = aead_seal(
-            &hs_keys.s2c_key,
-            &build_nonce(&hs_keys.s2c_iv, 0),
-            b"apqt-f2b",
-            &f2b_plain,
-        )?;
-
+        let (hs, f2a_bytes, f2b_ct) = ServerHandshake::accept_client_hello(cfg, &f1_bytes)?;
         write_async_frame(&mut stream, &f2a_bytes).await?;
         write_async_frame(&mut stream, &f2b_ct).await?;
 
         let f3_ct = read_async_frame(&mut stream).await?;
-        let f3_plain = aead_open(
-            &hs_keys.c2s_key,
-            &build_nonce(&hs_keys.c2s_iv, 0),
-            b"apqt-f3",
-            &f3_ct,
-        )?;
-        let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
-            .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
-        cfg.apply_ring_updates(&client_auth.ring_updates)?;
-        cfg.apply_crl_update(client_auth.crl_update.clone())?;
-        cfg.apply_policy_update(client_auth.policy_update.clone())?;
-
-        let verified_client = cfg
-            .verifier
-            .verify_cert(&client_auth.cert, now_unix_secs())?;
-        let client_digest = build_client_auth_digest(
-            &hs_transcript,
-            &f2b_plain,
-            &client_auth.cert,
-            client_auth.crl_update.as_ref(),
-        )?;
-        verified_client.sign_pk.verify_domain_b64(
-            DOMAIN_CLIENT_AUTH,
-            &client_digest,
-            &client_auth.sig_b64,
-        )?;
-
-        let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
-        final_in.extend_from_slice(&hs_transcript);
-        final_in.extend_from_slice(&f2b_plain);
-        final_in.extend_from_slice(&f3_plain);
-        let final_transcript = sha256(&final_in);
-        let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
-        ss.zeroize();
+        let (cipher, peer) = hs.finish(cfg, &f3_ct)?;
 
         Ok(AsyncPqStream {
             inner: stream,
-            cipher: RecordCipherState::for_server(&app_keys),
+            cipher,
             read_phase: ReadPhase::Header {
                 buf: [0u8; 4],
                 filled: 0,
@@ -1264,11 +1123,7 @@ mod async_pq {
             plain_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
-            peer: PqHandshakeResult::new(
-                verified_client.caller,
-                client_auth.cert,
-                Arc::clone(&cfg.verifier),
-            ),
+            peer,
         })
     }
 }

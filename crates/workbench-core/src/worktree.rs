@@ -189,43 +189,7 @@ pub fn detect_git_status(cwd: &Path) -> (Option<String>, bool) {
 
 /// Create a new named branch worktree (`git worktree add -b <branch> <dest> HEAD`) and return the
 /// canonical repository root.
-pub fn create_named_git_worktree(
-    base_cwd: &Path,
-    dest: &Path,
-    branch: &str,
-) -> Result<PathBuf, String> {
-    let top = Command::new("git")
-        .arg("-C")
-        .arg(base_cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed checking git repository: {e}"))?;
-    if !top.status.success() {
-        return Err(
-            "`workspace: worktree` requires a git repository (use `direct` for non-git directories)"
-                .to_owned(),
-        );
-    }
-    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
-    if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["worktree", "add", "-b", branch])
-        .arg(dest)
-        .arg("HEAD")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed spawning `git worktree add`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`git worktree add` failed: {}", stderr.trim()));
-    }
-    Ok(repo_root)
-}
+pub use workbench_proto::create_named_git_worktree;
 
 /// Create a detached `git worktree` under `dest` anchored to the current repository's `HEAD`.
 ///

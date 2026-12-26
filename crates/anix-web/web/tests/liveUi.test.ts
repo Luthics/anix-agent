@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  asBool,
+  asNum,
+  asStr,
   evalExpr,
   evaluateDocumentVars,
   extractBoundVarName,
@@ -272,5 +275,22 @@ describe('streaming SVG progressive recovery', () => {
     const docClosed = parseLiveUi(standalone, false);
     expect(docClosed.incompleteTail).toBe(true);
     expect(docClosed.rootIds).toEqual([]);
+  });
+
+  test('coercion helpers asNum, asStr, and asBool handle mixed inputs safely', () => {
+    expect(asNum(42, 0)).toBe(42);
+    expect(asNum('1,234.5', 0)).toBe(1234.5);
+    expect(asNum('nope', 9)).toBe(9);
+    expect(asNum(Number.NaN, 7)).toBe(7);
+
+    expect(asStr(null, 'fb')).toBe('fb');
+    expect(asStr(undefined, 'fb')).toBe('fb');
+    expect(asStr(123, 'fb')).toBe('123');
+
+    expect(asBool(true)).toBe(true);
+    expect(asBool(0, true)).toBe(false);
+    expect(asBool('yes')).toBe(true);
+    expect(asBool('NO', true)).toBe(false);
+    expect(asBool('maybe', true)).toBe(true);
   });
 });

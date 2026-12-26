@@ -11,6 +11,119 @@ use serde_json::{Map, Value};
 use crate::timeline::{ToolCallDetail, ToolCallMeta, ToolCategory, ToolChipTone, ToolParamChip};
 use crate::{PlanStep, PlanStepStatus};
 
+/// Parse an ACP/vendor `cost` field (bare USD number or `{amount|usd, currency}` object).
+pub fn parse_acp_cost_usd(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
+        return Some(n);
+    }
+    let obj = v.as_object()?;
+    if let Some(cur) = obj.get("currency").and_then(Value::as_str)
+        && !cur.trim().is_empty()
+        && !cur.eq_ignore_ascii_case("USD")
+    {
+        return None;
+    }
+    obj.get("amount")
+        .or_else(|| obj.get("usd"))
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+/// Parse an ACP/vendor `usage` JSON payload into Anix's normalized inclusive-input [`TokenUsage`].
+///
+/// Handles both inclusive OpenAI-style totals and exclusive Anthropic/Antigravity input counts
+/// (including Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens` when
+/// `totalTokens` is omitted).
+pub fn parse_acp_usage_value(v: &Value) -> Option<anix_proto::provider::TokenUsage> {
+    let raw_input = v
+        .get("inputTokens")
+        .or_else(|| v.get("input_tokens"))
+        .or_else(|| v.get("promptTokens"))
+        .or_else(|| v.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = v
+        .get("outputTokens")
+        .or_else(|| v.get("output_tokens"))
+        .or_else(|| v.get("completionTokens"))
+        .or_else(|| v.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached = v
+        .get("cachedReadTokens")
+        .or_else(|| v.get("cached_tokens"))
+        .or_else(|| v.get("cached_input_tokens"))
+        .or_else(|| v.get("cache_read_input_tokens"))
+        .or_else(|| v.get("cacheReadTokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let cache_write = v
+        .get("cachedWriteTokens")
+        .or_else(|| v.get("cache_write_tokens"))
+        .or_else(|| v.get("cache_creation_input_tokens"))
+        .or_else(|| v.get("cache_write_input_tokens"))
+        .or_else(|| v.get("cacheWriteTokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let reasoning = v
+        .get("thoughtTokens")
+        .or_else(|| v.get("thoughtsTokens"))
+        .or_else(|| v.get("reasoning_tokens"))
+        .or_else(|| v.get("reasoning_output_tokens"))
+        .or_else(|| {
+            v.get("output_tokens_details").and_then(|d| {
+                d.get("thinking_tokens")
+                    .or_else(|| d.get("reasoning_tokens"))
+            })
+        })
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let total_tokens = v
+        .get("totalTokens")
+        .or_else(|| v.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let cost = v.get("cost").and_then(parse_acp_cost_usd);
+
+    if raw_input == 0 && output == 0 && cached.is_none() && reasoning.is_none() && cost.is_none() {
+        return None;
+    }
+
+    let cached_sum = cached.unwrap_or(0).saturating_add(cache_write.unwrap_or(0));
+    let input_is_exclusive = if cached_sum == 0 {
+        false
+    } else if raw_input < cached_sum {
+        true
+    } else if let Some(total) = total_tokens {
+        let thought = reasoning.unwrap_or(0);
+        let excl_base = raw_input.saturating_add(cached_sum).saturating_add(output);
+        let incl_base = raw_input.saturating_add(output);
+        let dist_excl = total
+            .abs_diff(excl_base)
+            .min(total.abs_diff(excl_base.saturating_add(thought)));
+        let dist_incl = total
+            .abs_diff(incl_base)
+            .min(total.abs_diff(incl_base.saturating_add(thought)));
+        dist_excl < dist_incl
+    } else {
+        v.get("cache_read_input_tokens").is_some() || v.get("cache_creation_input_tokens").is_some()
+    };
+    let input = if input_is_exclusive {
+        raw_input.saturating_add(cached_sum)
+    } else {
+        raw_input
+    };
+
+    Some(anix_proto::provider::TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cached_tokens: cached,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+        cost,
+    })
+}
+
 /// Strip namespace prefixes like `default_api:read_file`, `functions.exec_command`, `mcp__srv__tool`,
 /// and `run update_steps` to recover the canonical lowercase tool basename.
 pub fn normalize_tool_leaf(raw_name: &str) -> String {

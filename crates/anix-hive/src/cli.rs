@@ -1316,33 +1316,7 @@ fn extract_port_from_addr(addr: &str) -> Option<u16> {
 }
 
 fn parse_duration_secs(raw: &str) -> Result<u64, String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if let Ok(n) = s.parse::<u64>() {
-        return Ok(n.max(30));
-    }
-    if let Some(num) = s.strip_suffix('s')
-        && let Ok(n) = num.parse::<u64>()
-    {
-        return Ok(n.max(30));
-    }
-    if let Some(num) = s.strip_suffix('m')
-        && let Ok(n) = num.parse::<u64>()
-    {
-        return Ok(n.saturating_mul(60).max(30));
-    }
-    if let Some(num) = s.strip_suffix('h')
-        && let Ok(n) = num.parse::<u64>()
-    {
-        return Ok(n.saturating_mul(3600).max(30));
-    }
-    if let Some(num) = s.strip_suffix('d')
-        && let Ok(n) = num.parse::<u64>()
-    {
-        return Ok(n.saturating_mul(86_400).max(30));
-    }
-    Err(format!(
-        "invalid duration `{raw}` (expected seconds or e.g. `10m`, `1h`, `1d`)"
-    ))
+    workbench_proto::parse_duration_secs(raw).map(|n| n.max(30))
 }
 
 fn identity_store_for_cfg(cfg: &HiveStackConfig) -> hive_auth::IdentityStore {

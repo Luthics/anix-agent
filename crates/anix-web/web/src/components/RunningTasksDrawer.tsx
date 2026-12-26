@@ -1,20 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Bot,
   ChevronDown,
   ChevronRight,
   Cpu,
   ExternalLink,
   Loader2,
   RefreshCw,
-  Skull,
-  Square,
-  Terminal,
 } from 'lucide-react';
 import { cancelSessionTask, fetchSessionTasks } from '../api';
-import { fmtBytes, fmtDuration } from '../lib/format';
+import { fmtDuration } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import {
+  AgentTaskRow,
+  ProcessTaskRow,
+  STALLED_MS,
+  SubagentTaskRow,
+  useLiveDriftMs,
+} from './TaskRows';
 import type {
   ActiveSubagentSnapshot,
   ActiveToolSnapshot,
@@ -24,8 +27,6 @@ import type {
   WorkerSnapshot,
 } from '../types';
 
-const STALLED_MS = 300_000;
-
 interface RunningTasksDrawerProps {
   sessionId: string;
   activeNodeId?: string | null;
@@ -33,11 +34,6 @@ interface RunningTasksDrawerProps {
   footerLabel: string;
   isBusy: boolean;
   onOpenTasksView?: () => void;
-}
-
-function fmtRssKb(kb: number): string {
-  if (!kb || kb <= 0) return '0 B';
-  return fmtBytes(kb * 1024);
 }
 
 export function RunningTasksDrawer({
@@ -54,18 +50,10 @@ export function RunningTasksDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [tickMs, setTickMs] = useState<number>(() => Date.now());
-  const sampledAtClientRef = useRef<number>(Date.now());
-  const workerSnapshotAtRef = useRef<number>(Date.now());
 
   const activeTools: ActiveToolSnapshot[] = focusedWorker?.active_tools ?? [];
   const bgTasks: BackgroundTaskSnapshot[] = focusedWorker?.background_tasks ?? [];
   const activeSubagents: ActiveSubagentSnapshot[] = focusedWorker?.active_subagents ?? [];
-
-  // Track when worker snapshot updates so local elapsed tickers stay smooth without polling.
-  useEffect(() => {
-    workerSnapshotAtRef.current = Date.now();
-  }, [focusedWorker]);
 
   // Reset drawer state on session/node switch.
   useEffect(() => {
@@ -80,7 +68,6 @@ export function RunningTasksDrawer({
       if (!silent) setLoading(true);
       try {
         const res = await fetchSessionTasks(sessionId, activeNodeId ?? null);
-        sampledAtClientRef.current = Date.now();
         setData(res);
         setError(null);
       } catch (err) {
@@ -107,14 +94,8 @@ export function RunningTasksDrawer({
   // Lightweight 1s visual clock ONLY when something is running or drawer is expanded.
   const hasAnyLiveItem =
     isBusy || activeTools.length > 0 || bgTasks.length > 0 || activeSubagents.length > 0;
-  useEffect(() => {
-    if (!hasAnyLiveItem && !expanded) return;
-    const id = window.setInterval(() => setTickMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [hasAnyLiveItem, expanded]);
-
-  const snapshotDriftMs = Math.max(0, tickMs - workerSnapshotAtRef.current);
-  const apiDriftMs = Math.max(0, tickMs - sampledAtClientRef.current);
+  const snapshotDriftMs = useLiveDriftMs(hasAnyLiveItem || expanded, focusedWorker);
+  const apiDriftMs = useLiveDriftMs(expanded && data !== null, data);
 
   const summary = useMemo(() => {
     const toolCount = Math.max(activeTools.length, data?.tasks.length ?? 0);
@@ -187,81 +168,21 @@ export function RunningTasksDrawer({
   const sharedProcs = data?.shared_processes ?? [];
 
   const renderProcessRow = (proc: OsProcessTaskDto, shared = false) => {
-    const liveSecs = proc.elapsed_secs + Math.floor(apiDriftMs / 1000);
-    const isStalled = proc.stalled || liveSecs >= 300;
     const termKey = `proc-term-${proc.pid}`;
     const killKey = `proc-kill-${proc.pid}`;
     return (
-      <div
+      <ProcessTaskRow
         key={`${shared ? 'shared' : 'proc'}-${proc.pid}`}
-        className={`anix-rt-row${isStalled ? ' stalled' : ''}`}
-      >
-        <div className="anix-rt-row-main">
-          <div className="anix-rt-row-head">
-            <span className="anix-rt-badge pid">PID {proc.pid}</span>
-            {shared && <span className="anix-rt-badge shared">{t('tasks.shared_pool')}</span>}
-            {!shared && proc.attribution === 'cwd' && (
-              <span className="anix-rt-badge muted">{t('tasks.cwd_match')}</span>
-            )}
-            <span className="anix-rt-name">{proc.name}</span>
-            <span className="anix-rt-meta">
-              {fmtDuration(liveSecs * 1000)} · {fmtRssKb(proc.total_rss_kb)} ·{' '}
-              {proc.total_cpu_pct.toFixed(1)}%
-              {proc.child_count > 0 ? ` · +${proc.child_count}` : ''}
-            </span>
-            {isStalled && (
-              <span className="anix-rt-badge stalled">
-                <AlertTriangle size={10.5} />
-                <span>{t('tasks.stalled')}</span>
-              </span>
-            )}
-          </div>
-          <div className="anix-rt-cmd" title={proc.cmdline}>
-            {proc.cmdline}
-          </div>
-          {proc.active_child_cmdline && proc.active_child_cmdline !== proc.cmdline && (
-            <div className="anix-rt-subcmd" title={proc.active_child_cmdline}>
-              ↳ {proc.active_child_cmdline}
-            </div>
-          )}
-        </div>
-        {proc.killable && (
-          <div className="anix-rt-actions">
-            <button
-              type="button"
-              className="anix-rt-action-btn danger"
-              disabled={busyAction !== null}
-              onClick={() =>
-                handleCancel(termKey, { kind: 'process', pid: proc.pid, force: false })
-              }
-              title={t('tasks.terminate_pid_tip', { pid: proc.pid })}
-            >
-              {busyAction === termKey ? (
-                <Loader2 size={11} className="anix-spin" />
-              ) : (
-                <Square size={10.5} />
-              )}
-              <span>{t('tasks.stop_pid')}</span>
-            </button>
-            <button
-              type="button"
-              className="anix-rt-action-btn kill"
-              disabled={busyAction !== null}
-              onClick={() =>
-                handleCancel(killKey, { kind: 'process', pid: proc.pid, force: true })
-              }
-              title={t('tasks.force_kill_tip', { pid: proc.pid })}
-            >
-              {busyAction === killKey ? (
-                <Loader2 size={11} className="anix-spin" />
-              ) : (
-                <Skull size={11} />
-              )}
-              <span>{t('tasks.force_kill')}</span>
-            </button>
-          </div>
-        )}
-      </div>
+        proc={proc}
+        driftMs={apiDriftMs}
+        shared={shared}
+        showCwdBadge
+        disabled={busyAction !== null}
+        terminating={busyAction === termKey}
+        forceKilling={busyAction === killKey}
+        onTerminate={() => handleCancel(termKey, { kind: 'process', pid: proc.pid, force: false })}
+        onForceKill={() => handleCancel(killKey, { kind: 'process', pid: proc.pid, force: true })}
+      />
     );
   };
 
@@ -366,123 +287,39 @@ export function RunningTasksDrawer({
           {data && data.tasks.length > 0 && (
             <div className="anix-rt-section">
               {data.tasks.map((task) => {
-                const liveMs = task.elapsed_ms + apiDriftMs;
-                const isStalled = task.stalled || liveMs >= STALLED_MS;
                 const proc = task.matched_process;
                 const cancelKey = `task-${task.kind}-${task.id}`;
                 const killKey = proc ? `task-kill-${proc.pid}` : '';
                 const forceKey = proc ? `task-force-${proc.pid}` : '';
+                const canCancel =
+                  task.cancellable || task.kind === 'terminal' || task.kind === 'tool_call';
                 return (
-                  <div
+                  <AgentTaskRow
                     key={`${task.worker_id}:${task.kind}:${task.id}`}
-                    className={`anix-rt-row${isStalled ? ' stalled' : ''}`}
-                  >
-                    <div className="anix-rt-row-main">
-                      <div className="anix-rt-row-head">
-                        <Terminal size={12} className="anix-rt-icon" />
-                        <span className="anix-rt-name">{task.name}</span>
-                        {task.backgrounded && (
-                          <span className="anix-rt-badge accent">{t('tasks.background')}</span>
-                        )}
-                        {task.kind === 'terminal' && (
-                          <span className="anix-rt-badge muted">terminal</span>
-                        )}
-                        <span className="anix-rt-meta">{fmtDuration(liveMs)}</span>
-                        {proc && (
-                          <span className="anix-rt-meta">
-                            · PID {proc.pid} · {fmtRssKb(proc.total_rss_kb)} ·{' '}
-                            {proc.total_cpu_pct.toFixed(1)}%
-                          </span>
-                        )}
-                        {isStalled && (
-                          <span className="anix-rt-badge stalled">
-                            <AlertTriangle size={10.5} />
-                            <span>{t('tasks.stalled')}</span>
-                          </span>
-                        )}
-                      </div>
-                      {task.cmd && (
-                        <div className="anix-rt-cmd" title={task.cmd}>
-                          {task.cmd}
-                        </div>
-                      )}
-                      {proc?.active_child_cmdline && proc.active_child_cmdline !== task.cmd && (
-                        <div className="anix-rt-subcmd" title={proc.active_child_cmdline}>
-                          ↳ {proc.active_child_cmdline}
-                        </div>
-                      )}
-                    </div>
-                    <div className="anix-rt-actions">
-                      {(task.cancellable || task.kind === 'terminal' || task.kind === 'tool_call') && (
-                        <button
-                          type="button"
-                          className="anix-rt-action-btn"
-                          disabled={busyAction !== null}
-                          onClick={() =>
+                    task={task}
+                    driftMs={apiDriftMs}
+                    showTerminalBadge
+                    disabled={busyAction !== null}
+                    cancelling={busyAction === cancelKey}
+                    terminatingProc={Boolean(killKey && busyAction === killKey)}
+                    forceKillingProc={Boolean(forceKey && busyAction === forceKey)}
+                    onCancel={
+                      canCancel
+                        ? () =>
                             handleCancel(cancelKey, {
                               kind: task.kind === 'terminal' ? 'terminal' : 'tool_call',
                               worker_id: task.worker_id,
                               task_id: task.terminal_id || task.id,
                             })
-                          }
-                          title={t('tasks.cancel_acp_task_tip')}
-                        >
-                          {busyAction === cancelKey ? (
-                            <Loader2 size={11} className="anix-spin" />
-                          ) : (
-                            <Square size={10.5} />
-                          )}
-                          <span>{t('tasks.cancel')}</span>
-                        </button>
-                      )}
-                      {proc && proc.killable && (
-                        <>
-                          <button
-                            type="button"
-                            className="anix-rt-action-btn danger"
-                            disabled={busyAction !== null}
-                            onClick={() =>
-                              handleCancel(killKey, {
-                                kind: 'process',
-                                pid: proc.pid,
-                                force: false,
-                              })
-                            }
-                            title={t('tasks.terminate_pid_tip', { pid: proc.pid })}
-                          >
-                            {busyAction === killKey ? (
-                              <Loader2 size={11} className="anix-spin" />
-                            ) : (
-                              <Square size={10.5} />
-                            )}
-                            <span>{t('tasks.stop_pid')}</span>
-                          </button>
-                          {isStalled && (
-                            <button
-                              type="button"
-                              className="anix-rt-action-btn kill"
-                              disabled={busyAction !== null}
-                              onClick={() =>
-                                handleCancel(forceKey, {
-                                  kind: 'process',
-                                  pid: proc.pid,
-                                  force: true,
-                                })
-                              }
-                              title={t('tasks.force_kill_tip', { pid: proc.pid })}
-                            >
-                              {busyAction === forceKey ? (
-                                <Loader2 size={11} className="anix-spin" />
-                              ) : (
-                                <Skull size={11} />
-                              )}
-                              <span>{t('tasks.force_kill')}</span>
-                            </button>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  </div>
+                        : undefined
+                    }
+                    onTerminateProc={(pid) =>
+                      handleCancel(killKey, { kind: 'process', pid, force: false })
+                    }
+                    onForceKillProc={(pid) =>
+                      handleCancel(forceKey, { kind: 'process', pid, force: true })
+                    }
+                  />
                 );
               })}
             </div>
@@ -492,46 +329,22 @@ export function RunningTasksDrawer({
             <div className="anix-rt-section">
               <div className="anix-rt-section-label">{t('tasks.subagents_section')}</div>
               {data.subagents.map((sub) => {
-                const liveMs = sub.elapsed_ms + apiDriftMs;
                 const stopKey = `sub-${sub.id}`;
                 return (
-                  <div key={`${sub.worker_id}:${sub.id}`} className="anix-rt-row">
-                    <div className="anix-rt-row-main">
-                      <div className="anix-rt-row-head">
-                        <Bot size={12} className="anix-rt-icon" />
-                        <span className="anix-rt-name">{sub.agent}</span>
-                        {sub.model && <span className="anix-rt-badge muted">{sub.model}</span>}
-                        {sub.pid && <span className="anix-rt-badge pid">PID {sub.pid}</span>}
-                        <span className="anix-rt-meta">{fmtDuration(liveMs)}</span>
-                      </div>
-                      {sub.task && (
-                        <div className="anix-rt-cmd" title={sub.task}>
-                          {sub.task}
-                        </div>
-                      )}
-                    </div>
-                    <div className="anix-rt-actions">
-                      <button
-                        type="button"
-                        className="anix-rt-action-btn danger"
-                        disabled={busyAction !== null}
-                        onClick={() =>
-                          handleCancel(stopKey, {
-                            kind: 'subagent',
-                            task_id: sub.id,
-                            pid: sub.pid ?? undefined,
-                          })
-                        }
-                      >
-                        {busyAction === stopKey ? (
-                          <Loader2 size={11} className="anix-spin" />
-                        ) : (
-                          <Square size={10.5} />
-                        )}
-                        <span>{t('tasks.stop')}</span>
-                      </button>
-                    </div>
-                  </div>
+                  <SubagentTaskRow
+                    key={`${sub.worker_id}:${sub.id}`}
+                    sub={sub}
+                    driftMs={apiDriftMs}
+                    disabled={busyAction !== null}
+                    stopping={busyAction === stopKey}
+                    onStop={() =>
+                      handleCancel(stopKey, {
+                        kind: 'subagent',
+                        task_id: sub.id,
+                        pid: sub.pid ?? undefined,
+                      })
+                    }
+                  />
                 );
               })}
             </div>

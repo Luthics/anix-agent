@@ -10,7 +10,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::proc_tree::{FileLock, ensure_dir_0700, is_pid_alive, open_append_0600};
+use crate::proc_tree::{
+    FileLock, ensure_dir_0700, is_pid_alive, kill_pid_tree, open_append_0600,
+};
 use crate::spec::{OnInterruptPolicy, WorkflowMetadata, WorkflowScope};
 use crate::{ENV_WF_HOME, JOURNAL_VERSION, MAX_INLINE_STDOUT_BYTES};
 
@@ -467,6 +469,33 @@ impl RunStore {
             .map_err(|e| format!("failed encoding by-key mapping: {e}"))?;
         workbench_proto::write_file_atomic_0600(&path, &bytes)
             .map_err(|e| format!("failed writing by-key mapping: {e}"))
+    }
+
+    /// Cancel a workflow run (resolving prefix/exact ID), terminate its live runner process tree
+    /// if any, clear all active wait/queue states (`waiting_ask`, `waiting_until_unix`,
+    /// `waiting_wait_step_id`, `waiting_session`, `queued`), mark it `Cancelled` with exit code
+    /// `130`, and persist `meta.json`.
+    pub fn cancel_run(&self, raw_run_id: &str, stop_reason: Option<&str>) -> Result<RunMeta, String> {
+        let run_id = self.resolve_run_id(raw_run_id)?;
+        let mut meta = self.load_meta(&run_id)?;
+        if let Some(pid) = meta.runner_pid.take()
+            && is_pid_alive(pid)
+        {
+            kill_pid_tree(pid);
+        }
+        meta.status = RunStatus::Cancelled;
+        meta.waiting_ask = None;
+        meta.waiting_until_unix = None;
+        meta.waiting_wait_step_id = None;
+        meta.waiting_session = None;
+        meta.queued = false;
+        if let Some(reason) = stop_reason {
+            meta.stop_reason = Some(reason.to_owned());
+        }
+        meta.exit_code = Some(130);
+        meta.updated_at = workbench_proto::now_rfc3339();
+        self.save_meta(&meta)?;
+        Ok(meta)
     }
 
     /// Permanently discard an ephemeral no-op run (`wf stop --discard`), removing its run
@@ -1250,6 +1279,64 @@ mod tests {
             store.lookup_run_by_key(dk).as_deref(),
             Some(meta.run_id.as_str())
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cancel_run_clears_all_wait_and_queue_states() {
+        let tmp = std::env::temp_dir().join(format!("anix-wf-cancel-{}", Uuid::new_v4().simple()));
+        let script = tmp.join("wait.sh");
+        ensure_dir_0700(&tmp).unwrap();
+        fs::write(&script, "#!/bin/sh\necho wait\n").unwrap();
+
+        let store = RunStore::from_root(tmp.join("runs"));
+        let mut meta = store
+            .create_run_with_options(
+                "wait-job",
+                &script,
+                &tmp,
+                WorkflowScope::User,
+                "manual",
+                BTreeMap::new(),
+                WorkflowMetadata::default(),
+                CreateRunOptions {
+                    queued: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        meta.status = RunStatus::Waiting;
+        meta.waiting_until_unix = Some(workbench_proto::now_unix_secs() + 600);
+        meta.waiting_wait_step_id = Some("wait_s#1".into());
+        meta.waiting_session = Some(WaitingSessionState {
+            step_id: "wait_s#1".into(),
+            session_id: "s-123456".into(),
+            node: None,
+            deadline_unix: workbench_proto::now_unix_secs() + 600,
+            created_at: workbench_proto::now_rfc3339(),
+        });
+        store.save_meta(&meta).unwrap();
+
+        let cancelled = store
+            .cancel_run(&meta.run_id, Some("replaced by cron trigger"))
+            .unwrap();
+        assert_eq!(cancelled.status, RunStatus::Cancelled);
+        assert!(cancelled.waiting_ask.is_none());
+        assert!(cancelled.waiting_until_unix.is_none());
+        assert!(cancelled.waiting_wait_step_id.is_none());
+        assert!(cancelled.waiting_session.is_none());
+        assert!(!cancelled.queued);
+        assert_eq!(
+            cancelled.stop_reason.as_deref(),
+            Some("replaced by cron trigger")
+        );
+        assert_eq!(cancelled.exit_code, Some(130));
+
+        let reloaded = store.load_meta(&meta.run_id).unwrap();
+        assert_eq!(reloaded.status, RunStatus::Cancelled);
+        assert!(reloaded.waiting_session.is_none());
+        assert!(!reloaded.queued);
 
         let _ = fs::remove_dir_all(&tmp);
     }

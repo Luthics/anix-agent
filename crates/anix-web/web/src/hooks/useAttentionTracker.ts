@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { ApiError, postAttentionPulse } from '../api';
+import { sameSpanContext } from '../lib/attentionMath';
 import { readStorageString, writeStorageJson, writeStorageString } from '../lib/storage';
 import type {
   AttentionDevice,
@@ -45,9 +46,9 @@ interface LocalSpanTracker {
   device: AttentionDevice;
   kind: AttentionKind;
   view: string;
-  nodeId: string | null;
-  sessionId: string | null;
-  sessionTitle: string | null;
+  node_id: string | null;
+  session_id: string | null;
+  session_title: string | null;
   cwd: string | null;
   backend: string | null;
   syncedUpToSec: number;
@@ -101,17 +102,6 @@ function isEditableElement(el: Element | null): boolean {
   return (el as HTMLElement).isContentEditable === true;
 }
 
-function sameSpanContext(a: LocalSpanTracker, b: Omit<LocalSpanTracker, 'startSec' | 'lastSec' | 'syncedUpToSec'>): boolean {
-  return (
-    a.device === b.device &&
-    a.kind === b.kind &&
-    a.view === b.view &&
-    a.nodeId === b.nodeId &&
-    a.sessionId === b.sessionId &&
-    a.backend === b.backend
-  );
-}
-
 /**
  * Tracks real human attention (pure reading, composing, reviewing approvals, browsing) on
  * both desktop browsers and mobile Safari / Chrome / PWA without counting locked screens or
@@ -162,9 +152,9 @@ export function useAttentionTracker(input: AttentionContextInput): void {
         device: span.device,
         kind: span.kind,
         view: span.view,
-        node_id: span.nodeId,
-        session_id: span.sessionId,
-        session_title: span.sessionTitle,
+        node_id: span.node_id,
+        session_id: span.session_id,
+        session_title: span.session_title,
         cwd: span.cwd,
         backend: span.backend,
       });
@@ -187,9 +177,9 @@ export function useAttentionTracker(input: AttentionContextInput): void {
         device,
         kind,
         view,
-        nodeId: ctx.nodeId,
-        sessionId: ctx.view === 'chat' ? ctx.sessionId : null,
-        sessionTitle: ctx.view === 'chat' ? ctx.sessionTitle : null,
+        node_id: ctx.nodeId,
+        session_id: ctx.view === 'chat' ? ctx.sessionId : null,
+        session_title: ctx.view === 'chat' ? ctx.sessionTitle : null,
         cwd: ctx.view === 'chat' ? ctx.cwd : null,
         backend: ctx.view === 'chat' ? ctx.backend : null,
       };
@@ -208,9 +198,9 @@ export function useAttentionTracker(input: AttentionContextInput): void {
           device: prevSpan.device,
           kind: prevSpan.kind,
           view: prevSpan.view,
-          node_id: prevSpan.nodeId,
-          session_id: prevSpan.sessionId,
-          session_title: prevSpan.sessionTitle,
+          node_id: prevSpan.node_id,
+          session_id: prevSpan.session_id,
+          session_title: prevSpan.session_title,
           cwd: prevSpan.cwd,
           backend: prevSpan.backend,
           active: false,
@@ -242,7 +232,7 @@ export function useAttentionTracker(input: AttentionContextInput): void {
       // Active pulse: maintain local mirror for offline recovery.
       if (prevSpan && sameSpanContext(prevSpan, curDesc) && tsSec - prevSpan.lastSec <= 90) {
         prevSpan.lastSec = Math.max(prevSpan.lastSec, tsSec);
-        if (curDesc.sessionTitle) prevSpan.sessionTitle = curDesc.sessionTitle;
+        if (curDesc.session_title) prevSpan.session_title = curDesc.session_title;
         if (curDesc.cwd) prevSpan.cwd = curDesc.cwd;
       } else {
         if (prevSpan && prevSpan.lastSec > prevSpan.syncedUpToSec) {
@@ -263,9 +253,9 @@ export function useAttentionTracker(input: AttentionContextInput): void {
         device: curDesc.device,
         kind: curDesc.kind,
         view: curDesc.view,
-        node_id: curDesc.nodeId,
-        session_id: curDesc.sessionId,
-        session_title: curDesc.sessionTitle,
+        node_id: curDesc.node_id,
+        session_id: curDesc.session_id,
+        session_title: curDesc.session_title,
         cwd: curDesc.cwd,
         backend: curDesc.backend,
         active: true,

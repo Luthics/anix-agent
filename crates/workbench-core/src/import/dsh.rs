@@ -30,6 +30,12 @@ struct DshProjCacheEntry {
     first_prompt: Option<String>,
     turn_count: Option<usize>,
     created_at_ms: Option<i64>,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    context_tokens: Option<u64>,
+    context_window: Option<u32>,
 }
 
 /// Telemetry summary extracted from a local DeepSeek Harness (`~/.dsh`) session.
@@ -76,64 +82,14 @@ pub fn find_dsh_session_file(home: &Path, session_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// Inspect cached telemetry (`projcache` + transcript header) for a `dsh` session ID.
-pub fn inspect_dsh_session_telemetry(home: &Path, session_id: &str) -> DshSessionTelemetry {
-    let mut out = DshSessionTelemetry::default();
-    let sid = session_id.trim();
-    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") {
-        return out;
-    }
-    let dsh_home = resolve_dsh_home(home);
-    let cache_path = dsh_home
-        .join("storages")
-        .join("session_projcache")
-        .join("sessions")
-        .join(format!("{sid}.json"));
-    if let Ok(raw) = fs::read_to_string(&cache_path)
-        && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        && let Some(rows) = v.get("record").and_then(|r| r.get("rows"))
-    {
-        if let Some(usage) = rows
-            .get("tokenUsage")
-            .and_then(|r| r.get("val"))
-            .and_then(|val| val.get("totals"))
-        {
-            let uncached = usage
-                .get("uncachedInputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cache_read = usage
-                .get("cacheReadTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let output = usage
-                .get("outputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            out.input_tokens = uncached.saturating_add(cache_read);
-            out.cached_tokens = cache_read;
-            out.output_tokens = output;
-        }
-        if let Some(cp) = rows.get("contextPressure").and_then(|r| r.get("val")) {
-            out.context_tokens = cp
-                .get("pressureTokens")
-                .or_else(|| cp.get("surfaceTokens"))
-                .and_then(Value::as_u64);
-            out.context_window = cp
-                .get("contextWindow")
-                .and_then(Value::as_u64)
-                .and_then(|w| u32::try_from(w.min(u32::MAX as u64)).ok());
-        }
-        if let Some(cnt) = rows
-            .get("titleInput")
-            .and_then(|r| r.get("val"))
-            .and_then(|val| val.get("count"))
-            .and_then(Value::as_u64)
-        {
-            out.turn_count = cnt as usize;
-        }
-    }
-
+/// Scan only the transcript header for model/effort/context-window metadata.
+fn scan_dsh_transcript_header(
+    home: &Path,
+    sid: &str,
+) -> (Option<String>, Option<String>, Option<u32>) {
+    let mut model = None;
+    let mut effort = None;
+    let mut context_window = None;
     if let Some(transcript) = find_dsh_session_file(home, sid)
         && let Ok(reader) = open_maybe_zstd_reader(&transcript)
     {
@@ -155,33 +111,123 @@ pub fn inspect_dsh_session_telemetry(home: &Path, session_id: &str) -> DshSessio
                     if let Some(m) = data.get("model").and_then(Value::as_str)
                         && !m.trim().is_empty()
                     {
-                        out.model = Some(m.trim().to_owned());
+                        model = Some(m.trim().to_owned());
                     }
                     if let Some(eff) = data.get("reasoningEffort").and_then(Value::as_str)
                         && !eff.trim().is_empty()
                     {
-                        out.effort = Some(eff.trim().to_owned());
+                        effort = Some(eff.trim().to_owned());
                     }
                 }
                 Some("request/context") => {
-                    if out.model.is_none()
+                    if model.is_none()
                         && let Some(m) = data.get("model").and_then(Value::as_str)
                         && !m.trim().is_empty()
                     {
-                        out.model = Some(m.trim().to_owned());
+                        model = Some(m.trim().to_owned());
                     }
-                    if out.context_window.is_none()
+                    if context_window.is_none()
                         && let Some(w) = data.get("contextWindow").and_then(Value::as_u64)
                     {
-                        out.context_window = u32::try_from(w.min(u32::MAX as u64)).ok();
+                        context_window = u32::try_from(w.min(u32::MAX as u64)).ok();
                     }
                 }
                 _ => {}
             }
         }
     }
+    (model, effort, context_window)
+}
 
+/// Inspect cached telemetry (`projcache` + transcript header) for a `dsh` session ID.
+pub fn inspect_dsh_session_telemetry(home: &Path, session_id: &str) -> DshSessionTelemetry {
+    let mut out = DshSessionTelemetry::default();
+    let sid = session_id.trim();
+    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return out;
+    }
+    let dsh_home = resolve_dsh_home(home);
+    if let Some(entry) = load_dsh_projcache_entry(&dsh_home, sid) {
+        out.input_tokens = entry.input_tokens;
+        out.cached_tokens = entry.cache_read_tokens;
+        out.output_tokens = entry.output_tokens;
+        out.context_tokens = entry.context_tokens;
+        out.context_window = entry.context_window;
+        if let Some(cnt) = entry.turn_count {
+            out.turn_count = cnt;
+        }
+    }
+
+    let (model, effort, hdr_win) = scan_dsh_transcript_header(home, sid);
+    out.model = model;
+    out.effort = effort;
+    if out.context_window.is_none() {
+        out.context_window = hdr_win;
+    }
     out
+}
+
+/// Single-pass parser for a DSH `projcache/sessions/<id>.json` file for usage analytics
+/// (never double-reads the projcache JSON).
+pub(crate) fn parse_dsh_projcache_telemetry(
+    path: &Path,
+    home: &Path,
+) -> Option<super::TranscriptUsageTelemetry> {
+    let entry = parse_dsh_projcache_path(path)?;
+    if entry.input_tokens == 0 && entry.output_tokens == 0 {
+        return None;
+    }
+    let session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dsh-session")
+        .to_owned();
+    let mtime = {
+        let m = file_mtime_epoch_and_rfc3339(path).0;
+        if m > 0 {
+            m
+        } else {
+            workbench_proto::now_unix_secs()
+        }
+    };
+    let created_secs = entry.created_at_ms.map(|ms| ms / 1000).unwrap_or(mtime);
+    let updated_unix = mtime.max(created_secs);
+    let (hdr_model, hdr_effort, hdr_win) = scan_dsh_transcript_header(home, &session_id);
+    let model = hdr_model.unwrap_or_else(|| "deepseek".to_owned());
+    let title = entry
+        .title
+        .or_else(|| entry.first_prompt.clone())
+        .map(|s| workbench_proto::truncate_single_line(&s, 72))
+        .filter(|s| !s.is_empty());
+
+    Some(super::TranscriptUsageTelemetry {
+        session_id,
+        title,
+        first_user: entry.first_prompt,
+        cwd: entry.cwd,
+        last_model: Some(model.clone()),
+        last_effort: hdr_effort,
+        last_ctx_tokens: entry.context_tokens,
+        ctx_window: entry.context_window.or(hdr_win),
+        last_ts: None,
+        updated_unix,
+        turn_count: entry.turn_count.unwrap_or(1),
+        total_usage_override: None,
+        turns: vec![super::TranscriptTurnUsage {
+            unix_secs: updated_unix,
+            model,
+            usage: anix_proto::provider::TokenUsage {
+                input_tokens: entry.input_tokens,
+                output_tokens: entry.output_tokens,
+                cached_tokens: (entry.cache_read_tokens > 0).then_some(entry.cache_read_tokens),
+                cache_write_tokens: (entry.cache_write_tokens > 0)
+                    .then_some(entry.cache_write_tokens),
+                reasoning_tokens: None,
+                cost: None,
+            },
+            has_visible_text: true,
+        }],
+    })
 }
 
 fn is_dsh_transcript_file(path: &Path) -> bool {
@@ -228,19 +274,7 @@ fn find_dsh_root_for_transcript(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn load_dsh_projcache_entry(dsh_home: &Path, session_id: &str) -> Option<DshProjCacheEntry> {
-    if session_id.is_empty()
-        || session_id.contains('/')
-        || session_id.contains('\\')
-        || session_id.contains("..")
-    {
-        return None;
-    }
-    let path = dsh_home
-        .join("storages")
-        .join("session_projcache")
-        .join("sessions")
-        .join(format!("{session_id}.json"));
+fn parse_dsh_projcache_path(path: &Path) -> Option<DshProjCacheEntry> {
     let raw = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let record = v.get("record")?;
@@ -251,9 +285,10 @@ fn load_dsh_projcache_entry(dsh_home: &Path, session_id: &str) -> Option<DshProj
         .and_then(|i| i.get("cwd"))
         .and_then(Value::as_str)
         .map(strip_windows_verbatim_prefix)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+        .and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
     let created_at_ms = identity
         .and_then(|i| i.get("createdAt"))
         .and_then(Value::as_i64);
@@ -279,6 +314,50 @@ fn load_dsh_projcache_entry(dsh_home: &Path, session_id: &str) -> Option<DshProj
         .and_then(|val| val.get("count"))
         .and_then(Value::as_u64)
         .map(|n| n as usize);
+    let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) = rows
+        .and_then(|r| r.get("tokenUsage"))
+        .and_then(|r| r.get("val"))
+        .and_then(|val| val.get("totals"))
+        .map(|totals| {
+            let uncached = totals
+                .get("uncachedInputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cr = totals
+                .get("cacheReadTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cw = totals
+                .get("cacheWriteTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let out_tok = totals
+                .get("outputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (
+                uncached.saturating_add(cr).saturating_add(cw),
+                cr,
+                cw,
+                out_tok,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let (context_tokens, context_window) = rows
+        .and_then(|r| r.get("contextPressure"))
+        .and_then(|r| r.get("val"))
+        .map(|cp| {
+            let toks = cp
+                .get("pressureTokens")
+                .or_else(|| cp.get("surfaceTokens"))
+                .and_then(Value::as_u64);
+            let win = cp
+                .get("contextWindow")
+                .and_then(Value::as_u64)
+                .and_then(|w| u32::try_from(w.min(u32::MAX as u64)).ok());
+            (toks, win)
+        })
+        .unwrap_or((None, None));
 
     Some(DshProjCacheEntry {
         cwd,
@@ -286,7 +365,29 @@ fn load_dsh_projcache_entry(dsh_home: &Path, session_id: &str) -> Option<DshProj
         first_prompt,
         turn_count,
         created_at_ms,
+        input_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        output_tokens,
+        context_tokens,
+        context_window,
     })
+}
+
+fn load_dsh_projcache_entry(dsh_home: &Path, session_id: &str) -> Option<DshProjCacheEntry> {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return None;
+    }
+    let path = dsh_home
+        .join("storages")
+        .join("session_projcache")
+        .join("sessions")
+        .join(format!("{session_id}.json"));
+    parse_dsh_projcache_path(&path)
 }
 
 fn load_all_dsh_projcache(dsh_home: &Path) -> HashMap<String, DshProjCacheEntry> {
@@ -434,7 +535,8 @@ impl ImportAdapter for DshAdapter {
                     if original_cwd.is_none()
                         && let Some(c) = v.get("cwd").and_then(Value::as_str)
                     {
-                        let clean = strip_windows_verbatim_prefix(c).trim();
+                        let stripped = strip_windows_verbatim_prefix(c);
+                        let clean = stripped.trim();
                         if !clean.is_empty() {
                             original_cwd = Some(clean.to_owned());
                         }
@@ -702,7 +804,8 @@ fn scan_dsh_file(path: &Path, fast_header_only: bool) -> Option<CachedTranscript
                 if cwd.is_none()
                     && let Some(c) = v.get("cwd").and_then(Value::as_str)
                 {
-                    let clean = strip_windows_verbatim_prefix(c).trim();
+                    let stripped = strip_windows_verbatim_prefix(c);
+                    let clean = stripped.trim();
                     if !clean.is_empty() {
                         cwd = Some(clean.to_owned());
                     }

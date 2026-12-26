@@ -629,36 +629,7 @@ fn execute_native_anix_child(params: &ChildExecParams<'_>) -> Result<ChildExecOu
 }
 
 fn create_git_worktree(repo_cwd: &Path, wt_dir: &Path, branch: &str) -> Result<(), String> {
-    let check = Command::new("git")
-        .current_dir(repo_cwd)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .map_err(|e| format!("failed invoking git for worktree: {e}"))?;
-    if !check.status.success() {
-        return Err(
-            "`workspace: worktree` requires a git repository (use `direct` for non-git directories)"
-                .to_owned(),
-        );
-    }
-    let out = Command::new("git")
-        .current_dir(repo_cwd)
-        .args([
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            &wt_dir.display().to_string(),
-            "HEAD",
-        ])
-        .output()
-        .map_err(|e| format!("git worktree add failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+    workbench_proto::create_named_git_worktree(repo_cwd, wt_dir, branch).map(|_| ())
 }
 
 fn git_diffstat(wt_dir: &Path) -> Option<String> {

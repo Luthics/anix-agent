@@ -235,19 +235,7 @@ pub struct GlobalMeshView {
 
 /// Extract canonical `host:port` from `anixh://host:port`, `http://host:port`, or bare `host:port`.
 pub fn normalize_host_port(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("anixh://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    let host_port = stripped.split('/').next().unwrap_or("").trim();
-    if host_port.is_empty() || !host_port.contains(':') {
-        return Err(format!(
-            "invalid gateway address `{raw}` (expected host:port)"
-        ));
-    }
-    Ok(host_port.to_string())
+    crate::mesh_client::parse_mesh_host_port(raw)
 }
 
 fn is_relay_peer_endpoint(scheme: &str, endpoint: &str) -> bool {
@@ -1007,34 +995,16 @@ fn http_get(host_port: &str, path: &str, token: Option<&str>) -> Result<(u16, Ve
     let _ = stream.set_read_timeout(Some(CRAWL_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CRAWL_TIMEOUT));
 
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    let bearer = token.map(|tok| format!("Bearer {tok}"));
+    let mut hdrs = Vec::with_capacity(2);
     if let Some(tok) = token {
-        req.push_str(&format!("X-Hive-Token: {tok}\r\n"));
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        hdrs.push(("X-Hive-Token", tok));
     }
-    req.push_str("\r\n");
-
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("write: {e}"))?;
-
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read: {e}"))?;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..split]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| "missing HTTP status".to_string())?;
-    Ok((status, raw[split + 4..].to_vec()))
+    if let Some(ref auth) = bearer {
+        hdrs.push(("Authorization", auth.as_str()));
+    }
+    workbench_proto::send_http1_close_request(&mut stream, "GET", host_port, path, &hdrs, None)
+        .map_err(|e| e.to_string())
 }
 
 /// Subscribe to an upstream gateway's `GET /v1/events` SSE stream and invoke `on_push`

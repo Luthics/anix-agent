@@ -13,7 +13,7 @@
 //!   total human attention never exceeds wall-clock time.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -519,7 +519,7 @@ impl AttentionTracker {
 
     fn append_spans(&self, spans: &[AttentionSpan]) -> io::Result<usize> {
         let _io = lock_or_recover(&self.io_lock);
-        ensure_dir_secure(&self.dir)?;
+        workbench_proto::ensure_dir_0700(&self.dir)?;
 
         // Group writes by UTC YYYY-MM shard to minimize open/close syscalls.
         let mut by_month: BTreeMap<String, Vec<&AttentionSpan>> = BTreeMap::new();
@@ -531,7 +531,7 @@ impl AttentionTracker {
         let mut written = 0usize;
         for (shard, list) in by_month {
             let path = self.dir.join(format!("{shard}.jsonl"));
-            let mut file = open_append_secure(&path)?;
+            let mut file = workbench_proto::os_proc::open_append_0600(&path)?;
             for span in list {
                 if let Ok(line) = serde_json::to_string(span) {
                     writeln!(file, "{line}")?;
@@ -1123,27 +1123,6 @@ fn is_month_shard_stem(stem: &str) -> bool {
         && b[4] == b'-'
         && b[0..4].iter().all(u8::is_ascii_digit)
         && b[5..7].iter().all(u8::is_ascii_digit)
-}
-
-fn ensure_dir_secure(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
-}
-
-fn open_append_secure(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    opts.open(path)
 }
 
 #[cfg(test)]

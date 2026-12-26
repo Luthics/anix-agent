@@ -17,7 +17,7 @@ use anix_workflow::config::{
     validate_store_key_prefix, validate_store_namespace, validate_webhook_slug,
     verify_webhook_auth,
 };
-use anix_workflow::proc_tree::{is_pid_alive, kill_pid_tree};
+use anix_workflow::proc_tree::is_pid_alive;
 use anix_workflow::runner::{spawn_detached_run_process, trigger_workflow_run};
 use anix_workflow::spec::{
     OnInterruptPolicy, discover_workflows, resolve_inputs, resolve_workflow_target,
@@ -417,7 +417,7 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
                 } else if let Some(ref remote_node) = ws.node {
                     if let Some(ref hive) = state.hive {
                         let path = format!("api/sessions/{}?limit_turns=1", ws.session_id);
-                        match super::config::call_internal_json_on_remote_node(
+                        match super::call_internal_json_on_remote_node(
                             hive,
                             remote_node,
                             "GET",
@@ -1176,30 +1176,13 @@ pub(super) async fn api_cancel_workflow_run(
         return resp;
     }
     let store = RunStore::open_default();
-    let run_id = match store.resolve_run_id(&raw_id) {
-        Ok(id) => id,
-        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
-    };
-    let mut meta = match store.load_meta(&run_id) {
+    let meta = match store.cancel_run(&raw_id, None) {
         Ok(m) => m,
         Err(err) => return json_err(StatusCode::NOT_FOUND, err),
     };
-    if let Some(pid) = meta.runner_pid.take()
-        && is_pid_alive(pid)
-    {
-        kill_pid_tree(pid);
-    }
-    meta.status = RunStatus::Cancelled;
-    meta.waiting_ask = None;
-    meta.waiting_until_unix = None;
-    meta.waiting_wait_step_id = None;
-    meta.queued = false;
-    meta.exit_code = Some(130);
-    meta.updated_at = workbench_proto::now_rfc3339();
-    let _ = store.save_meta(&meta);
     Json(serde_json::json!({
         "ok": true,
-        "run_id": run_id,
+        "run_id": meta.run_id,
         "status": "cancelled",
     }))
     .into_response()

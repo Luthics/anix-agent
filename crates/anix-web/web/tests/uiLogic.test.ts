@@ -26,9 +26,10 @@ import {
   computeHourlyRhythm,
   computeHourlyScaleMaxSecs,
   deduplicateAttentionSpans,
-  fmtDuration,
+  fmtDurationSecs,
   fmtLocalClockRange,
   formatHourlyAxisTick,
+  sameSpanContext,
   splitSpansByLocalDay,
   summarizeAttentionSpans,
 } from '../src/lib/attentionMath';
@@ -489,8 +490,20 @@ describe('AttentionPanel pure math', () => {
     expect(summary.longestFocusSecs).toBe(900); // s1 reading + composing merged
     expect(summary.hourly[21].totalSecs).toBe(1500);
     expect(summary.topSessions[0].session_id).toBe('s1');
-    expect(fmtDuration(1500)).toBe('25m');
-    expect(fmtDuration(5400)).toBe('1h 30m');
+    expect(fmtDurationSecs(1500)).toBe('25m');
+    expect(fmtDurationSecs(5400)).toBe('1h 30m');
+    expect(
+      sameSpanContext(
+        { device: 'desktop', kind: 'reading', view: 'chat', node_id: null, session_id: 's1', backend: 'native' },
+        { device: 'desktop', kind: 'reading', view: 'chat', session_id: 's1', backend: 'native' },
+      ),
+    ).toBe(true);
+    expect(
+      sameSpanContext(
+        { device: 'desktop', kind: 'reading', view: 'chat', session_id: 's1' },
+        { device: 'desktop', kind: 'composing', view: 'chat', session_id: 's1' },
+      ),
+    ).toBe(false);
   });
 
   test('computeHourlyScaleMaxSecs defaults to 60m and scales up cleanly for multi-day totals', () => {

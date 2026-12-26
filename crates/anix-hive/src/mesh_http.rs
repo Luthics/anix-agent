@@ -28,7 +28,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
-use futures_util::{SinkExt, StreamExt, stream};
+use futures_util::stream;
 use hive_auth::{
     APQT_PREFACE, AclEngine, AclRule, Action, AdminAuthority, EnrollRequest, IdentityStore,
     NodeTarget, PqClientPool, PqServerConfig, SignedCrl, SignedPolicy, SignedTrustRing,
@@ -1941,6 +1941,8 @@ async fn handle_workbench_ws(
     })
 }
 
+use crate::ws_bridge::{WsForwardDecision, map_tungstenite_http_err, pump_axum_tungstenite_ws};
+
 async fn bridge_workbench_ws(
     client_ws: WebSocket,
     upstream_stream: WorkbenchUpstream,
@@ -1950,7 +1952,6 @@ async fn bridge_workbench_ws(
     target: Option<NodeTarget>,
     state: Arc<MeshSharedState>,
 ) {
-    use tokio_tungstenite::tungstenite::Message as TungMsg;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     let Ok(mut ws_req) = target_uri.into_client_request() else {
@@ -1971,86 +1972,39 @@ async fn bridge_workbench_ws(
     else {
         return;
     };
-    let (mut client_tx, mut client_rx) = client_ws.split();
-    let (mut up_tx, mut up_rx) = upstream_ws.split();
-    let (to_client_tx, mut to_client_rx) = tokio::sync::mpsc::unbounded_channel::<AxumWsMsg>();
-
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = to_client_rx.recv().await {
-            if client_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let err_tx = to_client_tx.clone();
-    let c2u = async {
-        while let Some(Ok(msg)) = client_rx.next().await {
+    pump_axum_tungstenite_ws(
+        client_ws,
+        upstream_ws,
+        |msg| {
             // An already decoded frame can outlive a transport-level CRL check.
             if state.caller_revoked(&caller) {
-                break;
+                return WsForwardDecision::Abort;
             }
-            let mapped = match msg {
-                AxumWsMsg::Text(t) => {
-                    // Enforce per-command P1 #4b ACL on remote Workbench WS frames!
-                    if !caller.is_local()
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(t.as_str())
-                        && let Some(cmd_type) = val.get("type").and_then(|v| v.as_str())
-                    {
-                        let act = Action::for_workbench_ws_command(cmd_type);
-                        let dec =
-                            state
-                                .acl_engine()
-                                .check_for_target(&caller, target.as_ref(), &act);
-                        if !dec.allowed {
-                            let notice = serde_json::json!({
-                                "type": "error",
-                                "message": format!("ACL denied: {}", dec.reason),
-                            });
-                            let _ = err_tx.send(AxumWsMsg::Text(notice.to_string().into()));
-                            continue;
-                        }
-                    }
-                    TungMsg::Text(t.as_str().into())
+            if let AxumWsMsg::Text(t) = msg
+                && !caller.is_local()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(t.as_str())
+                && let Some(cmd_type) = val.get("type").and_then(|v| v.as_str())
+            {
+                let act = Action::for_workbench_ws_command(cmd_type);
+                let dec = state
+                    .acl_engine()
+                    .check_for_target(&caller, target.as_ref(), &act);
+                if !dec.allowed {
+                    let notice = serde_json::json!({
+                        "type": "error",
+                        "message": format!("ACL denied: {}", dec.reason),
+                    });
+                    return WsForwardDecision::ReplyToClient(AxumWsMsg::Text(
+                        notice.to_string().into(),
+                    ));
                 }
-                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
-                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
-                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
-                AxumWsMsg::Close(_) => {
-                    let _ = up_tx.send(TungMsg::Close(None)).await;
-                    break;
-                }
-            };
-            if up_tx.send(mapped).await.is_err() {
-                break;
             }
-        }
-    };
-
-    let u2c = async {
-        while let Some(Ok(msg)) = up_rx.next().await {
-            let mapped = match msg {
-                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
-                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
-                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
-                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
-                TungMsg::Close(_) => {
-                    let _ = to_client_tx.send(AxumWsMsg::Close(None));
-                    break;
-                }
-                TungMsg::Frame(_) => continue,
-            };
-            if to_client_tx.send(mapped).is_err() {
-                break;
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = c2u => {}
-        _ = u2c => {}
-    }
-    writer_task.abort();
+            WsForwardDecision::Forward
+        },
+        |t| AxumWsMsg::Text(t.into()),
+        std::future::pending::<()>(),
+    )
+    .await;
 }
 
 async fn handle_workbench_plugin_ws_root(
@@ -2201,28 +2155,8 @@ async fn handle_workbench_plugin_ws_inner(
     .await
     {
         Ok(Ok((ws_stream, _))) => ws_stream,
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
-            let status = resp.status();
-            let content_type = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let body = resp.into_body().unwrap_or_default();
-            let mut builder = Response::builder().status(status);
-            if let Some(ct) = content_type {
-                builder = builder.header(header::CONTENT_TYPE, ct);
-            }
-            return builder
-                .body(Body::from(body))
-                .unwrap_or_else(|_| status.into_response());
-        }
         Ok(Err(err)) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("local plugin websocket handshake failed: {err}"),
-            )
-                .into_response();
+            return map_tungstenite_http_err(err, "local plugin websocket handshake failed");
         }
         Err(_) => {
             return (
@@ -2244,58 +2178,23 @@ async fn bridge_workbench_plugin_ws(
     caller: VerifiedCaller,
     state: Arc<MeshSharedState>,
 ) {
-    use tokio_tungstenite::tungstenite::Message as TungMsg;
-
-    let (mut client_tx, mut client_rx) = client_ws.split();
-    let (mut up_tx, mut up_rx) = upstream_ws.split();
     let mut pq_epoch_rx = state.subscribe_pq_epoch();
-
-    let c2u = async {
-        while let Some(Ok(msg)) = client_rx.next().await {
+    pump_axum_tungstenite_ws(
+        client_ws,
+        upstream_ws,
+        |_| {
             if state.caller_revoked(&caller) {
-                let _ = up_tx.send(TungMsg::Close(None)).await;
-                break;
+                WsForwardDecision::Abort
+            } else {
+                WsForwardDecision::Forward
             }
-            let mapped = match msg {
-                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
-                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
-                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
-                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
-                AxumWsMsg::Close(_) => {
-                    let _ = up_tx.send(TungMsg::Close(None)).await;
-                    break;
-                }
-            };
-            if up_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    let u2c = async {
-        while let Some(Ok(msg)) = up_rx.next().await {
-            let mapped = match msg {
-                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
-                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
-                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
-                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
-                TungMsg::Close(_) => {
-                    let _ = client_tx.send(AxumWsMsg::Close(None)).await;
-                    break;
-                }
-                TungMsg::Frame(_) => continue,
-            };
-            if client_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = c2u => {}
-        _ = u2c => {}
-        _ = pq_epoch_rx.changed() => {}
-    }
+        },
+        |t| AxumWsMsg::Text(t.into()),
+        async move {
+            let _ = pq_epoch_rx.changed().await;
+        },
+    )
+    .await;
 }
 
 /// Running standalone Axum Mesh HTTP server bound to a TCP socket.

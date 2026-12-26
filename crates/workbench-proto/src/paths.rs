@@ -179,6 +179,104 @@ pub fn deliver_maildir_bytes(dir: &Path, ext: &str, bytes: &[u8]) -> io::Result<
     Ok(filename)
 }
 
+/// Return sorted non-hidden regular filenames currently waiting in `<dir>/new/`.
+pub fn list_maildir_new(dir: &Path) -> io::Result<Vec<String>> {
+    let new_dir = dir.join("new");
+    if !new_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names: Vec<String> = fs::read_dir(&new_dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if path.is_file() {
+                e.file_name()
+                    .into_string()
+                    .ok()
+                    .filter(|name| !name.starts_with('.'))
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Atomically claim `<dir>/new/<filename>` into `<dir>/cur/<filename>` and read its UTF-8 text.
+/// Returns `None` if another reader won the rename race or the file is unreadable (quarantining
+/// corrupt/non-UTF-8 files into `<dir>/done/`).
+pub fn claim_maildir_file(dir: &Path, filename: &str) -> Option<String> {
+    let src = dir.join("new").join(filename);
+    let dst = dir.join("cur").join(filename);
+    if fs::rename(&src, &dst).is_err() {
+        return None;
+    }
+    match fs::read_to_string(&dst) {
+        Ok(raw) => Some(raw),
+        Err(_) => {
+            let _ = fs::rename(&dst, dir.join("done").join(filename));
+            None
+        }
+    }
+}
+
+/// Create a new named-branch Git worktree (`git worktree add -b <branch> <dest> HEAD`)
+/// anchored to the repository containing `base_cwd`, returning the canonical repository root.
+pub fn create_named_git_worktree(
+    base_cwd: &Path,
+    dest: &Path,
+    branch: &str,
+) -> Result<PathBuf, String> {
+    use std::process::{Command, Stdio};
+
+    let top = Command::new("git")
+        .arg("-C")
+        .arg(base_cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed checking git repository: {e}"))?;
+    if !top.status.success() {
+        return Err(
+            "`workspace: worktree` requires a git repository (use `direct` for non-git directories)"
+                .to_owned(),
+        );
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["worktree", "add", "-b", branch])
+        .arg(dest)
+        .arg("HEAD")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed spawning `git worktree add`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`git worktree add` failed: {}", stderr.trim()));
+    }
+    Ok(repo_root)
+}
+
+/// Strip Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\sh` -> `\\srv\sh`).
+pub fn strip_windows_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 /// Return `true` when `path` points to an existing executable file.
 pub fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]

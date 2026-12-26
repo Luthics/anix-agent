@@ -5,6 +5,7 @@
 pub mod capabilities;
 pub mod context_inject;
 pub mod local_ipc;
+pub mod os_proc;
 pub mod paths;
 pub mod protocol;
 pub mod time;
@@ -28,15 +29,16 @@ pub use local_ipc::{
     ENV_HOST_SOCKET, LocalIpcError, LocalStream, append_query_param,
     connect_authenticated_local_stream, decode_chunked_body, decode_chunked_bytes,
     default_host_socket_path, host_web_socket_path, local_http_ipc_json, read_loopback_descriptor,
-    replace_query_param, verify_loopback_auth_line,
+    replace_query_param, send_http1_close_request, verify_loopback_auth_line,
 };
 pub use paths::{
-    anix_agent_cache_dir, anix_agent_config_dir, anix_agent_state_dir, decode_file_uri,
-    decode_process_output, deliver_maildir_bytes, discover_home_dir, ensure_dir_0700,
-    ensure_maildir, expand_tilde, is_executable_file, resolve_anix_agent_bin, resolve_anix_bin,
-    resolve_command_on_path, resolve_exe_candidate, scan_workspace_files, shell_quote,
-    strip_frontmatter, truncate_single_line, wrap_powershell_utf8_command, write_file_atomic_0600,
-    xdg_cache_root, xdg_config_root, xdg_data_root, xdg_state_root,
+    anix_agent_cache_dir, anix_agent_config_dir, anix_agent_state_dir, claim_maildir_file,
+    create_named_git_worktree, decode_file_uri, decode_process_output, deliver_maildir_bytes,
+    discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde, is_executable_file,
+    list_maildir_new, resolve_anix_agent_bin, resolve_anix_bin, resolve_command_on_path,
+    resolve_exe_candidate, scan_workspace_files, shell_quote, strip_frontmatter,
+    strip_windows_verbatim_prefix, truncate_single_line, wrap_powershell_utf8_command,
+    write_file_atomic_0600, xdg_cache_root, xdg_config_root, xdg_data_root, xdg_state_root,
 };
 pub use protocol::{
     AcpProfileStatusDto, ActiveSubagentSnapshot, ActiveToolSnapshot, AgentMessageIntent,
@@ -50,9 +52,10 @@ pub use protocol::{
     resolve_active_mcp_caller_session_id, resolve_delegated_parent_session_id,
 };
 pub use time::{
-    civil_from_days, days_from_civil, now_rfc3339, now_unix_secs, parse_rfc3339_unix,
-    unix_secs_to_date, unix_secs_to_rfc3339,
+    civil_from_days, days_from_civil, now_rfc3339, now_unix_secs, parse_duration_secs,
+    parse_rfc3339_unix, unix_secs_to_date, unix_secs_to_rfc3339,
 };
+pub use tool_norm::{parse_acp_cost_usd, parse_acp_usage_value};
 pub use timeline::{
     DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
     TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot, ToolCallDetail, ToolCallMeta,

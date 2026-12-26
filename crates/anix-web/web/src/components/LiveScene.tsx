@@ -1,5 +1,8 @@
 import React, { useId, useState } from 'react';
 import {
+  asBool,
+  asNum,
+  asStr,
   evalExpr,
   extractBoundVarName,
   extractChildExprs,
@@ -29,31 +32,6 @@ export interface LiveSceneProps {
 }
 
 const MAX_FOR_ITEMS = 120;
-
-function asNum(v: unknown, fallback: number): number {
-  if (typeof v === 'number' && Number.isFinite(v)) return v;
-  if (typeof v === 'string') {
-    const n = Number(v.replace(/,/g, '').trim());
-    if (Number.isFinite(n)) return n;
-  }
-  return fallback;
-}
-
-function asStr(v: unknown, fallback = ''): string {
-  if (v === null || v === undefined) return fallback;
-  return String(v);
-}
-
-function asBool(v: unknown, fallback = false): boolean {
-  if (typeof v === 'boolean') return v;
-  if (typeof v === 'number') return v !== 0;
-  if (typeof v === 'string') {
-    const s = v.trim().toLowerCase();
-    if (s === 'true' || s === 'yes' || s === '1') return true;
-    if (s === 'false' || s === 'no' || s === '0') return false;
-  }
-  return fallback;
-}
 
 export function resolveSceneColor(raw: unknown, fallback = 'none'): string {
   const s = String(raw ?? '').trim();

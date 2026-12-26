@@ -10,7 +10,7 @@ import {
 import { fetchNodeAttentionReport, fetchNodeUsageStats } from '../api';
 import { AttentionPanel } from './AttentionPanel';
 import { BACKEND_DISPLAY_LABELS } from '../lib/acpProfiles';
-import { deduplicateAttentionSpans, fmtDuration } from '../lib/attentionMath';
+import { deduplicateAttentionSpans, fmtDurationSecs } from '../lib/attentionMath';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { cleanSessionTitle, fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
@@ -1010,7 +1010,7 @@ export function UsageDashboard({
               <span>{t('usage.all_hive')}</span>
               <span className="anix-usage-tab-num">
                 {section === 'attention'
-                  ? fmtDuration(attentionTabDurations.allSecs)
+                  ? fmtDurationSecs(attentionTabDurations.allSecs)
                   : fmtCompact(
                       nodeList.reduce(
                         (acc, n) => acc + (n.stats ? totalTokens(n.stats.totals) : 0),
@@ -1056,7 +1056,7 @@ export function UsageDashboard({
                       <span className="anix-usage-tab-num">—</span>
                     ) : !nodeLoading || attnSt?.report != null || (nodeAttnSecs ?? 0) > 0 ? (
                       <span className="anix-usage-tab-num">
-                        {fmtDuration(nodeAttnSecs ?? 0)}
+                        {fmtDurationSecs(nodeAttnSecs ?? 0)}
                       </span>
                     ) : null
                   ) : nodeTok !== null ? (

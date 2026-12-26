@@ -195,6 +195,66 @@ pub fn decode_chunked_body(raw: &str) -> String {
     String::from_utf8_lossy(&decode_chunked_bytes(raw.as_bytes())).into_owned()
 }
 
+/// Send a single synchronous HTTP/1.1 (`Connection: close`) request over any `Read + Write`
+/// stream, parse the status code, and transparently decode `Transfer-Encoding: chunked` bodies.
+pub fn send_http1_close_request<S: Read + Write>(
+    stream: &mut S,
+    method: &str,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), LocalIpcError> {
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    let body_bytes = body.unwrap_or(&[]);
+    if body.is_some() {
+        head.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+
+    let mut frame = Vec::with_capacity(head.len() + body_bytes.len());
+    frame.extend_from_slice(head.as_bytes());
+    frame.extend_from_slice(body_bytes);
+    stream
+        .write_all(&frame)
+        .and_then(|()| stream.flush())
+        .map_err(|e| LocalIpcError::Io(format!("HTTP write failed: {e}")))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| LocalIpcError::Io(format!("HTTP read failed: {e}")))?;
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(LocalIpcError::Protocol(
+            "malformed HTTP response".to_owned(),
+        ));
+    };
+    let resp_head = String::from_utf8_lossy(&raw[..split_pos]);
+    let status = resp_head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| LocalIpcError::Protocol("missing HTTP status".to_owned()))?;
+    let resp_body = &raw[split_pos + 4..];
+    let is_chunked = resp_head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let decoded = if is_chunked {
+        decode_chunked_bytes(resp_body)
+    } else {
+        resp_body.to_vec()
+    };
+    Ok((status, decoded))
+}
+
 /// Perform a single synchronous HTTP/1.1 JSON request over the daemon's internal `host.web.sock`
 /// (Unix domain socket on Unix; Bearer-authenticated loopback TCP descriptor on Windows).
 pub fn local_http_ipc_json(
@@ -205,7 +265,7 @@ pub fn local_http_ipc_json(
     timeout: Duration,
 ) -> Result<(u16, String), LocalIpcError> {
     #[cfg(unix)]
-    let (mut stream, auth_header) = {
+    let (mut stream, bearer): (std::os::unix::net::UnixStream, Option<String>) = {
         let s = std::os::unix::net::UnixStream::connect(web_sock).map_err(|e| {
             LocalIpcError::Connect(format!(
                 "cannot connect to local daemon `{}` ({e})",
@@ -213,10 +273,10 @@ pub fn local_http_ipc_json(
             ))
         })?;
         let _ = s.set_read_timeout(Some(timeout));
-        (s, String::new())
+        (s, None)
     };
     #[cfg(not(unix))]
-    let (mut stream, auth_header) = {
+    let (mut stream, bearer): (std::net::TcpStream, Option<String>) = {
         let (addr, tok) = read_loopback_descriptor(web_sock).map_err(|e| {
             LocalIpcError::Connect(format!(
                 "cannot read local daemon descriptor `{}` ({e})",
@@ -227,47 +287,22 @@ pub fn local_http_ipc_json(
             LocalIpcError::Connect(format!("cannot connect to local daemon `{addr}` ({e})"))
         })?;
         let _ = s.set_read_timeout(Some(timeout));
-        (s, format!("Authorization: Bearer {tok}\r\n"))
+        (s, Some(format!("Bearer {tok}")))
     };
 
-    let body_bytes = body.unwrap_or("").as_bytes();
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body_bytes.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.write_all(body_bytes))
-        .and_then(|()| stream.flush())
-        .map_err(|e| LocalIpcError::Io(format!("IPC write failed: {e}")))?;
-
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| LocalIpcError::Io(format!("IPC read failed: {e}")))?;
-    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(LocalIpcError::Protocol(
-            "malformed local IPC HTTP response".to_owned(),
-        ));
-    };
-    let head = String::from_utf8_lossy(&raw[..split_pos]);
-    let resp_body = &raw[split_pos + 4..];
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
-    let is_chunked = head.lines().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    let decoded = if is_chunked {
-        String::from_utf8_lossy(&decode_chunked_bytes(resp_body)).into_owned()
-    } else {
-        String::from_utf8_lossy(resp_body).into_owned()
-    };
-    Ok((status, decoded))
+    let mut hdrs = vec![("Content-Type", "application/json")];
+    if let Some(ref auth) = bearer {
+        hdrs.push(("Authorization", auth.as_str()));
+    }
+    let (status, decoded) = send_http1_close_request(
+        &mut stream,
+        method,
+        "localhost",
+        path,
+        &hdrs,
+        Some(body.unwrap_or("").as_bytes()),
+    )?;
+    Ok((status, String::from_utf8_lossy(&decoded).into_owned()))
 }
 
 #[cfg(test)]

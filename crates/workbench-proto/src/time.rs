@@ -139,9 +139,55 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m as u32, d as u32)
 }
 
+/// Parse a human-friendly duration string (`500ms`, `30s`, `5m`, `2h`, `1d`, or bare seconds)
+/// into whole positive seconds (sub-second `ms` values round up to whole seconds).
+pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("duration must not be empty".to_owned());
+    }
+    let (num_part, mult) = if let Some(n) = s.strip_suffix("ms") {
+        let ms: u64 = n
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{raw}`"))?;
+        return Ok(ms.saturating_add(999) / 1000);
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400u64)
+    } else {
+        (s.as_str(), 1u64)
+    };
+    let val: u64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid duration `{raw}` (examples: `30s`, `5m`, `2h`, `1d`)"))?;
+    val.checked_mul(mult)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("duration `{raw}` must be positive and bounded"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_duration_secs_handles_units_and_rejects_invalid() {
+        assert_eq!(parse_duration_secs("30").unwrap(), 30);
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("5m").unwrap(), 300);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("1d").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("1500ms").unwrap(), 2);
+        assert!(parse_duration_secs("0s").is_err());
+        assert!(parse_duration_secs("").is_err());
+        assert!(parse_duration_secs("abc").is_err());
+    }
 
     #[test]
     fn rfc3339_roundtrip_and_timezone_offsets() {

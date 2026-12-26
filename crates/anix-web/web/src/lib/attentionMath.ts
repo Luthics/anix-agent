@@ -61,10 +61,24 @@ export interface MergedAttentionSummary {
   spans: AttentionSpanDto[];
 }
 
-function sameSpanContext(a: AttentionSpanDto, b: AttentionSpanDto): boolean {
+export interface AttentionSpanContextLike {
+  source?: string | null;
+  client_id?: string | null;
+  device: AttentionDevice;
+  kind: AttentionKind;
+  view: string;
+  node_id?: string | null;
+  session_id?: string | null;
+  backend?: string | null;
+}
+
+export function sameSpanContext(
+  a: AttentionSpanContextLike,
+  b: AttentionSpanContextLike,
+): boolean {
   return (
-    a.source === b.source &&
-    a.client_id === b.client_id &&
+    (a.source ?? null) === (b.source ?? null) &&
+    (a.client_id ?? null) === (b.client_id ?? null) &&
     a.device === b.device &&
     a.kind === b.kind &&
     a.view === b.view &&
@@ -180,7 +194,7 @@ export function fmtLocalClockRange(
   return `${fmtLocalClock(startSec, tzOffsetMinutes)} – ${fmtLocalClock(endSec, tzOffsetMinutes)}`;
 }
 
-export function fmtDuration(secs: number): string {
+export function fmtDurationSecs(secs: number): string {
   if (!Number.isFinite(secs) || secs <= 0) return '0m';
   const rounded = Math.round(secs);
   if (rounded < 60) return `${rounded}s`;
@@ -217,7 +231,7 @@ export function computeHourlyScaleMaxSecs(maxHourSecs: number): number {
 export function formatHourlyAxisTick(secs: number): string {
   if (!Number.isFinite(secs) || secs <= 0) return '0';
   if (Math.round(secs) === 3600) return '60m';
-  return fmtDuration(secs);
+  return fmtDurationSecs(secs);
 }
 
 function accumulateHourlySlots(blocks: LocalTimelineBlock[]): HourlyAttentionSlot[] {

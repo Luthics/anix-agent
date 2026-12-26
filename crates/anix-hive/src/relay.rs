@@ -1812,6 +1812,32 @@ pub fn start_relay_pool_pq(
     handle
 }
 
+fn open_sealed_or_rekey(
+    handle: &RelayClientHandle,
+    slot: &RelaySlot,
+    node_id: &str,
+    from_node: &str,
+    sealed: &RelaySealedEnvelope,
+) -> Option<(Vec<u8>, VerifiedCaller)> {
+    let pq = handle.pq_config.as_ref()?;
+    match handle
+        .e2e_cache
+        .open_from(&pq.identity, node_id, from_node, sealed, &pq.verifier)
+    {
+        Ok(v) => Some(v),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("unknown relay E2E session") || msg.contains("expired") {
+                let _ = slot.out_tx.send(RelayFrame::RekeyRequest {
+                    from_node: node_id.to_owned(),
+                    to_node: from_node.to_owned(),
+                });
+            }
+            None
+        }
+    }
+}
+
 fn spawn_relay_slot_worker(
     handle: RelayClientHandle,
     slot: Arc<RelaySlot>,
@@ -1960,27 +1986,10 @@ fn spawn_relay_slot_worker(
                                                 handle.e2e_cache.invalidate_outbound_peer(&from_node);
                                             }
                                             RelayFrame::SealedDeliver { from_node, sealed, .. } => {
-                                                let Some(ref pq) = handle.pq_config else { continue };
-                                                let (plain, caller) = match handle.e2e_cache.open_from(
-                                                    &pq.identity,
-                                                    &node_id,
-                                                    &from_node,
-                                                    &sealed,
-                                                    &pq.verifier,
-                                                ) {
-                                                    Ok(v) => v,
-                                                    Err(err) => {
-                                                        let msg = err.to_string();
-                                                        if msg.contains("unknown relay E2E session")
-                                                            || msg.contains("expired")
-                                                        {
-                                                            let _ = slot.out_tx.send(RelayFrame::RekeyRequest {
-                                                                from_node: node_id.clone(),
-                                                                to_node: from_node,
-                                                            });
-                                                        }
-                                                        continue;
-                                                    }
+                                                let Some((plain, caller)) = open_sealed_or_rekey(
+                                                    &handle, &slot, &node_id, &from_node, &sealed,
+                                                ) else {
+                                                    continue;
                                                 };
                                                 let Ok(mut envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) else {
                                                     continue;
@@ -1996,27 +2005,10 @@ fn spawn_relay_slot_worker(
                                                 handle.ctx.wakeup.notify();
                                             }
                                             RelayFrame::SealedReply { from_node, sealed, .. } => {
-                                                let Some(ref pq) = handle.pq_config else { continue };
-                                                let (plain, _caller) = match handle.e2e_cache.open_from(
-                                                    &pq.identity,
-                                                    &node_id,
-                                                    &from_node,
-                                                    &sealed,
-                                                    &pq.verifier,
-                                                ) {
-                                                    Ok(v) => v,
-                                                    Err(err) => {
-                                                        let msg = err.to_string();
-                                                        if msg.contains("unknown relay E2E session")
-                                                            || msg.contains("expired")
-                                                        {
-                                                            let _ = slot.out_tx.send(RelayFrame::RekeyRequest {
-                                                                from_node: node_id.clone(),
-                                                                to_node: from_node,
-                                                            });
-                                                        }
-                                                        continue;
-                                                    }
+                                                let Some((plain, _caller)) = open_sealed_or_rekey(
+                                                    &handle, &slot, &node_id, &from_node, &sealed,
+                                                ) else {
+                                                    continue;
                                                 };
                                                 if let Ok(envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) {
                                                     let _ = maildir::deliver_maildir(&handle.ctx.reply_inbox_dir, &envelope);
@@ -2024,27 +2016,10 @@ fn spawn_relay_slot_worker(
                                                 }
                                             }
                                             RelayFrame::SealedTunnel { from_node, sealed, .. } => {
-                                                let Some(ref pq) = handle.pq_config else { continue };
-                                                let (plain, caller) = match handle.e2e_cache.open_from(
-                                                    &pq.identity,
-                                                    &node_id,
-                                                    &from_node,
-                                                    &sealed,
-                                                    &pq.verifier,
-                                                ) {
-                                                    Ok(v) => v,
-                                                    Err(err) => {
-                                                        let msg = err.to_string();
-                                                        if msg.contains("unknown relay E2E session")
-                                                            || msg.contains("expired")
-                                                        {
-                                                            let _ = slot.out_tx.send(RelayFrame::RekeyRequest {
-                                                                from_node: node_id.clone(),
-                                                                to_node: from_node,
-                                                            });
-                                                        }
-                                                        continue;
-                                                    }
+                                                let Some((plain, caller)) = open_sealed_or_rekey(
+                                                    &handle, &slot, &node_id, &from_node, &sealed,
+                                                ) else {
+                                                    continue;
                                                 };
                                                 let Ok(payload) = serde_json::from_slice::<RelayTunnelPayload>(&plain) else {
                                                     continue;
@@ -2154,6 +2129,9 @@ fn spawn_relay_slot_worker(
                                                         crl,
                                                         policy,
                                                     } => {
+                                                        let Some(ref pq) = handle.pq_config else {
+                                                            continue;
+                                                        };
                                                         if !ring_updates.is_empty()
                                                             && let Ok(true) = pq.verifier.update_trust_ring(&ring_updates)
                                                         {

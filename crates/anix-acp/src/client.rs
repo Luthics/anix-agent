@@ -21,64 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Place a child command in its own process group (Unix) and hide console windows (Windows)
-/// so shutdowns / cancellations terminate the entire child subtree cleanly.
-pub(crate) fn configure_child_process_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
-}
-
-/// Terminate a child process and every grandchild in its process group cleanly.
-pub(crate) fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pgid = child.id() as libc::pid_t;
-        if pgid > 0 {
-            // SAFETY: child was spawned with `process_group(0)` so its PGID equals its PID.
-            unsafe {
-                libc::killpg(pgid, libc::SIGTERM);
-            }
-            let deadline = Instant::now() + Duration::from_millis(200);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    unsafe {
-                        libc::killpg(pgid, libc::SIGKILL);
-                    }
-                    return;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    #[cfg(windows)]
-    {
-        let pid = child.id();
-        let mut tk = Command::new("taskkill");
-        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_child_process_group(&mut tk);
-        let _ = tk.status();
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
+pub(crate) use workbench_proto::os_proc::{configure_child_process_group, kill_child_tree};
 
 const TIMEOUT_ERROR: &str = "timed out waiting for ACP server response";
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);

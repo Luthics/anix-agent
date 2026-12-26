@@ -424,36 +424,7 @@ pub fn matches_hive_allowlist(
 }
 
 /// Parse a human-friendly duration string (`30s`, `5m`, `2h`, `1d`, or bare seconds) into seconds.
-pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return Err("duration must not be empty".to_owned());
-    }
-    let (num_part, mult) = if let Some(n) = s.strip_suffix("ms") {
-        let ms: u64 = n
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid duration `{raw}`"))?;
-        return Ok((ms.saturating_add(999)) / 1000);
-    } else if let Some(n) = s.strip_suffix('s') {
-        (n, 1u64)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60u64)
-    } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3600u64)
-    } else if let Some(n) = s.strip_suffix('d') {
-        (n, 86_400u64)
-    } else {
-        (s.as_str(), 1u64)
-    };
-    let val: u64 = num_part
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid duration `{raw}` (examples: `30s`, `5m`, `2h`, `1d`)"))?;
-    val.checked_mul(mult)
-        .filter(|&v| v > 0)
-        .ok_or_else(|| format!("duration `{raw}` must be positive and bounded"))
-}
+pub use workbench_proto::parse_duration_secs;
 
 /// Pure-Rust 5-field Cron expression (`minute hour dom month dow`, UTC).
 #[derive(Debug, Clone, PartialEq, Eq)]

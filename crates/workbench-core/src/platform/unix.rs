@@ -144,18 +144,7 @@ pub enum StopSignal {
     Terminate,
 }
 
-pub fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: `kill(pid, 0)` performs existence/permission check only and sends no signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        true
-    } else {
-        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
-}
+pub use workbench_proto::os_proc::pid_is_alive;
 
 pub fn signal_pid(pid: u32, sig: StopSignal) {
     if pid == 0 {
@@ -220,17 +209,7 @@ pub fn clear_tty_flusho() {
 
 pub fn init_console() {}
 
-/// No-op child-tree guard on Unix (process groups / signals handle cleanup).
-#[derive(Debug, Default)]
-pub struct ChildTreeGuard;
-
-impl ChildTreeGuard {
-    pub fn attach(_child: &std::process::Child) -> Self {
-        Self
-    }
-
-    pub fn terminate(&self) {}
-}
+pub use workbench_proto::os_proc::ChildTreeGuard;
 
 // ---------------------------------------------------------------------------
 // Local IPC Transport (ApprovalServer <-> approve-wrap)

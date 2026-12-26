@@ -13,6 +13,7 @@ pub mod relay;
 pub mod spawner;
 pub mod stack;
 pub mod transport;
+pub mod ws_bridge;
 
 pub use crawler::{
     GlobalMeshView, MeshEdge, MeshEvent, MeshNode, crawl_mesh, crawl_mesh_from_shared,
@@ -30,6 +31,7 @@ pub use mesh_http::{
     NetworkReloadConfig, PeerAnnouncement, RegisterPeerPayload, RouteEventRecord,
     TopologyPeerView, TopologySnapshot, WakeSignal, build_mesh_router, is_hop_by_hop_header,
 };
+pub use ws_bridge::{WsForwardDecision, map_tungstenite_http_err, pump_axum_tungstenite_ws};
 pub use notifications::{NotificationRecord, NotificationStore, NotifyPayload};
 pub use relay::{
     RelayClientHandle, RelayEndpointStatus, RelayFrame, RelayHttpResponse, RelayHub, RelayPeerInfo,

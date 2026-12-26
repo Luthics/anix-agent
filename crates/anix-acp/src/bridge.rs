@@ -1389,7 +1389,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 latest_context = Some(cw);
                                 trace.emit("context_update", json!({ "context": cw }));
                             }
-                            if let Some(c) = cost.as_ref().and_then(parse_acp_cost_usd) {
+                            if let Some(c) =
+                                cost.as_ref().and_then(workbench_proto::parse_acp_cost_usd)
+                            {
                                 last_usage_update_cost = Some(c);
                             }
                             append_log(
@@ -2961,120 +2963,6 @@ fn extract_tool_output(raw_output: Option<&Value>, content: Option<&Value>) -> O
     None
 }
 
-fn parse_acp_cost_usd(v: &Value) -> Option<f64> {
-    if let Some(n) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
-        return Some(n);
-    }
-    let obj = v.as_object()?;
-    let amt = obj
-        .get("amount")
-        .or_else(|| obj.get("usd"))
-        .and_then(Value::as_f64)
-        .filter(|x| x.is_finite() && *x >= 0.0)?;
-    if let Some(cur) = obj.get("currency").and_then(Value::as_str)
-        && !cur.trim().is_empty()
-        && !cur.eq_ignore_ascii_case("USD")
-    {
-        return None;
-    }
-    Some(amt)
-}
-
-fn parse_acp_usage(v: &Value) -> Option<TokenUsage> {
-    let raw_input = v
-        .get("inputTokens")
-        .or_else(|| v.get("input_tokens"))
-        .or_else(|| v.get("promptTokens"))
-        .or_else(|| v.get("prompt_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = v
-        .get("outputTokens")
-        .or_else(|| v.get("output_tokens"))
-        .or_else(|| v.get("completionTokens"))
-        .or_else(|| v.get("completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cached = v
-        .get("cachedReadTokens")
-        .or_else(|| v.get("cached_tokens"))
-        .or_else(|| v.get("cached_input_tokens"))
-        .or_else(|| v.get("cache_read_input_tokens"))
-        .or_else(|| v.get("cacheReadTokens"))
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0);
-    let cache_write = v
-        .get("cachedWriteTokens")
-        .or_else(|| v.get("cache_write_tokens"))
-        .or_else(|| v.get("cache_creation_input_tokens"))
-        .or_else(|| v.get("cache_write_input_tokens"))
-        .or_else(|| v.get("cacheWriteTokens"))
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0);
-    let reasoning = v
-        .get("thoughtTokens")
-        .or_else(|| v.get("thoughtsTokens"))
-        .or_else(|| v.get("reasoning_tokens"))
-        .or_else(|| v.get("reasoning_output_tokens"))
-        .or_else(|| {
-            v.get("output_tokens_details").and_then(|d| {
-                d.get("thinking_tokens")
-                    .or_else(|| d.get("reasoning_tokens"))
-            })
-        })
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0);
-    let total_tokens = v
-        .get("totalTokens")
-        .or_else(|| v.get("total_tokens"))
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0);
-    let cost = v.get("cost").and_then(parse_acp_cost_usd);
-
-    if raw_input == 0 && output == 0 && cached.is_none() && reasoning.is_none() && cost.is_none() {
-        return None;
-    }
-
-    // Normalize `input_tokens` to Anix's inclusive-input convention (total input including cached
-    // read/write tokens, so `cache % = cached / input_tokens` and `uncached = input - cached`).
-    // ACP servers like `agy` / Anthropic report `inputTokens` excluding `cachedReadTokens` (e.g.,
-    // `inputTokens=5024, cachedReadTokens=486869, outputTokens=1312, totalTokens=493205`), while
-    // OpenAI-style servers report inclusive `inputTokens`.
-    let cached_sum = cached.unwrap_or(0).saturating_add(cache_write.unwrap_or(0));
-    let input_is_exclusive = if cached_sum == 0 {
-        false
-    } else if raw_input < cached_sum {
-        true
-    } else if let Some(total) = total_tokens {
-        let thought = reasoning.unwrap_or(0);
-        let excl_base = raw_input.saturating_add(cached_sum).saturating_add(output);
-        let incl_base = raw_input.saturating_add(output);
-        let dist_excl = total
-            .abs_diff(excl_base)
-            .min(total.abs_diff(excl_base.saturating_add(thought)));
-        let dist_incl = total
-            .abs_diff(incl_base)
-            .min(total.abs_diff(incl_base.saturating_add(thought)));
-        dist_excl < dist_incl
-    } else {
-        false
-    };
-    let input = if input_is_exclusive {
-        raw_input.saturating_add(cached_sum)
-    } else {
-        raw_input
-    };
-
-    Some(TokenUsage {
-        input_tokens: input,
-        output_tokens: output,
-        cached_tokens: cached,
-        cache_write_tokens: cache_write,
-        reasoning_tokens: reasoning,
-        cost,
-    })
-}
-
 /// Reconstruct dedicated-process launch arguments for direct spawns and Mux fallback so
 /// `agy` bypass-permission and Desktop `--app-data-dir` overrides are never dropped when
 /// `AcpProcess::connect_mux` fails.
@@ -3109,14 +2997,14 @@ fn merge_turn_cycle_usage(
 ) -> Option<TokenUsage> {
     let mut cycle_usage: Option<TokenUsage> = None;
     for raw_sup in superseded_usages {
-        if let Some(u) = parse_acp_usage(raw_sup) {
+        if let Some(u) = workbench_proto::parse_acp_usage_value(raw_sup) {
             match cycle_usage {
                 Some(ref mut acc) => accumulate_usage(acc, &u),
                 None => cycle_usage = Some(u),
             }
         }
     }
-    if let Some(u) = final_usage.and_then(parse_acp_usage) {
+    if let Some(u) = final_usage.and_then(workbench_proto::parse_acp_usage_value) {
         match cycle_usage {
             Some(ref mut acc) => accumulate_usage(acc, &u),
             None => cycle_usage = Some(u),
@@ -3428,7 +3316,7 @@ mod tests {
             "thoughtTokens": 424,
             "totalTokens": 493205
         });
-        let u = parse_acp_usage(&agy).expect("agy usage parses");
+        let u = workbench_proto::parse_acp_usage_value(&agy).expect("agy usage parses");
         assert_eq!(u.input_tokens, 491_893);
         assert_eq!(u.cached_tokens, Some(486_869));
         assert_eq!(u.output_tokens, 1312);
@@ -3441,7 +3329,8 @@ mod tests {
             "outputTokens": 500,
             "totalTokens": 10500
         });
-        let u2 = parse_acp_usage(&low_cache_excl).expect("low-cache exclusive parses");
+        let u2 = workbench_proto::parse_acp_usage_value(&low_cache_excl)
+            .expect("low-cache exclusive parses");
         assert_eq!(u2.input_tokens, 10_000);
         assert_eq!(u2.cached_tokens, Some(1000));
 
@@ -3452,9 +3341,23 @@ mod tests {
             "outputTokens": 500,
             "totalTokens": 10500
         });
-        let u3 = parse_acp_usage(&openai_incl).expect("inclusive usage parses");
+        let u3 = workbench_proto::parse_acp_usage_value(&openai_incl)
+            .expect("inclusive usage parses");
         assert_eq!(u3.input_tokens, 10_000);
         assert_eq!(u3.cached_tokens, Some(8000));
+
+        // 4. Anthropic-style payload without `totalTokens` (exclusive cache read/write).
+        let anthropic_excl = json!({
+            "input_tokens": 5000,
+            "cache_read_input_tokens": 1200,
+            "cache_creation_input_tokens": 300,
+            "output_tokens": 400
+        });
+        let u4 = workbench_proto::parse_acp_usage_value(&anthropic_excl)
+            .expect("anthropic usage parses");
+        assert_eq!(u4.input_tokens, 6500);
+        assert_eq!(u4.cached_tokens, Some(1200));
+        assert_eq!(u4.cache_write_tokens, Some(300));
     }
 
     #[test]

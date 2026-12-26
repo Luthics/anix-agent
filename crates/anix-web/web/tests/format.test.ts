@@ -16,6 +16,7 @@ import {
   fmtDurationCompact,
   fmtLatency,
   fmtRelativeTime,
+  fmtRssKb,
   fmtTokens,
   fmtUptime,
   folderBaseName,
@@ -46,6 +47,13 @@ describe('format.ts pure formatters', () => {
     expect(fmtBytes(1.5 * 1024 * 1024, 2)).toBe('1.50 MB');
     expect(fmtBytes(2.5 * 1024 * 1024 * 1024)).toBe('2.50 GB');
     expect(fmtBytes(Number.POSITIVE_INFINITY)).toBe('Infinity');
+
+    expect(fmtRssKb(0)).toBe('0 B');
+    expect(fmtRssKb(-10)).toBe('0 B');
+    expect(fmtRssKb(null)).toBe('0 B');
+    expect(fmtRssKb(Number.NaN)).toBe('0 B');
+    expect(fmtRssKb(512)).toBe('512.0 KB');
+    expect(fmtRssKb(2048)).toBe('2.0 MB');
   });
 
   test('fmtDuration, fmtLatency, fmtDurationCompact, and fmtUptime format accurately', () => {

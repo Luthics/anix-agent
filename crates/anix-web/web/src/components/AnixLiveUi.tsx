@@ -16,6 +16,9 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {
+  asBool,
+  asNum,
+  asStr,
   evalExpr,
   evaluateDocumentVars,
   extractBoundVarName,
@@ -80,31 +83,6 @@ function normalizeTone(raw: unknown, fallback: Tone = 'default'): Tone {
     default:
       return fallback;
   }
-}
-
-function asNumber(v: unknown, fallback: number): number {
-  if (typeof v === 'number' && Number.isFinite(v)) return v;
-  if (typeof v === 'string') {
-    const n = Number(v.replace(/,/g, '').trim());
-    if (Number.isFinite(n)) return n;
-  }
-  return fallback;
-}
-
-function asString(v: unknown, fallback = ''): string {
-  if (v === null || v === undefined) return fallback;
-  return String(v);
-}
-
-function asBool(v: unknown, fallback = false): boolean {
-  if (typeof v === 'boolean') return v;
-  if (typeof v === 'number') return v !== 0;
-  if (typeof v === 'string') {
-    const s = v.trim().toLowerCase();
-    if (s === 'true' || s === 'yes' || s === '1') return true;
-    if (s === 'false' || s === 'no' || s === '0') return false;
-  }
-  return fallback;
 }
 
 function formatCompactNum(n: number): string {
@@ -1052,10 +1030,10 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
           const items = Array.isArray(rawItems) ? rawItems.slice(0, 120) : [];
           const asRaw = pickArg(parsed, ['as', 'var'], 1);
           const asName =
-            extractBoundVarName(asRaw) || asString(evalVal(asRaw), 'item').replace(/^\$/, '') || 'item';
+            extractBoundVarName(asRaw) || asStr(evalVal(asRaw), 'item').replace(/^\$/, '') || 'item';
           const idxRaw = pickArg(parsed, ['index']);
           const idxName =
-            extractBoundVarName(idxRaw) || asString(evalVal(idxRaw), 'i').replace(/^\$/, '') || 'i';
+            extractBoundVarName(idxRaw) || asStr(evalVal(idxRaw), 'i').replace(/^\$/, '') || 'i';
           const bodyExpr = pickArg(parsed, ['body', 'do', 'render', 'element'], 2);
           if (!bodyExpr || items.length === 0) return null;
           return (
@@ -1072,13 +1050,13 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         }
 
         case 'svg': {
-          const code = asString(evalVal(pickArg(parsed, ['code', 'src', 'svg', 'content'], 0)));
-          const title = asString(evalVal(pickArg(parsed, ['title', 'label'])));
-          const subtitle = asString(evalVal(pickArg(parsed, ['subtitle', 'description'])));
-          const bg = asString(evalVal(pickArg(parsed, ['bg', 'background'])), 'default').toLowerCase();
+          const code = asStr(evalVal(pickArg(parsed, ['code', 'src', 'svg', 'content'], 0)));
+          const title = asStr(evalVal(pickArg(parsed, ['title', 'label'])));
+          const subtitle = asStr(evalVal(pickArg(parsed, ['subtitle', 'description'])));
+          const bg = asStr(evalVal(pickArg(parsed, ['bg', 'background'])), 'default').toLowerCase();
           const bare = asBool(evalVal(pickArg(parsed, ['bare', 'plain'])), false);
           const maxWidthRaw = evalVal(pickArg(parsed, ['maxwidth', 'max_width', 'width']));
-          const maxWidth = maxWidthRaw !== undefined ? asNumber(maxWidthRaw, 0) : undefined;
+          const maxWidth = maxWidthRaw !== undefined ? asNum(maxWidthRaw, 0) : undefined;
           return (
             <LiveSvg
               key={pathKey}
@@ -1098,14 +1076,14 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         case 'scene':
         case 'diagram':
         case 'graphic': {
-          const width = asNumber(evalVal(pickArg(parsed, ['width', 'w'])), 480);
-          const height = asNumber(evalVal(pickArg(parsed, ['height', 'h'])), 280);
-          const title = asString(evalVal(pickArg(parsed, ['title', 'label'])));
-          const subtitle = asString(evalVal(pickArg(parsed, ['subtitle', 'description'])));
-          const scaleLabel = asString(evalVal(pickArg(parsed, ['scale', 'scalelabel'])));
+          const width = asNum(evalVal(pickArg(parsed, ['width', 'w'])), 480);
+          const height = asNum(evalVal(pickArg(parsed, ['height', 'h'])), 280);
+          const title = asStr(evalVal(pickArg(parsed, ['title', 'label'])));
+          const subtitle = asStr(evalVal(pickArg(parsed, ['subtitle', 'description'])));
+          const scaleLabel = asStr(evalVal(pickArg(parsed, ['scale', 'scalelabel'])));
           const showGrid = asBool(evalVal(pickArg(parsed, ['grid'])), true);
-          const gridStep = asNumber(evalVal(pickArg(parsed, ['gridstep', 'grid_step', 'step'])), 40);
-          const bg = asString(evalVal(pickArg(parsed, ['bg', 'background'])), 'default').toLowerCase();
+          const gridStep = asNum(evalVal(pickArg(parsed, ['gridstep', 'grid_step', 'step'])), 40);
+          const bg = asStr(evalVal(pickArg(parsed, ['bg', 'background'])), 'default').toLowerCase();
           const rawLegend = evalVal(pickArg(parsed, ['legend']));
           const legend: Array<{ label: string; color: string }> = [];
           if (Array.isArray(rawLegend)) {
@@ -1113,8 +1091,8 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
               if (entry && typeof entry === 'object') {
                 const rec = entry as Record<string, unknown>;
                 legend.push({
-                  label: asString(rec.label ?? rec.name),
-                  color: asString(rec.color ?? rec.tone, 'accent'),
+                  label: asStr(rec.label ?? rec.name),
+                  color: asStr(rec.color ?? rec.tone, 'accent'),
                 });
               }
             }
@@ -1143,7 +1121,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         case 'column':
         case 'vstack': {
           const childrenExpr = pickArg(parsed, ['children', 'body', 'items'], 0);
-          const gap = asString(evalVal(pickArg(parsed, ['gap'])), 'md').toLowerCase();
+          const gap = asStr(evalVal(pickArg(parsed, ['gap'])), 'md').toLowerCase();
           return (
             <div key={pathKey} className={`anix-lui-stack gap-${gap}`}>
               {renderChildList(childrenExpr, 's')}
@@ -1154,9 +1132,9 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         case 'row':
         case 'hstack': {
           const childrenExpr = pickArg(parsed, ['children', 'body', 'items'], 0);
-          const gap = asString(evalVal(pickArg(parsed, ['gap'])), 'md').toLowerCase();
+          const gap = asStr(evalVal(pickArg(parsed, ['gap'])), 'md').toLowerCase();
           const wrap = asBool(evalVal(pickArg(parsed, ['wrap'])), true);
-          const align = asString(evalVal(pickArg(parsed, ['align'])), 'stretch').toLowerCase();
+          const align = asStr(evalVal(pickArg(parsed, ['align'])), 'stretch').toLowerCase();
           return (
             <div
               key={pathKey}
@@ -1169,8 +1147,8 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'grid': {
           const childrenExpr = pickArg(parsed, ['children', 'body', 'items'], 0);
-          const cols = Math.max(1, Math.min(4, Math.round(asNumber(evalVal(pickArg(parsed, ['cols', 'columns'], 1)), 2))));
-          const gap = asString(evalVal(pickArg(parsed, ['gap'])), 'md').toLowerCase();
+          const cols = Math.max(1, Math.min(4, Math.round(asNum(evalVal(pickArg(parsed, ['cols', 'columns'], 1)), 2))));
+          const gap = asStr(evalVal(pickArg(parsed, ['gap'])), 'md').toLowerCase();
           return (
             <div
               key={pathKey}
@@ -1195,9 +1173,9 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
           } else if (titleExpr && !bodyExpr && parsed.positional.length >= 1) {
             bodyExpr = parsed.positional[0];
           }
-          const title = asString(evalVal(titleExpr));
-          const subtitle = asString(evalVal(pickArg(parsed, ['subtitle', 'description'])));
-          const badge = asString(evalVal(pickArg(parsed, ['badge'])));
+          const title = asStr(evalVal(titleExpr));
+          const subtitle = asStr(evalVal(pickArg(parsed, ['subtitle', 'description'])));
+          const badge = asStr(evalVal(pickArg(parsed, ['badge'])));
           const tone = normalizeTone(evalVal(pickArg(parsed, ['tone', 'variant'])), 'default');
 
           return (
@@ -1220,7 +1198,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'tabs': {
           const tabsExpr = pickArg(parsed, ['tabs', 'items', 'children'], 0);
-          const defaultIdx = Math.round(asNumber(evalVal(pickArg(parsed, ['default', 'active'])), 0));
+          const defaultIdx = Math.round(asNum(evalVal(pickArg(parsed, ['default', 'active'])), 0));
           const items: LiveTabsItem[] = [];
           const rawList = extractChildExprs(tabsExpr);
           for (let i = 0; i < rawList.length; i++) {
@@ -1230,7 +1208,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
             }
             if (itemExpr.kind === 'call' && itemExpr.name.toLowerCase() === 'tab') {
               const tp = splitCallArgs(itemExpr.args);
-              const label = asString(evalVal(pickArg(tp, ['label', 'title'], 0)), `Tab ${i + 1}`);
+              const label = asStr(evalVal(pickArg(tp, ['label', 'title'], 0)), `Tab ${i + 1}`);
               const body = pickArg(tp, ['body', 'children', 'content'], 1);
               items.push({ label, bodyExprs: extractChildExprs(body) });
             } else if (itemExpr.kind === 'object') {
@@ -1244,7 +1222,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
                   e.key.toLowerCase() === 'children',
               );
               items.push({
-                label: asString(evalVal(lblEntry?.value), `Tab ${i + 1}`),
+                label: asStr(evalVal(lblEntry?.value), `Tab ${i + 1}`),
                 bodyExprs: extractChildExprs(bodyEntry?.value),
               });
             }
@@ -1263,8 +1241,8 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'heading':
         case 'title': {
-          const text = asString(evalVal(pickArg(parsed, ['text', 'title', 'label'], 0)));
-          const level = Math.max(1, Math.min(4, Math.round(asNumber(evalVal(pickArg(parsed, ['level'], 1)), 2))));
+          const text = asStr(evalVal(pickArg(parsed, ['text', 'title', 'label'], 0)));
+          const level = Math.max(1, Math.min(4, Math.round(asNum(evalVal(pickArg(parsed, ['level'], 1)), 2))));
           if (!text) return null;
           return (
             <div key={pathKey} className={`anix-lui-heading lvl-${level}`} role="heading" aria-level={level + 1}>
@@ -1275,11 +1253,11 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'text':
         case 'paragraph': {
-          const text = asString(evalVal(pickArg(parsed, ['text', 'content', 'value'], 0)));
+          const text = asStr(evalVal(pickArg(parsed, ['text', 'content', 'value'], 0)));
           const muted = asBool(evalVal(pickArg(parsed, ['muted'])), false);
           const bold = asBool(evalVal(pickArg(parsed, ['bold'])), false);
           const mono = asBool(evalVal(pickArg(parsed, ['mono'])), false);
-          const size = asString(evalVal(pickArg(parsed, ['size'])), 'md').toLowerCase();
+          const size = asStr(evalVal(pickArg(parsed, ['size'])), 'md').toLowerCase();
           const tone = normalizeTone(evalVal(pickArg(parsed, ['tone'])), 'default');
           if (!text) return null;
           return (
@@ -1296,10 +1274,10 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         case 'alert':
         case 'banner': {
           const hasTwoPos = parsed.positional.length >= 2 && !parsed.named.has('title') && !parsed.named.has('body');
-          const title = asString(
+          const title = asStr(
             evalVal(hasTwoPos ? parsed.positional[0] : pickArg(parsed, ['title', 'heading'])),
           );
-          const body = asString(
+          const body = asStr(
             evalVal(
               hasTwoPos
                 ? parsed.positional[1]
@@ -1329,7 +1307,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         case 'badge':
         case 'tag':
         case 'pill': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'text', 'value'], 0)));
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'text', 'value'], 0)));
           const tone = normalizeTone(evalVal(pickArg(parsed, ['tone', 'variant'], 1)), 'neutral');
           if (!label) return null;
           return (
@@ -1342,10 +1320,10 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         case 'metric':
         case 'stat':
         case 'kpi': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'title'], 0)));
-          const value = asString(evalVal(pickArg(parsed, ['value', 'text'], 1)));
-          const delta = asString(evalVal(pickArg(parsed, ['delta', 'change', 'trend'])));
-          const caption = asString(evalVal(pickArg(parsed, ['caption', 'sub', 'note'])));
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'title'], 0)));
+          const value = asStr(evalVal(pickArg(parsed, ['value', 'text'], 1)));
+          const delta = asStr(evalVal(pickArg(parsed, ['delta', 'change', 'trend'])));
+          const caption = asStr(evalVal(pickArg(parsed, ['caption', 'sub', 'note'])));
           const tone = normalizeTone(evalVal(pickArg(parsed, ['tone', 'variant'])), 'default');
           const deltaTone = delta.startsWith('+')
             ? 'success'
@@ -1366,11 +1344,11 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'progress':
         case 'bar': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'title'], 0)));
-          const value = asNumber(evalVal(pickArg(parsed, ['value'], 1)), 0);
-          const max = Math.max(1e-9, asNumber(evalVal(pickArg(parsed, ['max'], 2)), 100));
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'title'], 0)));
+          const value = asNum(evalVal(pickArg(parsed, ['value'], 1)), 0);
+          const max = Math.max(1e-9, asNum(evalVal(pickArg(parsed, ['max'], 2)), 100));
           const pct = Math.max(0, Math.min(100, (value / max) * 100));
-          const display = asString(
+          const display = asStr(
             evalVal(pickArg(parsed, ['display', 'text', 'value_label'])),
             `${Math.round(pct)}%`,
           );
@@ -1393,15 +1371,15 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'slider':
         case 'range': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'title'], 0)));
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'title'], 0)));
           const bindExpr = pickArg(parsed, ['bind', 'var', 'target'], 1);
           const varName = extractBoundVarName(bindExpr);
-          const min = asNumber(evalVal(pickArg(parsed, ['min'], 2)), 0);
-          const max = asNumber(evalVal(pickArg(parsed, ['max'], 3)), 100);
-          const step = Math.max(1e-6, asNumber(evalVal(pickArg(parsed, ['step'], 4)), 1));
-          const unit = asString(evalVal(pickArg(parsed, ['unit', 'suffix'])));
-          const prefix = asString(evalVal(pickArg(parsed, ['prefix'])));
-          const current = varName !== null ? asNumber(env[varName], min) : min;
+          const min = asNum(evalVal(pickArg(parsed, ['min'], 2)), 0);
+          const max = asNum(evalVal(pickArg(parsed, ['max'], 3)), 100);
+          const step = Math.max(1e-6, asNum(evalVal(pickArg(parsed, ['step'], 4)), 1));
+          const unit = asStr(evalVal(pickArg(parsed, ['unit', 'suffix'])));
+          const prefix = asStr(evalVal(pickArg(parsed, ['prefix'])));
+          const current = varName !== null ? asNum(env[varName], min) : min;
           const clamped = Math.max(min, Math.min(max, current));
           const pct = max > min ? ((clamped - min) / (max - min)) * 100 : 0;
 
@@ -1435,12 +1413,12 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         }
 
         case 'input': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'title'], 0)));
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'title'], 0)));
           const bindExpr = pickArg(parsed, ['bind', 'var', 'target'], 1);
           const varName = extractBoundVarName(bindExpr);
-          const placeholder = asString(evalVal(pickArg(parsed, ['placeholder'])));
-          const inputType = asString(evalVal(pickArg(parsed, ['type'])), 'text').toLowerCase();
-          const unit = asString(evalVal(pickArg(parsed, ['unit'])));
+          const placeholder = asStr(evalVal(pickArg(parsed, ['placeholder'])));
+          const inputType = asStr(evalVal(pickArg(parsed, ['type'])), 'text').toLowerCase();
+          const unit = asStr(evalVal(pickArg(parsed, ['unit'])));
           const rawVal = varName !== null ? env[varName] : '';
           const strVal = rawVal === null || rawVal === undefined ? '' : String(rawVal);
 
@@ -1471,10 +1449,10 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'toggle':
         case 'switch': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'title'], 0)));
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'title'], 0)));
           const bindExpr = pickArg(parsed, ['bind', 'var', 'target'], 1);
           const varName = extractBoundVarName(bindExpr);
-          const description = asString(evalVal(pickArg(parsed, ['description', 'note'])));
+          const description = asStr(evalVal(pickArg(parsed, ['description', 'note'])));
           const checked = varName !== null ? asBool(env[varName], false) : false;
 
           return (
@@ -1501,7 +1479,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
         case 'select':
         case 'segmented': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'title'], 0)));
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'title'], 0)));
           const bindExpr = pickArg(parsed, ['bind', 'var', 'target'], 1);
           const varName = extractBoundVarName(bindExpr);
           const rawOpts = evalVal(pickArg(parsed, ['options', 'items'], 2));
@@ -1568,11 +1546,11 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         }
 
         case 'checklist': {
-          const title = asString(evalVal(pickArg(parsed, ['title', 'label'], 0)));
+          const title = asStr(evalVal(pickArg(parsed, ['title', 'label'], 0)));
           const rawItems = evalVal(pickArg(parsed, ['items', 'tasks', 'options'], 1));
           const rawChecked = evalVal(pickArg(parsed, ['checked']));
           const checkedIndices = new Set<number>(
-            Array.isArray(rawChecked) ? rawChecked.map((x) => Math.trunc(asNumber(x, -1))) : [],
+            Array.isArray(rawChecked) ? rawChecked.map((x) => Math.trunc(asNum(x, -1))) : [],
           );
           const bindExpr = pickArg(parsed, ['bind', 'var']);
           const boundVar = extractBoundVarName(bindExpr);
@@ -1582,9 +1560,9 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
               if (it && typeof it === 'object') {
                 const rec = it as Record<string, unknown>;
                 items.push({
-                  label: asString(rec.label ?? rec.text ?? rec.title),
+                  label: asStr(rec.label ?? rec.text ?? rec.title),
                   done: asBool(rec.done ?? rec.checked, checkedIndices.has(idx)),
-                  note: rec.note ? asString(rec.note) : undefined,
+                  note: rec.note ? asStr(rec.note) : undefined,
                 });
               } else if (it !== null && it !== undefined) {
                 items.push({
@@ -1611,17 +1589,17 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
           const rawRows = evalVal(pickArg(parsed, ['rows', 'data'], 1));
           const sortable = asBool(evalVal(pickArg(parsed, ['sortable'])), true);
           const searchable = asBool(evalVal(pickArg(parsed, ['searchable', 'filterable'])), false);
-          const caption = asString(evalVal(pickArg(parsed, ['title', 'caption'])));
+          const caption = asStr(evalVal(pickArg(parsed, ['title', 'caption'])));
 
           const columns: TableColumnSpec[] = [];
           if (Array.isArray(rawCols)) {
             for (const c of rawCols) {
               if (c && typeof c === 'object') {
                 const rec = c as Record<string, unknown>;
-                const alignRaw = asString(rec.align).toLowerCase();
+                const alignRaw = asStr(rec.align).toLowerCase();
                 columns.push({
-                  key: rec.key ? asString(rec.key) : undefined,
-                  label: asString(rec.label ?? rec.title ?? rec.key),
+                  key: rec.key ? asStr(rec.key) : undefined,
+                  label: asStr(rec.label ?? rec.title ?? rec.key),
                   align:
                     alignRaw === 'right' || alignRaw === 'center' || alignRaw === 'left'
                       ? alignRaw
@@ -1637,14 +1615,14 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
           if (Array.isArray(rawRows)) {
             for (const r of rawRows) {
               if (Array.isArray(r)) {
-                rows.push(r.map((cell) => asString(cell)));
+                rows.push(r.map((cell) => asStr(cell)));
               } else if (r && typeof r === 'object') {
                 const rec = r as Record<string, unknown>;
                 if (columns.length === 0) {
                   for (const k of Object.keys(rec)) columns.push({ key: k, label: k });
                 }
                 rows.push(
-                  columns.map((col) => asString(rec[col.key ?? col.label] ?? '')),
+                  columns.map((col) => asStr(rec[col.key ?? col.label] ?? '')),
                 );
               }
             }
@@ -1663,7 +1641,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         }
 
         case 'chart': {
-          const typeRaw = asString(evalVal(pickArg(parsed, ['type', 'kind'], 0)), 'bar').toLowerCase();
+          const typeRaw = asStr(evalVal(pickArg(parsed, ['type', 'kind'], 0)), 'bar').toLowerCase();
           const chartType: 'bar' | 'line' | 'area' | 'pie' =
             typeRaw === 'line'
               ? 'line'
@@ -1672,14 +1650,14 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
                 : typeRaw === 'pie' || typeRaw === 'donut'
                   ? 'pie'
                   : 'bar';
-          const title = asString(evalVal(pickArg(parsed, ['title', 'label'])));
-          const unit = asString(evalVal(pickArg(parsed, ['unit', 'suffix'])));
+          const title = asStr(evalVal(pickArg(parsed, ['title', 'label'])));
+          const unit = asStr(evalVal(pickArg(parsed, ['unit', 'suffix'])));
           const rawLabels = evalVal(pickArg(parsed, ['labels', 'categories', 'x']));
           const rawSeries = evalVal(pickArg(parsed, ['series']));
           const rawData = evalVal(pickArg(parsed, ['data', 'values']));
 
           let labels: string[] = Array.isArray(rawLabels)
-            ? rawLabels.map((x) => asString(x))
+            ? rawLabels.map((x) => asStr(x))
             : [];
           const series: ChartSeries[] = [];
 
@@ -1688,12 +1666,12 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
               if (s && typeof s === 'object') {
                 const rec = s as Record<string, unknown>;
                 const vals = Array.isArray(rec.data ?? rec.values)
-                  ? ((rec.data ?? rec.values) as unknown[]).map((v) => asNumber(v, 0))
+                  ? ((rec.data ?? rec.values) as unknown[]).map((v) => asNum(v, 0))
                   : [];
                 series.push({
-                  name: asString(rec.name ?? rec.label, `Series ${idx + 1}`),
+                  name: asStr(rec.name ?? rec.label, `Series ${idx + 1}`),
                   data: vals,
-                  color: asString(rec.color) || CHART_COLORS[idx % CHART_COLORS.length],
+                  color: asStr(rec.color) || CHART_COLORS[idx % CHART_COLORS.length],
                 });
               }
             });
@@ -1703,8 +1681,8 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
               const extractedVals: number[] = [];
               for (const item of rawData) {
                 const rec = item as Record<string, unknown>;
-                extractedLabels.push(asString(rec.label ?? rec.name ?? rec.x));
-                extractedVals.push(asNumber(rec.value ?? rec.y, 0));
+                extractedLabels.push(asStr(rec.label ?? rec.name ?? rec.x));
+                extractedVals.push(asNum(rec.value ?? rec.y, 0));
               }
               if (labels.length === 0) labels = extractedLabels;
               series.push({
@@ -1715,7 +1693,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
             } else {
               series.push({
                 name: title || 'Value',
-                data: rawData.map((v) => asNumber(v, 0)),
+                data: rawData.map((v) => asNum(v, 0)),
                 color: CHART_COLORS[0],
               });
             }
@@ -1734,9 +1712,9 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         }
 
         case 'button': {
-          const label = asString(evalVal(pickArg(parsed, ['label', 'title'], 0)), 'Action');
-          const action = asString(evalVal(pickArg(parsed, ['action', 'type'], 1)), 'set');
-          const variant = asString(evalVal(pickArg(parsed, ['variant', 'tone'])), 'secondary').toLowerCase();
+          const label = asStr(evalVal(pickArg(parsed, ['label', 'title'], 0)), 'Action');
+          const action = asStr(evalVal(pickArg(parsed, ['action', 'type'], 1)), 'set');
+          const variant = asStr(evalVal(pickArg(parsed, ['variant', 'tone'])), 'secondary').toLowerCase();
           const targetVar = extractBoundVarName(pickArg(parsed, ['target', 'bind', 'var']));
           const targetValue = evalVal(pickArg(parsed, ['value', 'to']));
           const rawUpdates = evalVal(pickArg(parsed, ['updates']));
@@ -1744,7 +1722,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
             rawUpdates && typeof rawUpdates === 'object' && !Array.isArray(rawUpdates)
               ? (rawUpdates as Record<string, unknown>)
               : null;
-          const text = asString(evalVal(pickArg(parsed, ['text', 'prompt', 'content'])));
+          const text = asStr(evalVal(pickArg(parsed, ['text', 'prompt', 'content'])));
 
           return (
             <LiveActionButton
@@ -1780,7 +1758,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
               </div>
             );
           }
-          const fallbackText = asString(evalVal(pickArg(parsed, ['text', 'title', 'label'], 0)));
+          const fallbackText = asStr(evalVal(pickArg(parsed, ['text', 'title', 'label'], 0)));
           if (fallbackText) {
             return (
               <p key={pathKey} className="anix-lui-text">

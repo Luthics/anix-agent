@@ -17,147 +17,36 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::body::{Body, Bytes, HttpBody as _};
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+#[cfg(test)]
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use workbench_core::plugins::{InstalledPlugin, resolve_contained_plugin_exe};
 
-use super::is_hop_by_hop_hdr;
+use super::{Http1Sender, HyperKeepAlivePool, is_hop_by_hop_hdr, wrap_pooled_http_response};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PLUGIN_REQ_BODY_BYTES: usize = 8 * 1024 * 1024;
 const PLUGIN_HTTP_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
 const PLUGIN_HTTP_POOL_MAX_PER_PORT: usize = 4;
 
-type PluginHttpSender = hyper::client::conn::http1::SendRequest<Body>;
+type PluginHttpSender = Http1Sender;
 
-struct PluginHttpPool {
-    idle: Mutex<HashMap<u16, Vec<(Instant, PluginHttpSender)>>>,
-}
-
-impl PluginHttpPool {
-    fn new() -> Self {
-        Self {
-            idle: Mutex::new(HashMap::new()),
-        }
-    }
-
-    async fn checkout(&self, port: u16) -> Option<PluginHttpSender> {
-        let now = Instant::now();
-        loop {
-            let candidate = {
-                let mut map = self.idle.lock().ok()?;
-                let list = map.get_mut(&port)?;
-                list.retain(|(ts, s)| {
-                    now.saturating_duration_since(*ts) < PLUGIN_HTTP_POOL_IDLE_TTL && !s.is_closed()
-                });
-                let popped = list.pop().map(|(_, s)| s);
-                if list.is_empty() {
-                    map.remove(&port);
-                }
-                popped
-            };
-            let mut sender = candidate?;
-            if sender.ready().await.is_ok() && !sender.is_closed() {
-                return Some(sender);
-            }
-        }
-    }
-
-    fn checkin(&self, port: u16, sender: PluginHttpSender) {
-        if sender.is_closed() {
-            return;
-        }
-        if let Ok(mut map) = self.idle.lock() {
-            let now = Instant::now();
-            let list = map.entry(port).or_default();
-            list.retain(|(ts, s)| {
-                now.saturating_duration_since(*ts) < PLUGIN_HTTP_POOL_IDLE_TTL && !s.is_closed()
-            });
-            if list.len() < PLUGIN_HTTP_POOL_MAX_PER_PORT {
-                list.push((now, sender));
-            }
-        }
-    }
-
-    fn evict(&self, port: u16) {
-        if let Ok(mut map) = self.idle.lock() {
-            map.remove(&port);
-        }
-    }
-}
-
-fn plugin_http_pool() -> &'static Arc<PluginHttpPool> {
-    static POOL: OnceLock<Arc<PluginHttpPool>> = OnceLock::new();
-    POOL.get_or_init(|| Arc::new(PluginHttpPool::new()))
-}
-
-struct PooledPluginBody {
-    inner: hyper::body::Incoming,
-    pool: Arc<PluginHttpPool>,
-    port: u16,
-    sender: Option<PluginHttpSender>,
-    eof: bool,
-}
-
-impl PooledPluginBody {
-    fn maybe_return(&mut self) {
-        if self.eof
-            && let Some(sender) = self.sender.take()
-        {
-            self.pool.checkin(self.port, sender);
-        }
-    }
-}
-
-impl Drop for PooledPluginBody {
-    fn drop(&mut self) {
-        self.maybe_return();
-    }
-}
-
-impl hyper::body::Body for PooledPluginBody {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let res = Pin::new(&mut self.inner).poll_frame(cx);
-        match &res {
-            Poll::Ready(None) => {
-                self.eof = true;
-                self.maybe_return();
-            }
-            Poll::Ready(Some(Ok(_))) if self.inner.is_end_stream() => {
-                self.eof = true;
-                self.maybe_return();
-            }
-            Poll::Ready(Some(Err(_))) => {
-                self.sender = None;
-            }
-            _ => {}
-        }
-        res
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
-    }
+fn plugin_http_pool() -> &'static Arc<HyperKeepAlivePool<u16>> {
+    static POOL: OnceLock<Arc<HyperKeepAlivePool<u16>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Arc::new(HyperKeepAlivePool::new(
+            PLUGIN_HTTP_POOL_IDLE_TTL,
+            PLUGIN_HTTP_POOL_MAX_PER_PORT,
+        ))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +100,7 @@ impl RunningPluginService {
     }
 
     fn terminate(&mut self) {
-        plugin_http_pool().evict(self.port);
+        plugin_http_pool().evict(&self.port);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -698,7 +587,7 @@ pub(super) async fn proxy_http_to_plugin_service(
 
     let pool = plugin_http_pool();
     let is_idempotent = method == hyper::Method::GET || method == hyper::Method::HEAD;
-    let pooled = pool.checkout(target.port).await;
+    let pooled = pool.checkout(&target.port).await;
     let used_pooled = pooled.is_some();
     let mut sender = match pooled {
         Some(s) => s,
@@ -764,32 +653,7 @@ pub(super) async fn proxy_http_to_plugin_service(
     };
 
     match resp_res {
-        Ok(resp) => {
-            let (mut resp_parts, resp_body) = resp.into_parts();
-            let server_wants_close = resp_parts
-                .headers
-                .get(header::CONNECTION)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-            resp_parts
-                .headers
-                .retain(|name, _| !is_hop_by_hop_hdr(name));
-            if server_wants_close || active_sender.is_closed() {
-                return Response::from_parts(resp_parts, Body::new(resp_body));
-            }
-            if resp_body.is_end_stream() {
-                pool.checkin(target.port, active_sender);
-                return Response::from_parts(resp_parts, Body::new(resp_body));
-            }
-            let wrapped = PooledPluginBody {
-                inner: resp_body,
-                pool: Arc::clone(pool),
-                port: target.port,
-                sender: Some(active_sender),
-                eof: false,
-            };
-            Response::from_parts(resp_parts, Body::new(wrapped))
-        }
+        Ok(resp) => wrap_pooled_http_response(resp, pool, target.port, active_sender),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             format!("plugin service request failed: {e}"),
@@ -867,27 +731,10 @@ pub(super) async fn connect_ws_to_plugin_service(
     .await
     {
         Ok(Ok((ws_stream, _))) => Ok(ws_stream),
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
-            let status = resp.status();
-            let content_type = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let body = resp.into_body().unwrap_or_default();
-            let mut builder = Response::builder().status(status);
-            if let Some(ct) = content_type {
-                builder = builder.header(header::CONTENT_TYPE, ct);
-            }
-            Err(builder
-                .body(Body::from(body))
-                .unwrap_or_else(|_| status.into_response()))
-        }
-        Ok(Err(e)) => Err((
-            StatusCode::BAD_GATEWAY,
-            format!("plugin service websocket handshake failed: {e}"),
-        )
-            .into_response()),
+        Ok(Err(err)) => Err(anix_hive::map_tungstenite_http_err(
+            err,
+            "plugin service websocket handshake failed",
+        )),
         Err(_) => Err((
             StatusCode::GATEWAY_TIMEOUT,
             "plugin service websocket handshake timed out",
@@ -904,53 +751,16 @@ pub(super) async fn pump_plugin_ws(
     mut perm_rx: watch::Receiver<u64>,
     _ws_guard: PluginWsGuard,
 ) {
-    use tokio_tungstenite::tungstenite::Message as TungMsg;
-
-    let (mut client_tx, mut client_rx) = client_ws.split();
-    let (mut up_tx, mut up_rx) = upstream_ws.split();
-
-    let c2u = async {
-        while let Some(Ok(msg)) = client_rx.next().await {
-            let mapped = match msg {
-                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
-                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
-                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
-                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
-                AxumWsMsg::Close(_) => {
-                    let _ = up_tx.send(TungMsg::Close(None)).await;
-                    break;
-                }
-            };
-            if up_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    let u2c = async {
-        while let Some(Ok(msg)) = up_rx.next().await {
-            let mapped = match msg {
-                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
-                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
-                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
-                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
-                TungMsg::Close(_) => {
-                    let _ = client_tx.send(AxumWsMsg::Close(None)).await;
-                    break;
-                }
-                TungMsg::Frame(_) => continue,
-            };
-            if client_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = c2u => {}
-        _ = u2c => {}
-        _ = perm_rx.changed() => {}
-    }
+    anix_hive::pump_axum_tungstenite_ws(
+        client_ws,
+        upstream_ws,
+        |_| anix_hive::WsForwardDecision::Forward,
+        |t| AxumWsMsg::Text(t.into()),
+        async move {
+            let _ = perm_rx.changed().await;
+        },
+    )
+    .await;
 }
 
 /// Background reaper loop shutting down idle plugin service subprocesses cleanly.

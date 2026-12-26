@@ -147,54 +147,12 @@ fn read_owner(path: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-#[cfg(unix)]
 fn try_lock_exclusive(file: &File) -> io::Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(true);
+    match workbench_proto::os_proc::lock_file_exclusive(file, true) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(err) => Err(err),
     }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(false),
-        _ => Err(err),
-    }
-}
-
-#[cfg(windows)]
-fn try_lock_exclusive(file: &File) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    // SAFETY: `file` is an open Win32 file handle and `overlapped` is zero-initialized.
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        LockFileEx(
-            file.as_raw_handle() as HANDLE,
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &mut overlapped,
-        )
-    };
-    if ok != 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn try_lock_exclusive(_file: &File) -> io::Result<bool> {
-    Ok(true)
 }
 
 #[cfg(test)]

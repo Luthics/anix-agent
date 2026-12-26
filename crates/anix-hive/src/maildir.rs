@@ -26,45 +26,16 @@ pub struct ClaimedMessage {
 
 /// Claim all currently queued messages in `<dir>/new/` in deterministic sorted order.
 pub fn claim_new(dir: &Path) -> io::Result<Vec<ClaimedMessage>> {
-    let new_dir = dir.join("new");
-    if !new_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut names: Vec<String> = fs::read_dir(&new_dir)?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let path = e.path();
-            if path.is_file() {
-                e.file_name()
-                    .into_string()
-                    .ok()
-                    .filter(|name| !name.starts_with('.'))
-            } else {
-                None
-            }
-        })
-        .collect();
-    names.sort();
-
+    let names = workbench_proto::list_maildir_new(dir)?;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let src = new_dir.join(&name);
-        let dst = dir.join("cur").join(&name);
-        if fs::rename(&src, &dst).is_err() {
-            continue;
+        if let Some(raw) = workbench_proto::claim_maildir_file(dir, &name) {
+            let envelope = MaildirEnvelope::parse(&raw, &name);
+            out.push(ClaimedMessage {
+                filename: name,
+                envelope,
+            });
         }
-        let raw = match fs::read_to_string(&dst) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = fs::rename(&dst, dir.join("done").join(&name));
-                continue;
-            }
-        };
-        let envelope = MaildirEnvelope::parse(&raw, &name);
-        out.push(ClaimedMessage {
-            filename: name,
-            envelope,
-        });
     }
     Ok(out)
 }

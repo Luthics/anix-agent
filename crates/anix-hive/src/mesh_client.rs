@@ -1,7 +1,6 @@
 //! Outbound HTTP/1.1 & `APQT/1` client helpers for Hive mesh peering, gossip, enrollment,
 //! and governance pushes.
 
-use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -98,42 +97,19 @@ pub fn post_json(
     let _ = stream.set_write_timeout(Some(timeout));
 
     let host_header = host_port.strip_suffix(":80").unwrap_or(&host_port);
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
+    let mut hdrs = vec![("Content-Type", "application/json")];
     if let Some(tok) = token {
-        req.push_str(&format!("X-Hive-Token: {tok}\r\n"));
+        hdrs.push(("X-Hive-Token", tok));
     }
-    req.push_str("\r\n");
-
-    let mut frame = Vec::with_capacity(req.len() + body.len());
-    frame.extend_from_slice(req.as_bytes());
-    frame.extend_from_slice(body);
-
-    stream
-        .write_all(&frame)
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed sending HTTP request to `{host_port}{path}`: {e}"))?;
-
-    let mut raw_resp = Vec::new();
-    stream
-        .read_to_end(&mut raw_resp)
-        .map_err(|e| format!("failed reading HTTP response from `{host_port}{path}`: {e}"))?;
-
-    let split_pos = raw_resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response from `{host_port}{path}`"))?;
-    let head = String::from_utf8_lossy(&raw_resp[..split_pos]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("missing HTTP status from `{host_port}{path}`"))?;
-    let resp_body = raw_resp[split_pos + 4..].to_vec();
-    Ok((status, resp_body))
+    workbench_proto::send_http1_close_request(
+        &mut stream,
+        "POST",
+        host_header,
+        path,
+        &hdrs,
+        Some(body),
+    )
+    .map_err(|e| format!("HTTP request to `{host_port}{path}` failed: {e}"))
 }
 
 /// Send an HTTP/1.1 `POST` with JSON payload to a remote Hive gateway over pooled

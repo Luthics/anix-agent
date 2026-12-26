@@ -77,6 +77,11 @@ export function fmtBytes(bytes: number, mbDecimals = 1): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+export function fmtRssKb(kb: number | undefined | null): string {
+  if (!kb || !Number.isFinite(kb) || kb <= 0) return '0 B';
+  return fmtBytes(kb * 1024);
+}
+
 export function cleanSessionTitle(raw: string, fallback = 'New session'): string {
   return (
     raw

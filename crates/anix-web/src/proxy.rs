@@ -12,15 +12,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures_util::{SinkExt, StreamExt};
 use hive_auth::WebAuthManager;
 use hyper_util::rt::TokioIo;
-use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 #[cfg(unix)]
 pub type InternalWebListener = tokio::net::UnixListener;
@@ -300,28 +298,11 @@ async fn ws_proxy_handler(
         .await
         {
             Ok(Ok((stream, _))) => stream,
-            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
-                let status = resp.status();
-                let content_type = resp
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                let body = resp.into_body().unwrap_or_default();
-                let mut builder = Response::builder().status(status);
-                if let Some(ct) = content_type {
-                    builder = builder.header(header::CONTENT_TYPE, ct);
-                }
-                return builder
-                    .body(Body::from(body))
-                    .unwrap_or_else(|_| status.into_response());
-            }
             Ok(Err(err)) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    format!("plugin websocket handshake failed: {err}"),
-                )
-                    .into_response();
+                return anix_hive::map_tungstenite_http_err(
+                    err,
+                    "plugin websocket handshake failed",
+                );
             }
             Err(_) => {
                 return (
@@ -368,50 +349,14 @@ async fn pump_upstream_websocket(
     upstream_ws: tokio_tungstenite::WebSocketStream<UpstreamStream>,
     client_gz: bool,
 ) {
-    let (mut client_tx, mut client_rx) = client_ws.split();
-    let (mut up_tx, mut up_rx) = upstream_ws.split();
-
-    let c2u = async {
-        while let Some(Ok(msg)) = client_rx.next().await {
-            let mapped = match msg {
-                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
-                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
-                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
-                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
-                AxumWsMsg::Close(_) => {
-                    let _ = up_tx.send(TungMsg::Close(None)).await;
-                    break;
-                }
-            };
-            if up_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    let u2c = async {
-        while let Some(Ok(msg)) = up_rx.next().await {
-            let mapped = match msg {
-                TungMsg::Text(t) => crate::server::encode_ws_outgoing(t.to_string(), client_gz),
-                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
-                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
-                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
-                TungMsg::Close(_) => {
-                    let _ = client_tx.send(AxumWsMsg::Close(None)).await;
-                    break;
-                }
-                TungMsg::Frame(_) => continue,
-            };
-            if client_tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = c2u => {}
-        _ = u2c => {}
-    }
+    anix_hive::pump_axum_tungstenite_ws(
+        client_ws,
+        upstream_ws,
+        |_| anix_hive::WsForwardDecision::Forward,
+        move |t| crate::server::encode_ws_outgoing(t, client_gz),
+        std::future::pending::<()>(),
+    )
+    .await;
 }
 
 async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {

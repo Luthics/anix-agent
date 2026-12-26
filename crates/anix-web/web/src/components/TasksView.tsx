@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  Bot,
   Cpu,
   ExternalLink,
   Loader2,
@@ -13,14 +12,18 @@ import {
   RefreshCw,
   Search,
   Server,
-  Skull,
   Square,
-  Terminal,
   Workflow,
 } from 'lucide-react';
 import { fetchClusterTasks, killRuntimeTask } from '../api';
-import { cleanSessionTitle, fmtBytes, fmtDuration } from '../lib/format';
+import { cleanSessionTitle, fmtDuration, fmtRssKb } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import {
+  AgentTaskRow,
+  ProcessTaskRow,
+  SubagentTaskRow,
+  useLiveDriftMs,
+} from './TaskRows';
 import type {
   ClusterNodeTasksEntryDto,
   ClusterTasksResponseDto,
@@ -37,11 +40,6 @@ interface TasksViewProps {
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
   onOpenWorkflow?: (runId: string) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
-}
-
-function fmtRssKb(kb: number): string {
-  if (!kb || kb <= 0) return '0 B';
-  return fmtBytes(kb * 1024);
 }
 
 export function TasksView({
@@ -63,8 +61,6 @@ export function TasksView({
   const [stalledOnly, setStalledOnly] = useState(false);
   const [query, setQuery] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [tickMs, setTickMs] = useState<number>(() => Date.now());
-  const sampledClientAtRef = useRef<number>(Date.now());
 
   const loadClusterTasks = useCallback(async (silent = false) => {
     if (silent) {
@@ -75,7 +71,6 @@ export function TasksView({
     }
     try {
       const res = await fetchClusterTasks();
-      sampledClientAtRef.current = Date.now();
       setData(res);
       setError(null);
     } catch (err) {
@@ -101,12 +96,7 @@ export function TasksView({
     return () => window.clearInterval(timer);
   }, [autoRefresh, loadClusterTasks]);
 
-  useEffect(() => {
-    const id = window.setInterval(() => setTickMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const driftMs = Math.max(0, tickMs - sampledClientAtRef.current);
+  const driftMs = useLiveDriftMs(data !== null, data);
 
   const runKillAction = useCallback(
     async (
@@ -168,89 +158,35 @@ export function TasksView({
     proc: OsProcessTaskDto,
     isShared: boolean,
   ) => {
-    const liveSecs = proc.elapsed_secs + Math.floor(driftMs / 1000);
-    const isStalled = proc.stalled || liveSecs >= 300;
     const stopKey = `${node.node_id}:proc:${proc.pid}:term`;
     const killKey = `${node.node_id}:proc:${proc.pid}:kill`;
     return (
-      <div
+      <ProcessTaskRow
         key={`${node.node_id}:${isShared ? 'shared' : 'proc'}:${proc.pid}`}
-        className={`anix-rt-row${isStalled ? ' stalled' : ''}`}
-      >
-        <div className="anix-rt-row-main">
-          <div className="anix-rt-row-head">
-            <span className="anix-rt-badge pid">PID {proc.pid}</span>
-            {isShared && <span className="anix-rt-badge shared">{t('tasks.shared_pool')}</span>}
-            {proc.pool_key && <span className="anix-rt-badge muted">{proc.pool_key}</span>}
-            <span className="anix-rt-name">{proc.name}</span>
-            <span className="anix-rt-meta">
-              {fmtDuration(liveSecs * 1000)} · {fmtRssKb(proc.total_rss_kb)} ·{' '}
-              {proc.total_cpu_pct.toFixed(1)}%
-              {proc.child_count > 0 ? ` · +${proc.child_count}` : ''}
-            </span>
-            {isStalled && (
-              <span className="anix-rt-badge stalled">
-                <AlertTriangle size={10.5} />
-                <span>{t('tasks.stalled')}</span>
-              </span>
-            )}
-          </div>
-          <div className="anix-rt-cmd" title={proc.cmdline}>
-            {proc.cmdline}
-          </div>
-          {proc.active_child_cmdline && proc.active_child_cmdline !== proc.cmdline && (
-            <div className="anix-rt-subcmd" title={proc.active_child_cmdline}>
-              ↳ {proc.active_child_cmdline}
-            </div>
-          )}
-        </div>
-        {proc.killable && (
-          <div className="anix-rt-actions">
-            <button
-              type="button"
-              className="anix-rt-action-btn danger"
-              disabled={busyKey !== null}
-              onClick={() =>
-                runKillAction(
-                  stopKey,
-                  node,
-                  { target_type: 'process', pid: proc.pid, force: false },
-                  t('tasks.killed_pid_toast', { pid: proc.pid }),
-                )
-              }
-              title={t('tasks.terminate_pid_tip', { pid: proc.pid })}
-            >
-              {busyKey === stopKey ? (
-                <Loader2 size={11} className="anix-spin" />
-              ) : (
-                <Square size={10.5} />
-              )}
-              <span>{t('tasks.stop_pid')}</span>
-            </button>
-            <button
-              type="button"
-              className="anix-rt-action-btn kill"
-              disabled={busyKey !== null}
-              onClick={() =>
-                runKillAction(
-                  killKey,
-                  node,
-                  { target_type: 'process', pid: proc.pid, force: true },
-                  t('tasks.killed_pid_toast', { pid: proc.pid }),
-                )
-              }
-              title={t('tasks.force_kill_tip', { pid: proc.pid })}
-            >
-              {busyKey === killKey ? (
-                <Loader2 size={11} className="anix-spin" />
-              ) : (
-                <Skull size={11} />
-              )}
-              <span>{t('tasks.force_kill')}</span>
-            </button>
-          </div>
-        )}
-      </div>
+        proc={proc}
+        driftMs={driftMs}
+        shared={isShared}
+        showPoolKey
+        disabled={busyKey !== null}
+        terminating={busyKey === stopKey}
+        forceKilling={busyKey === killKey}
+        onTerminate={() =>
+          runKillAction(
+            stopKey,
+            node,
+            { target_type: 'process', pid: proc.pid, force: false },
+            t('tasks.killed_pid_toast', { pid: proc.pid }),
+          )
+        }
+        onForceKill={() =>
+          runKillAction(
+            killKey,
+            node,
+            { target_type: 'process', pid: proc.pid, force: true },
+            t('tasks.killed_pid_toast', { pid: proc.pid }),
+          )
+        }
+      />
     );
   };
 
@@ -677,196 +613,79 @@ export function TasksView({
                           )}
 
                         {tasks.map((task) => {
-                          const liveMs = task.elapsed_ms + driftMs;
-                          const isStalled = task.stalled || liveMs >= 300_000;
                           const proc = task.matched_process;
                           const cKey = `${node.node_id}:tk:${sess.session_id}:${task.id}`;
                           const pTermKey = proc ? `${node.node_id}:tkpid:${proc.pid}:term` : '';
                           const pKillKey = proc ? `${node.node_id}:tkpid:${proc.pid}:kill` : '';
                           return (
-                            <div
+                            <AgentTaskRow
                               key={`${task.worker_id}:${task.kind}:${task.id}`}
-                              className={`anix-rt-row${isStalled ? ' stalled' : ''}`}
-                            >
-                              <div className="anix-rt-row-main">
-                                <div className="anix-rt-row-head">
-                                  <Terminal size={12} className="anix-rt-icon" />
-                                  <span className="anix-rt-name">{task.name}</span>
-                                  {task.backgrounded && (
-                                    <span className="anix-rt-badge accent">
-                                      {t('tasks.background')}
-                                    </span>
-                                  )}
-                                  <span className="anix-rt-meta">{fmtDuration(liveMs)}</span>
-                                  {proc && (
-                                    <span className="anix-rt-meta">
-                                      · PID {proc.pid} · {fmtRssKb(proc.total_rss_kb)} ·{' '}
-                                      {proc.total_cpu_pct.toFixed(1)}%
-                                    </span>
-                                  )}
-                                  {isStalled && (
-                                    <span className="anix-rt-badge stalled">
-                                      <AlertTriangle size={10.5} />
-                                      <span>{t('tasks.stalled')}</span>
-                                    </span>
-                                  )}
-                                </div>
-                                {task.cmd && (
-                                  <div className="anix-rt-cmd" title={task.cmd}>
-                                    {task.cmd}
-                                  </div>
-                                )}
-                                {proc?.active_child_cmdline &&
-                                  proc.active_child_cmdline !== task.cmd && (
-                                    <div
-                                      className="anix-rt-subcmd"
-                                      title={proc.active_child_cmdline}
-                                    >
-                                      ↳ {proc.active_child_cmdline}
-                                    </div>
-                                  )}
-                              </div>
-                              <div className="anix-rt-actions">
-                                <button
-                                  type="button"
-                                  className="anix-rt-action-btn"
-                                  disabled={busyKey !== null}
-                                  onClick={() =>
-                                    runKillAction(
-                                      cKey,
-                                      node,
-                                      {
-                                        target_type: 'session_task',
-                                        session_id: sess.session_id,
-                                        worker_id: task.worker_id,
-                                        task_kind:
-                                          task.kind === 'terminal' ? 'terminal' : 'tool_call',
-                                        task_id: task.terminal_id || task.id,
-                                      },
-                                      t('tasks.cancelled_task_toast', { name: task.name }),
-                                    )
-                                  }
-                                  title={t('tasks.cancel_acp_task_tip')}
-                                >
-                                  {busyKey === cKey ? (
-                                    <Loader2 size={11} className="anix-spin" />
-                                  ) : (
-                                    <Square size={10.5} />
-                                  )}
-                                  <span>{t('tasks.cancel')}</span>
-                                </button>
-                                {proc && proc.killable && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="anix-rt-action-btn danger"
-                                      disabled={busyKey !== null}
-                                      onClick={() =>
-                                        runKillAction(
-                                          pTermKey,
-                                          node,
-                                          { target_type: 'process', pid: proc.pid, force: false },
-                                          t('tasks.killed_pid_toast', { pid: proc.pid }),
-                                        )
-                                      }
-                                    >
-                                      {busyKey === pTermKey ? (
-                                        <Loader2 size={11} className="anix-spin" />
-                                      ) : (
-                                        <Square size={10.5} />
-                                      )}
-                                      <span>{t('tasks.stop_pid')}</span>
-                                    </button>
-                                    {isStalled && (
-                                      <button
-                                        type="button"
-                                        className="anix-rt-action-btn kill"
-                                        disabled={busyKey !== null}
-                                        onClick={() =>
-                                          runKillAction(
-                                            pKillKey,
-                                            node,
-                                            { target_type: 'process', pid: proc.pid, force: true },
-                                            t('tasks.killed_pid_toast', { pid: proc.pid }),
-                                          )
-                                        }
-                                      >
-                                        {busyKey === pKillKey ? (
-                                          <Loader2 size={11} className="anix-spin" />
-                                        ) : (
-                                          <Skull size={11} />
-                                        )}
-                                        <span>{t('tasks.force_kill')}</span>
-                                      </button>
-                                    )}
-                                  </>
-                                )}
-                              </div>
-                            </div>
+                              task={task}
+                              driftMs={driftMs}
+                              disabled={busyKey !== null}
+                              cancelling={busyKey === cKey}
+                              terminatingProc={Boolean(pTermKey && busyKey === pTermKey)}
+                              forceKillingProc={Boolean(pKillKey && busyKey === pKillKey)}
+                              onCancel={() =>
+                                runKillAction(
+                                  cKey,
+                                  node,
+                                  {
+                                    target_type: 'session_task',
+                                    session_id: sess.session_id,
+                                    worker_id: task.worker_id,
+                                    task_kind:
+                                      task.kind === 'terminal' ? 'terminal' : 'tool_call',
+                                    task_id: task.terminal_id || task.id,
+                                  },
+                                  t('tasks.cancelled_task_toast', { name: task.name }),
+                                )
+                              }
+                              onTerminateProc={(pid) =>
+                                runKillAction(
+                                  pTermKey,
+                                  node,
+                                  { target_type: 'process', pid, force: false },
+                                  t('tasks.killed_pid_toast', { pid }),
+                                )
+                              }
+                              onForceKillProc={(pid) =>
+                                runKillAction(
+                                  pKillKey,
+                                  node,
+                                  { target_type: 'process', pid, force: true },
+                                  t('tasks.killed_pid_toast', { pid }),
+                                )
+                              }
+                            />
                           );
                         })}
 
                         {subagents.map((sub) => {
-                          const liveMs = sub.elapsed_ms + driftMs;
                           const sKey = `${node.node_id}:sub:${sub.id}`;
                           return (
-                            <div key={`${sub.worker_id}:${sub.id}`} className="anix-rt-row">
-                              <div className="anix-rt-row-main">
-                                <div className="anix-rt-row-head">
-                                  <Bot size={12} className="anix-rt-icon" />
-                                  <span className="anix-rt-name">{sub.agent}</span>
-                                  {sub.model && (
-                                    <span className="anix-rt-badge muted">{sub.model}</span>
-                                  )}
-                                  {sub.pid && (
-                                    <span className="anix-rt-badge pid">PID {sub.pid}</span>
-                                  )}
-                                  <span className="anix-rt-meta">{fmtDuration(liveMs)}</span>
-                                </div>
-                                {sub.task && (
-                                  <div className="anix-rt-cmd" title={sub.task}>
-                                    {sub.task}
-                                  </div>
-                                )}
-                              </div>
-                              <div className="anix-rt-actions">
-                                {sub.pid ? (
-                                  <button
-                                    type="button"
-                                    className="anix-rt-action-btn danger"
-                                    disabled={busyKey !== null}
-                                    onClick={() =>
-                                      runKillAction(
-                                        sKey,
-                                        node,
-                                        { target_type: 'process', pid: sub.pid!, force: false },
-                                        t('tasks.killed_pid_toast', { pid: sub.pid! }),
-                                      )
-                                    }
-                                  >
-                                    <Square size={10.5} />
-                                    <span>{t('tasks.stop')}</span>
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="anix-rt-action-btn danger"
-                                    disabled={busyKey !== null}
-                                    onClick={() =>
-                                      runKillAction(
-                                        sKey,
-                                        node,
-                                        { target_type: 'session', session_id: sub.id },
-                                        t('tasks.cancelled_session_toast', { id: sub.id }),
-                                      )
-                                    }
-                                  >
-                                    <Square size={10.5} />
-                                    <span>{t('tasks.stop')}</span>
-                                  </button>
-                                )}
-                              </div>
-                            </div>
+                            <SubagentTaskRow
+                              key={`${sub.worker_id}:${sub.id}`}
+                              sub={sub}
+                              driftMs={driftMs}
+                              disabled={busyKey !== null}
+                              stopping={busyKey === sKey}
+                              onStop={() =>
+                                sub.pid
+                                  ? runKillAction(
+                                      sKey,
+                                      node,
+                                      { target_type: 'process', pid: sub.pid, force: false },
+                                      t('tasks.killed_pid_toast', { pid: sub.pid }),
+                                    )
+                                  : runKillAction(
+                                      sKey,
+                                      node,
+                                      { target_type: 'session', session_id: sub.id },
+                                      t('tasks.cancelled_session_toast', { id: sub.id }),
+                                    )
+                              }
+                            />
                           );
                         })}
 

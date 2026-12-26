@@ -613,13 +613,9 @@ pub fn run_store(args: StoreCliArgs) -> ExitCode {
 /// produced by `fs::canonicalize()` before passing script paths to interpreters such as
 /// `node.exe` (Node.js `fs.realpathSync` fails with `EISDIR: lstat 'C:'` on `\\?\` paths).
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    if let Some(s) = path.to_str()
-        && let Some(rest) = s.strip_prefix(r"\\?\")
-        && !rest.starts_with(r"UNC\")
-    {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
+    path.to_str()
+        .map(|s| PathBuf::from(workbench_proto::strip_windows_verbatim_prefix(s).as_ref()))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Build a `std::process::Command` for a plugin executable, transparently honoring `#!` shebangs
@@ -1077,7 +1073,7 @@ mod tests {
         );
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\board")),
-            PathBuf::from(r"\\?\UNC\server\share\board")
+            PathBuf::from(r"\\server\share\board")
         );
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new("/usr/local/bin/board")),

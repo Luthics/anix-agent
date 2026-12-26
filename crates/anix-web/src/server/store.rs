@@ -25,16 +25,7 @@ fn open_peer_store(state: &AppState) -> PeerStore {
 }
 
 fn online_store_peers(hive: &HiveWebState) -> Vec<String> {
-    hive.mesh_shared
-        .topology_snapshot()
-        .peers
-        .into_iter()
-        .filter(|p| {
-            (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
-                && !anix_hive::is_edge_device_peer(&p.id, &p.capabilities, &p.labels)
-        })
-        .map(|p| p.id)
-        .collect()
+    online_desktop_peer_ids(hive)
 }
 
 #[derive(Debug, Default, Deserialize)]

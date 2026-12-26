@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::config::{ConcurrencyPolicy, WorkflowTriggerEntry};
-use crate::proc_tree::{ManagedChild, is_pid_alive, kill_pid_tree, open_append_0600};
+use crate::proc_tree::{ManagedChild, is_pid_alive, open_append_0600};
 use crate::spec::{
     WorkflowScope, parse_workflow_metadata, resolve_inputs, resolve_script_invocation,
     resolve_workflow_target,
@@ -289,26 +289,10 @@ pub fn cancel_workflow(raw_run_id: &str, as_json: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut meta = match store.load_meta(&run_id) {
-        Ok(m) => m,
-        Err(err) => {
-            eprintln!("anix-agent wf cancel: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Some(pid) = meta.runner_pid.take()
-        && is_pid_alive(pid)
-    {
-        kill_pid_tree(pid);
+    if let Err(err) = store.cancel_run(&run_id, None) {
+        eprintln!("anix-agent wf cancel: {err}");
+        return ExitCode::FAILURE;
     }
-    meta.status = RunStatus::Cancelled;
-    meta.waiting_ask = None;
-    meta.waiting_until_unix = None;
-    meta.waiting_wait_step_id = None;
-    meta.queued = false;
-    meta.exit_code = Some(130);
-    meta.updated_at = workbench_proto::now_rfc3339();
-    let _ = store.save_meta(&meta);
     if as_json {
         println!(
             "{}",
@@ -452,21 +436,9 @@ pub fn trigger_workflow_run(
                 create_queued = true;
             }
             ConcurrencyPolicy::Replace => {
-                for mut prev in active {
-                    if let Some(pid) = prev.runner_pid.take()
-                        && is_pid_alive(pid)
-                    {
-                        kill_pid_tree(pid);
-                    }
-                    prev.status = RunStatus::Cancelled;
-                    prev.waiting_ask = None;
-                    prev.waiting_until_unix = None;
-                    prev.waiting_wait_step_id = None;
-                    prev.queued = false;
-                    prev.stop_reason = Some(format!("replaced by {trigger_kind} trigger"));
-                    prev.exit_code = Some(130);
-                    prev.updated_at = workbench_proto::now_rfc3339();
-                    let _ = store.save_meta(&prev);
+                let reason = format!("replaced by {trigger_kind} trigger");
+                for prev in active {
+                    let _ = store.cancel_run(&prev.run_id, Some(&reason));
                 }
             }
         }

@@ -12,7 +12,7 @@
 //!   Anix-owned worker/ACP/mux root PIDs, excluding `daemon_pid`, workers, mux upstreams,
 //!   plugin services, and internal `anix-agent acp mcp` helpers.
 
-use anix_workflow::proc_tree::{is_pid_alive, kill_pid_tree};
+use anix_workflow::proc_tree::is_pid_alive;
 use anix_workflow::store::{RunStatus, RunStore};
 use workbench_core::platform::process_tree::{
     DescendantProcessTree, OsProcessEntry, collect_descendant_trees, kill_scoped_descendant,
@@ -1072,29 +1072,13 @@ pub(super) async fn api_runtime_task_kill(
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `run_id`".to_owned()))?;
                     let store = RunStore::open_default();
-                    let run_id = store
-                        .resolve_run_id(raw_id)
+                    let meta = store
+                        .cancel_run(raw_id, None)
                         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-                    let mut meta = store
-                        .load_meta(&run_id)
-                        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-                    if let Some(pid) = meta.runner_pid.take()
-                        && is_pid_alive(pid)
-                    {
-                        kill_pid_tree(pid);
-                    }
-                    meta.status = RunStatus::Cancelled;
-                    meta.waiting_ask = None;
-                    meta.waiting_until_unix = None;
-                    meta.waiting_wait_step_id = None;
-                    meta.waiting_session = None;
-                    meta.exit_code = Some(130);
-                    meta.updated_at = workbench_proto::now_rfc3339();
-                    let _ = store.save_meta(&meta);
                     Ok(serde_json::json!({
                         "ok": true,
                         "target_type": "workflow",
-                        "run_id": run_id,
+                        "run_id": meta.run_id,
                         "status": "cancelled",
                     }))
                 }
@@ -1146,15 +1130,9 @@ pub(super) async fn api_cluster_tasks(
     }];
 
     if let Some(ref hive) = state.hive {
-        let topo = hive.mesh_shared.topology_snapshot();
-        let peers: Vec<_> = topo
-            .peers
+        let peers: Vec<_> = online_desktop_peers(hive)
             .into_iter()
-            .filter(|p| {
-                p.id != local_node_id
-                    && (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
-                    && !anix_hive::is_edge_device_peer(&p.id, &p.capabilities, &p.labels)
-            })
+            .filter(|p| p.id != local_node_id)
             .collect();
 
         let hive_cloned = hive.clone();

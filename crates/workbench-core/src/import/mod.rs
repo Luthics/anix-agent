@@ -26,13 +26,77 @@ use anix_proto::wal::{WalConfigSnapshot, WalEvent, WalRole};
 use crate::session::now_rfc3339;
 
 pub use antigravity::{AGY_APP_DATA_DIRS, AntigravityAdapter, find_agy_transcript};
-pub(crate) use antigravity::{AgyDbMeta, load_agy_db_summaries, unwrap_agy_user_request};
+pub(crate) use antigravity::{
+    AgyDbMeta, load_agy_db_summaries, parse_agy_transcript_telemetry, unwrap_agy_user_request,
+};
 pub use claude::{ClaudeCodeAdapter, find_claude_transcript};
+pub(crate) use claude::parse_claude_transcript_telemetry;
 pub use codex::{CodexAdapter, find_codex_rollout_file, resolve_codex_home};
+pub(crate) use codex::{load_codex_session_index, parse_codex_rollout_telemetry};
 pub use dsh::{
     DshAdapter, DshSessionTelemetry, find_dsh_session_file, inspect_dsh_session_telemetry,
     resolve_dsh_home,
 };
+pub(crate) use dsh::parse_dsh_projcache_telemetry;
+
+/// Single turn's normalized model & token usage extracted from a foreign transcript or bridge log.
+#[derive(Debug, Clone)]
+pub(crate) struct TranscriptTurnUsage {
+    pub unix_secs: i64,
+    pub model: String,
+    pub usage: TokenUsage,
+    pub has_visible_text: bool,
+}
+
+/// Single-pass normalized usage & session telemetry extracted from an external transcript file.
+/// Shared by `session::inspect_acp_session_telemetry` and `usage_stats::collect_node_usage_stats`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TranscriptUsageTelemetry {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub first_user: Option<String>,
+    pub cwd: Option<String>,
+    pub last_model: Option<String>,
+    pub last_effort: Option<String>,
+    pub last_ctx_tokens: Option<u64>,
+    pub ctx_window: Option<u32>,
+    pub last_ts: Option<String>,
+    pub updated_unix: i64,
+    pub turn_count: usize,
+    pub total_usage_override: Option<TokenUsage>,
+    pub turns: Vec<TranscriptTurnUsage>,
+}
+
+/// Normalize raw prompt text from external transcripts into a readable single-line title:
+/// unwraps Antigravity `<USER_REQUEST>`, Anix structured prompt framing, and filters XML metadata.
+pub(crate) fn clean_prompt_title(raw: &str) -> Option<String> {
+    let unwrapped = unwrap_agy_user_request(raw);
+    let body = match workbench_proto::extract_framed_prompt(&unwrapped) {
+        Some((_, inner)) => inner,
+        None => unwrapped,
+    };
+    let body = workbench_proto::strip_anix_ui_spec_prefix(&body);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "<ide_",
+        "<local-command-",
+        "<command-message>",
+        "<system-reminder>",
+        "<context_summary>",
+        "<additional_metadata>",
+        "<environment_context>",
+    ] {
+        if lower.starts_with(prefix) {
+            return None;
+        }
+    }
+    let clean = workbench_proto::truncate_single_line(trimmed, 72);
+    (!clean.is_empty()).then_some(clean)
+}
 
 /// Max UTF-8 bytes preserved per individual imported tool output (keeps full conversation turns
 /// crisp while avoiding massive single-tool dumps; `anix` handles overall context compaction).
@@ -689,15 +753,8 @@ pub(crate) fn open_maybe_zstd_reader(path: &Path) -> io::Result<Box<dyn BufRead>
 }
 
 /// Strip Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`).
-pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> &str {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        let _ = rest;
-        raw
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest
-    } else {
-        raw
-    }
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    workbench_proto::strip_windows_verbatim_prefix(raw)
 }
 
 pub(crate) fn cwd_matches(session_cwd: Option<&str>, current_cwd: &Path) -> bool {
@@ -705,12 +762,13 @@ pub(crate) fn cwd_matches(session_cwd: Option<&str>, current_cwd: &Path) -> bool
         return false;
     };
     let clean = strip_windows_verbatim_prefix(s);
-    if crate::session::normalize_cwd_str(clean)
+    if crate::session::normalize_cwd_str(clean.as_ref())
         == crate::session::normalize_cwd_str(&current_cwd.to_string_lossy())
     {
         return true;
     }
-    let sp = fs::canonicalize(Path::new(clean)).unwrap_or_else(|_| PathBuf::from(clean));
+    let sp = fs::canonicalize(Path::new(clean.as_ref()))
+        .unwrap_or_else(|_| PathBuf::from(clean.as_ref()));
     let cp = fs::canonicalize(current_cwd).unwrap_or_else(|_| current_cwd.to_path_buf());
     sp == cp
 }

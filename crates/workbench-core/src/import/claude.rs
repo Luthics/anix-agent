@@ -541,3 +541,218 @@ fn is_claude_internal_wrapper(trimmed: &str) -> bool {
         || trimmed.starts_with("<command-name>")
         || trimmed.starts_with("<local-command-stdout>")
 }
+
+fn extract_claude_clean_user_prompt(v: &Value) -> Option<String> {
+    let content = v.get("message").and_then(|m| m.get("content"))?;
+    if let Some(s) = content.as_str() {
+        return super::clean_prompt_title(s);
+    }
+    if let Some(arr) = content.as_array() {
+        for block in arr {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = block.get("text").and_then(Value::as_str)
+                && let Some(clean) = super::clean_prompt_title(t)
+            {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+/// Single-pass parser for Claude Code `.jsonl` usage & session telemetry (deduplicating repeated
+/// streaming rows per `message.id` by keeping the highest-token snapshot), shared by
+/// `session::inspect_acp_session_telemetry` and `usage_stats`.
+pub(crate) fn parse_claude_transcript_telemetry(
+    path: &Path,
+) -> Option<super::TranscriptUsageTelemetry> {
+    let file = File::open(path).ok()?;
+    let mut session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("claude")
+        .to_owned();
+    let mut cwd: Option<String> = None;
+    let mut custom_title: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut first_user: Option<String> = None;
+    let mut last_prompt: Option<String> = None;
+    let mut last_model: Option<String> = None;
+    let mut latest = {
+        let m = file_mtime_epoch_and_rfc3339(path).0;
+        if m > 0 {
+            m
+        } else {
+            workbench_proto::now_unix_secs()
+        }
+    };
+    let mut msg_id_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut turns: Vec<super::TranscriptTurnUsage> = Vec::new();
+
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let want = trimmed.contains("\"usage\"")
+            || trimmed.contains("\"custom-title\"")
+            || trimmed.contains("\"ai-title\"")
+            || trimmed.contains("\"last-prompt\"")
+            || (first_user.is_none()
+                && (trimmed.contains("\"type\":\"user\"")
+                    || trimmed.contains("\"type\": \"user\"")));
+        if !want {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(sid) = v.get("sessionId").and_then(Value::as_str)
+            && !sid.is_empty()
+        {
+            session_id = sid.to_owned();
+        }
+        if cwd.is_none()
+            && let Some(c) = v.get("cwd").and_then(Value::as_str)
+            && !c.is_empty()
+        {
+            cwd = Some(c.to_owned());
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("custom-title") => {
+                if let Some(t) = v.get("customTitle").and_then(Value::as_str)
+                    && let Some(clean) = super::clean_prompt_title(t)
+                {
+                    custom_title = Some(clean);
+                }
+                continue;
+            }
+            Some("ai-title") => {
+                if let Some(t) = v.get("aiTitle").and_then(Value::as_str)
+                    && let Some(clean) = super::clean_prompt_title(t)
+                {
+                    ai_title = Some(clean);
+                }
+                continue;
+            }
+            Some("last-prompt") => {
+                if let Some(t) = v.get("lastPrompt").and_then(Value::as_str)
+                    && let Some(clean) = super::clean_prompt_title(t)
+                {
+                    last_prompt = Some(clean);
+                }
+                continue;
+            }
+            Some("user")
+                if first_user.is_none()
+                    && v.get("isMeta").and_then(Value::as_bool) != Some(true) =>
+            {
+                if let Some(clean) = extract_claude_clean_user_prompt(&v) {
+                    first_user = Some(clean);
+                }
+            }
+            _ => {}
+        }
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        if let Some(m) = msg.get("model").and_then(Value::as_str)
+            && !m.trim().is_empty()
+        {
+            last_model = Some(m.trim().to_owned());
+        }
+        let Some(u) = msg
+            .get("usage")
+            .and_then(workbench_proto::parse_acp_usage_value)
+        else {
+            continue;
+        };
+        let model = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("claude")
+            .to_owned();
+        let unix_secs = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_epoch)
+            .unwrap_or(latest);
+        if unix_secs > latest {
+            latest = unix_secs;
+        }
+        let turn = super::TranscriptTurnUsage {
+            unix_secs,
+            model,
+            usage: u,
+            has_visible_text: true,
+        };
+        if let Some(mid) = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&idx) = msg_id_to_idx.get(mid) {
+                let prev = &turns[idx];
+                let prev_tot = prev
+                    .usage
+                    .input_tokens
+                    .saturating_add(prev.usage.output_tokens);
+                let new_tot = turn
+                    .usage
+                    .input_tokens
+                    .saturating_add(turn.usage.output_tokens);
+                if new_tot >= prev_tot {
+                    turns[idx] = turn;
+                }
+            } else {
+                msg_id_to_idx.insert(mid.to_owned(), turns.len());
+                turns.push(turn);
+            }
+        } else {
+            turns.push(turn);
+        }
+    }
+
+    let is_subagent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("subagents"));
+    let file_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("subagent");
+    let effective_id = if is_subagent {
+        format!("{session_id}:{file_stem}")
+    } else {
+        session_id.clone()
+    };
+    let effective_title = custom_title
+        .or(ai_title)
+        .or(first_user.clone())
+        .or(last_prompt)
+        .or_else(|| is_subagent.then(|| format!("Claude subagent ({file_stem})")));
+    let last_ctx_tokens = turns.iter().rev().find_map(|t| {
+        let step = t.usage.input_tokens.saturating_add(t.usage.output_tokens);
+        (step > 0).then_some(step)
+    });
+    let turn_count = turns.len();
+
+    Some(super::TranscriptUsageTelemetry {
+        session_id: effective_id,
+        title: effective_title,
+        first_user,
+        cwd,
+        last_model,
+        last_effort: None,
+        last_ctx_tokens,
+        ctx_window: None,
+        last_ts: None,
+        updated_unix: latest,
+        turn_count,
+        total_usage_override: None,
+        turns,
+    })
+}

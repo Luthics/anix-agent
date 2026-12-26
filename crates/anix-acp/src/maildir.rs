@@ -22,17 +22,7 @@ pub fn deliver(dir: &Path, env: &MaildirEnvelope) -> io::Result<PathBuf> {
 
 /// Fast non-consuming check for whether at least one pending message exists in `<dir>/new/`.
 pub fn has_new(dir: &Path) -> bool {
-    let new_dir = dir.join("new");
-    let Ok(entries) = fs::read_dir(&new_dir) else {
-        return false;
-    };
-    entries.filter_map(|e| e.ok()).any(|de| {
-        let p = de.path();
-        p.is_file()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| !n.starts_with('.'))
-    })
+    workbench_proto::list_maildir_new(dir).is_ok_and(|names| !names.is_empty())
 }
 
 fn is_config_control(env: &MaildirEnvelope) -> bool {
@@ -90,29 +80,14 @@ pub fn parse_cancel_task_control(body: &str) -> Option<CancelTaskControl> {
 /// Non-consuming check for pending `Anix-Control: cancel_task` envelopes in `<dir>/new/`.
 pub fn has_cancel_task_signal(dir: &Path) -> bool {
     let new_dir = dir.join("new");
-    let Ok(entries) = fs::read_dir(&new_dir) else {
-        return false;
-    };
-    for de in entries.filter_map(|e| e.ok()) {
-        let p = de.path();
-        if !p.is_file()
-            || !p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| !n.starts_with('.'))
-        {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&p) else {
-            continue;
-        };
-        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("msg");
-        let env = MaildirEnvelope::parse(&raw, fname);
-        if is_cancel_task_control(&env) {
-            return true;
-        }
-    }
-    false
+    workbench_proto::list_maildir_new(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|fname| {
+            fs::read_to_string(new_dir.join(&fname))
+                .ok()
+                .is_some_and(|raw| is_cancel_task_control(&MaildirEnvelope::parse(&raw, &fname)))
+        })
 }
 
 /// Claim only `Anix-Control: cancel_task` envelopes from `<dir>/new/` into `<dir>/cur/`,
@@ -120,25 +95,9 @@ pub fn has_cancel_task_signal(dir: &Path) -> bool {
 pub fn drain_cancel_task_controls(dir: &Path) -> io::Result<Vec<CancelTaskControl>> {
     let new_dir = dir.join("new");
     let cur_dir = dir.join("cur");
-    if !new_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(&new_dir)?
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
-        })
-        .collect();
-    entries.sort();
-
     let mut out = Vec::new();
-    for src in entries {
-        let Some(fname) = src.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-            continue;
-        };
+    for fname in workbench_proto::list_maildir_new(dir)? {
+        let src = new_dir.join(&fname);
         let Ok(raw) = fs::read_to_string(&src) else {
             continue;
         };
@@ -146,8 +105,7 @@ pub fn drain_cancel_task_controls(dir: &Path) -> io::Result<Vec<CancelTaskContro
         if !is_cancel_task_control(&parsed) {
             continue;
         }
-        let dst = cur_dir.join(&fname);
-        if fs::rename(&src, &dst).is_err() {
+        if fs::rename(&src, cur_dir.join(&fname)).is_err() {
             continue;
         }
         if let Some(ctrl) = parse_cancel_task_control(&parsed.body) {
@@ -171,33 +129,20 @@ fn is_explicit_steer_delivery(env: &MaildirEnvelope) -> bool {
 /// in-flight work.
 pub fn has_immediate_steer_signal(dir: &Path) -> bool {
     let new_dir = dir.join("new");
-    let Ok(entries) = fs::read_dir(&new_dir) else {
-        return false;
-    };
-    for de in entries.filter_map(|e| e.ok()) {
-        let p = de.path();
-        if !p.is_file()
-            || !p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| !n.starts_with('.'))
-        {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&p) else {
-            continue;
-        };
-        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("msg");
-        let env = MaildirEnvelope::parse(&raw, fname);
-        if is_steer_queued_control(&env)
-            || (!is_config_control(&env)
-                && !is_cancel_task_control(&env)
-                && is_explicit_steer_delivery(&env))
-        {
-            return true;
-        }
-    }
-    false
+    workbench_proto::list_maildir_new(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|fname| {
+            fs::read_to_string(new_dir.join(&fname))
+                .ok()
+                .is_some_and(|raw| {
+                    let env = MaildirEnvelope::parse(&raw, &fname);
+                    is_steer_queued_control(&env)
+                        || (!is_config_control(&env)
+                            && !is_cancel_task_control(&env)
+                            && is_explicit_steer_delivery(&env))
+                })
+        })
 }
 
 /// Claim pending non-config prompts requested for immediate steering (and consume any
@@ -210,29 +155,15 @@ pub fn has_immediate_steer_signal(dir: &Path) -> bool {
 pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
     let new_dir = dir.join("new");
     let cur_dir = dir.join("cur");
-    if !new_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(&new_dir)?
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
-        })
-        .collect();
-    entries.sort();
+    let names = workbench_proto::list_maildir_new(dir)?;
 
     let mut parsed_entries: Vec<(PathBuf, String, MaildirEnvelope)> =
-        Vec::with_capacity(entries.len());
+        Vec::with_capacity(names.len());
     let mut target_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut wildcard_steer = false;
 
-    for src in entries {
-        let Some(fname) = src.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-            continue;
-        };
+    for fname in names {
+        let src = new_dir.join(&fname);
         let Ok(raw) = fs::read_to_string(&src) else {
             continue;
         };
@@ -271,11 +202,7 @@ pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
         } else {
             false
         };
-        if !should_claim {
-            continue;
-        }
-        let dst = cur_dir.join(&fname);
-        if fs::rename(&src, &dst).is_err() {
+        if !should_claim || fs::rename(&src, cur_dir.join(&fname)).is_err() {
             continue;
         }
         if !is_ctrl {
@@ -288,33 +215,10 @@ pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
 /// Claim and parse all currently pending files in `<dir>/new/` (sorted lexicographically),
 /// moving each file atomically into `<dir>/cur/`.
 pub fn drain_new(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
-    let new_dir = dir.join("new");
-    let cur_dir = dir.join("cur");
-    if !new_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(&new_dir)?
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
-        })
-        .collect();
-    entries.sort();
-
-    let mut out = Vec::with_capacity(entries.len());
-    for src in entries {
-        let Some(fname) = src.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        let dst = cur_dir.join(&fname);
-        // Atomic claim; ignore race if another reader already moved it.
-        if fs::rename(&src, &dst).is_err() {
-            continue;
-        }
-        if let Ok(raw) = fs::read_to_string(&dst) {
+    let names = workbench_proto::list_maildir_new(dir)?;
+    let mut out = Vec::with_capacity(names.len());
+    for fname in names {
+        if let Some(raw) = workbench_proto::claim_maildir_file(dir, &fname) {
             out.push(MaildirEnvelope::parse(&raw, &fname));
         }
     }

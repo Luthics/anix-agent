@@ -1499,3 +1499,28 @@ export function extractChildExprs(expr: LiveUiExpr | undefined): LiveUiExpr[] {
   if (expr.kind === 'array') return expr.items;
   return [expr];
 }
+
+export function asNum(v: unknown, fallback: number): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const n = Number(v.replace(/,/g, '').trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+
+export function asStr(v: unknown, fallback = ''): string {
+  if (v === null || v === undefined) return fallback;
+  return String(v);
+}
+
+export function asBool(v: unknown, fallback = false): boolean {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v !== 0;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === 'true' || s === 'yes' || s === '1') return true;
+    if (s === 'false' || s === 'no' || s === '0') return false;
+  }
+  return fallback;
+}

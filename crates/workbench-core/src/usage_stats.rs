@@ -26,12 +26,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::import::{
-    AGY_APP_DATA_DIRS, AgyDbMeta, load_agy_db_summaries, open_maybe_zstd_reader,
-    resolve_codex_home, resolve_dsh_home, unwrap_agy_user_request,
+    AGY_APP_DATA_DIRS, AgyDbMeta, TranscriptUsageTelemetry, load_agy_db_summaries,
+    load_codex_session_index, parse_agy_transcript_telemetry, parse_claude_transcript_telemetry,
+    parse_codex_rollout_telemetry, parse_dsh_projcache_telemetry, resolve_codex_home,
+    resolve_dsh_home,
 };
 use crate::models::{ModelsCacheFile, ModelsFile};
 use crate::pricing::{convert_currency, now_unix_secs, parse_rfc3339_unix};
-use crate::session::{SessionMeta, now_rfc3339, parse_acp_usage_value, split_agy_model_and_effort};
+use crate::session::{SessionMeta, inspect_acp_bridge_log, now_rfc3339};
 
 /// Normalized token & cost accumulator bucket.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -492,7 +494,7 @@ pub fn collect_node_usage_stats(
 
         // 2b. Codex (`~/.codex/{sessions,archived_sessions}/**/*.jsonl[.zst]`)
         let codex_home = resolve_codex_home(home_dir);
-        let codex_titles = load_codex_titles(&codex_home);
+        let codex_index = load_codex_session_index(&codex_home);
         let mut codex_files = Vec::new();
         collect_files_recursive(&codex_home.join("sessions"), 0, 5, &mut codex_files, |p| {
             p.file_name()
@@ -526,10 +528,14 @@ pub fn collect_node_usage_stats(
                 if !seen_codex.insert(parsed.session_id.clone()) {
                     continue;
                 }
-                if let Some(t) = codex_titles.get(&parsed.session_id)
-                    && !t.is_empty()
+                if let Some(t) = codex_index
+                    .get(&parsed.session_id)
+                    .and_then(|e| e.thread_name.as_deref())
                 {
-                    parsed.title = t.clone();
+                    let clean = truncate_title(t);
+                    if !clean.is_empty() {
+                        parsed.title = clean;
+                    }
                 }
                 let key = ("codex".to_owned(), parsed.session_id.clone());
                 let linked = apply_anix_acp_link(&anix_acp_links, &key, &mut parsed);
@@ -1001,60 +1007,46 @@ fn parse_native_wal_file(path: &Path, meta: &SessionMeta) -> Option<ParsedSessio
     })
 }
 
+fn telemetry_to_parsed_session(
+    tel: TranscriptUsageTelemetry,
+    backend: &str,
+) -> Option<ParsedSessionFile> {
+    let turns: Vec<ParsedTurn> = tel
+        .turns
+        .into_iter()
+        .filter(|t| t.usage.input_tokens > 0 || t.usage.output_tokens > 0)
+        .map(|t| ParsedTurn {
+            unix_secs: t.unix_secs,
+            model: t.model,
+            usage: t.usage,
+        })
+        .collect();
+    if turns.is_empty() {
+        return None;
+    }
+    let title = tel
+        .title
+        .or(tel.first_user)
+        .unwrap_or_else(|| tel.session_id.clone());
+    Some(ParsedSessionFile {
+        session_id: tel.session_id,
+        title,
+        backend: backend.to_owned(),
+        cwd: tel.cwd,
+        updated_unix: tel.updated_unix,
+        turns,
+    })
+}
+
 fn parse_acp_bridge_file(
     path: &Path,
     meta: &SessionMeta,
     backend: &str,
 ) -> Option<ParsedSessionFile> {
-    let file = File::open(path).ok()?;
-    let mut turns = Vec::new();
-    let mut cur_model = meta.model.clone().unwrap_or_else(|| backend.to_owned());
-    let mut latest = parse_rfc3339_unix(&meta.updated_at).unwrap_or(0);
-
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || (!trimmed.contains("\"bridge_started\"") && !trimmed.contains("\"prompt_done\""))
-        {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        match v.get("event").and_then(Value::as_str) {
-            Some("bridge_started") => {
-                if let Some(m) = v.get("model").and_then(Value::as_str)
-                    && !m.trim().is_empty()
-                {
-                    cur_model = m.trim().to_owned();
-                }
-            }
-            Some("prompt_done") => {
-                if let Some(m) = v.get("model").and_then(Value::as_str)
-                    && !m.trim().is_empty()
-                {
-                    cur_model = m.trim().to_owned();
-                }
-                if let Some(u) = v.get("usage").and_then(parse_acp_usage_value) {
-                    let unix_secs = v
-                        .get("ts")
-                        .and_then(Value::as_str)
-                        .and_then(parse_rfc3339_unix)
-                        .unwrap_or(latest);
-                    if unix_secs > latest {
-                        latest = unix_secs;
-                    }
-                    turns.push(ParsedTurn {
-                        unix_secs,
-                        model: cur_model.clone(),
-                        usage: u,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    if turns.is_empty() {
+    let default_model = meta.model.as_deref().unwrap_or(backend);
+    let fallback_unix = parse_rfc3339_unix(&meta.updated_at).unwrap_or(0);
+    let summary = inspect_acp_bridge_log(path, default_model, fallback_unix);
+    if summary.turns.is_empty() {
         return None;
     }
     Some(ParsedSessionFile {
@@ -1065,8 +1057,16 @@ fn parse_acp_bridge_file(
         title: meta.title.clone(),
         backend: backend.to_owned(),
         cwd: Some(meta.cwd.display().to_string()),
-        updated_unix: latest,
-        turns,
+        updated_unix: summary.updated_unix,
+        turns: summary
+            .turns
+            .into_iter()
+            .map(|t| ParsedTurn {
+                unix_secs: t.unix_secs,
+                model: t.model,
+                usage: t.usage,
+            })
+            .collect(),
     })
 }
 
@@ -1075,423 +1075,18 @@ fn parse_agy_transcript_file(
     conv_id: &str,
     brain_dir: &Path,
 ) -> Option<ParsedSessionFile> {
-    let file = File::open(path).ok()?;
-    let mut turns = Vec::new();
-    let mut first_user: Option<String> = None;
-    let mut latest = file_mtime_secs(path);
-
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let is_resp = trimmed.contains("\"PLANNER_RESPONSE\"");
-        let is_user = first_user.is_none() && trimmed.contains("\"USER_INPUT\"");
-        if !is_resp && !is_user {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        match v.get("type").and_then(Value::as_str) {
-            Some("USER_INPUT") if first_user.is_none() => {
-                if let Some(c) = v.get("content").and_then(Value::as_str)
-                    && let Some(clean) = clean_prompt_title(c)
-                {
-                    first_user = Some(clean);
-                }
-            }
-            Some("PLANNER_RESPONSE") => {
-                let in_tok = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cache_tok = v
-                    .get("cache_read_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let out_tok = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                if in_tok == 0 && cache_tok == 0 && out_tok == 0 {
-                    continue;
-                }
-                let raw_m = v.get("model").and_then(Value::as_str).unwrap_or("agy");
-                let (base_model, _) = split_agy_model_and_effort(raw_m);
-                let unix_secs = v
-                    .get("created_at")
-                    .and_then(Value::as_str)
-                    .and_then(parse_rfc3339_unix)
-                    .unwrap_or(latest);
-                if unix_secs > latest {
-                    latest = unix_secs;
-                }
-                turns.push(ParsedTurn {
-                    unix_secs,
-                    model: base_model,
-                    usage: TokenUsage {
-                        input_tokens: in_tok.saturating_add(cache_tok),
-                        output_tokens: out_tok,
-                        cached_tokens: (cache_tok > 0).then_some(cache_tok),
-                        cache_write_tokens: None,
-                        reasoning_tokens: None,
-                        cost: None,
-                    },
-                });
-            }
-            _ => {}
-        }
-    }
-    if turns.is_empty() {
-        return None;
-    }
-    let meta_title = fs::read_to_string(brain_dir.join("metadata.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| {
-            v.get("title")
-                .or_else(|| v.get("summary"))
-                .and_then(Value::as_str)
-                .map(truncate_title)
-        })
-        .filter(|s| !s.is_empty());
-    let title = meta_title
-        .or(first_user)
-        .unwrap_or_else(|| conv_id.to_owned());
-
-    Some(ParsedSessionFile {
-        session_id: conv_id.to_owned(),
-        title,
-        backend: "agy".to_owned(),
-        cwd: None,
-        updated_unix: latest,
-        turns,
-    })
+    telemetry_to_parsed_session(
+        parse_agy_transcript_telemetry(path, conv_id, Some(brain_dir))?,
+        "agy",
+    )
 }
 
 fn parse_codex_rollout_file(path: &Path) -> Option<ParsedSessionFile> {
-    let reader = open_maybe_zstd_reader(path).ok()?;
-    let raw_stem = path.file_name()?.to_str()?;
-    let mut session_id = raw_stem
-        .strip_suffix(".jsonl.zst")
-        .or_else(|| raw_stem.strip_suffix(".jsonl"))
-        .unwrap_or(raw_stem)
-        .to_owned();
-    let mut cwd: Option<String> = None;
-    let mut cur_model = "codex".to_owned();
-    let mut first_prompt: Option<String> = None;
-    let mut latest = file_mtime_secs(path);
-    let mut turns: Vec<ParsedTurn> = Vec::new();
-    // Codex emits cumulative `total_token_usage` on every `token_count` event; compute deltas from
-    // `total_token_usage` so duplicate/intermediate `token_count` frames never double-count!
-    let mut prev_total = (0u64, 0u64, 0u64, 0u64, 0u64);
-
-    for line in reader.lines().map_while(Result::ok) {
-        if line.len() > 512 * 1024 {
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let want = trimmed.contains("\"session_meta\"")
-            || trimmed.contains("\"turn_context\"")
-            || trimmed.contains("\"token_count\"")
-            || (first_prompt.is_none() && trimmed.contains("\"response_item\""));
-        if !want {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(pl) = v.get("payload") else {
-            continue;
-        };
-        match v.get("type").and_then(Value::as_str) {
-            Some("session_meta") => {
-                if let Some(sid) = pl
-                    .get("id")
-                    .or_else(|| pl.get("session_id"))
-                    .and_then(Value::as_str)
-                    && !sid.is_empty()
-                {
-                    session_id = sid.to_owned();
-                }
-                if cwd.is_none()
-                    && let Some(c) = pl.get("cwd").and_then(Value::as_str)
-                    && !c.trim().is_empty()
-                {
-                    cwd = Some(
-                        c.trim()
-                            .strip_prefix(r"\\?\")
-                            .unwrap_or(c.trim())
-                            .to_owned(),
-                    );
-                }
-            }
-            Some("turn_context") => {
-                if let Some(m) = pl.get("model").and_then(Value::as_str)
-                    && !m.trim().is_empty()
-                {
-                    cur_model = m.trim().to_owned();
-                }
-            }
-            Some("response_item")
-                if first_prompt.is_none()
-                    && pl.get("type").and_then(Value::as_str) == Some("message")
-                    && pl.get("role").and_then(Value::as_str) == Some("user") =>
-            {
-                if let Some(arr) = pl.get("content").and_then(Value::as_array) {
-                    for b in arr {
-                        if let Some(t) = b.get("text").and_then(Value::as_str) {
-                            let s = t.trim();
-                            if !s.is_empty()
-                                && !s.starts_with('<')
-                                && !s.starts_with("# AGENTS.md")
-                                && let Some(clean) = clean_prompt_title(s)
-                            {
-                                first_prompt = Some(clean);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            Some("event_msg") if pl.get("type").and_then(Value::as_str) == Some("token_count") => {
-                let Some(tot) = pl
-                    .get("info")
-                    .and_then(|i| i.get("total_token_usage"))
-                    .and_then(parse_acp_usage_value)
-                else {
-                    continue;
-                };
-                let cur_tuple = (
-                    tot.input_tokens,
-                    tot.output_tokens,
-                    tot.cached_tokens.unwrap_or(0),
-                    tot.cache_write_tokens.unwrap_or(0),
-                    tot.reasoning_tokens.unwrap_or(0),
-                );
-                let d_in = cur_tuple.0.saturating_sub(prev_total.0);
-                let d_out = cur_tuple.1.saturating_sub(prev_total.1);
-                let d_cached = cur_tuple.2.saturating_sub(prev_total.2);
-                let d_write = cur_tuple.3.saturating_sub(prev_total.3);
-                let d_reason = cur_tuple.4.saturating_sub(prev_total.4);
-                prev_total = (
-                    prev_total.0.max(cur_tuple.0),
-                    prev_total.1.max(cur_tuple.1),
-                    prev_total.2.max(cur_tuple.2),
-                    prev_total.3.max(cur_tuple.3),
-                    prev_total.4.max(cur_tuple.4),
-                );
-                if d_in == 0 && d_out == 0 {
-                    continue;
-                }
-                let unix_secs = v
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(parse_rfc3339_unix)
-                    .unwrap_or(latest);
-                if unix_secs > latest {
-                    latest = unix_secs;
-                }
-                turns.push(ParsedTurn {
-                    unix_secs,
-                    model: cur_model.clone(),
-                    usage: TokenUsage {
-                        input_tokens: d_in,
-                        output_tokens: d_out,
-                        cached_tokens: (d_cached > 0).then_some(d_cached),
-                        cache_write_tokens: (d_write > 0).then_some(d_write),
-                        reasoning_tokens: (d_reason > 0).then_some(d_reason),
-                        cost: None,
-                    },
-                });
-            }
-            _ => {}
-        }
-    }
-    if turns.is_empty() {
-        return None;
-    }
-    Some(ParsedSessionFile {
-        session_id: session_id.clone(),
-        title: first_prompt.unwrap_or(session_id),
-        backend: "codex".to_owned(),
-        cwd,
-        updated_unix: latest,
-        turns,
-    })
+    telemetry_to_parsed_session(parse_codex_rollout_telemetry(path)?, "codex")
 }
 
 fn parse_claude_transcript_file(path: &Path) -> Option<ParsedSessionFile> {
-    let file = File::open(path).ok()?;
-    let mut session_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("claude")
-        .to_owned();
-    let mut cwd: Option<String> = None;
-    let mut custom_title: Option<String> = None;
-    let mut ai_title: Option<String> = None;
-    let mut first_user: Option<String> = None;
-    let mut last_prompt: Option<String> = None;
-    let mut latest = file_mtime_secs(path);
-    // Claude Code emits multiple JSONL rows with the same `message.id` (thinking / text / tool_use
-    // blocks). Keep the highest-token (final) usage snapshot per `message.id` to avoid either
-    // double-counting OR locking in an early partial streaming chunk.
-    let mut msg_id_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut turns: Vec<ParsedTurn> = Vec::new();
-
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let want = trimmed.contains("\"usage\"")
-            || trimmed.contains("\"custom-title\"")
-            || trimmed.contains("\"ai-title\"")
-            || trimmed.contains("\"last-prompt\"")
-            || (first_user.is_none()
-                && (trimmed.contains("\"type\":\"user\"")
-                    || trimmed.contains("\"type\": \"user\"")));
-        if !want {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(sid) = v.get("sessionId").and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            session_id = sid.to_owned();
-        }
-        if cwd.is_none()
-            && let Some(c) = v.get("cwd").and_then(Value::as_str)
-            && !c.is_empty()
-        {
-            cwd = Some(c.to_owned());
-        }
-        match v.get("type").and_then(Value::as_str) {
-            Some("custom-title") => {
-                if let Some(t) = v.get("customTitle").and_then(Value::as_str)
-                    && let Some(clean) = clean_prompt_title(t)
-                {
-                    custom_title = Some(clean);
-                }
-                continue;
-            }
-            Some("ai-title") => {
-                if let Some(t) = v.get("aiTitle").and_then(Value::as_str)
-                    && let Some(clean) = clean_prompt_title(t)
-                {
-                    ai_title = Some(clean);
-                }
-                continue;
-            }
-            Some("last-prompt") => {
-                if let Some(t) = v.get("lastPrompt").and_then(Value::as_str)
-                    && let Some(clean) = clean_prompt_title(t)
-                {
-                    last_prompt = Some(clean);
-                }
-                continue;
-            }
-            Some("user")
-                if first_user.is_none()
-                    && v.get("isMeta").and_then(Value::as_bool) != Some(true) =>
-            {
-                if let Some(raw_text) = extract_claude_user_text(&v)
-                    && let Some(clean) = clean_prompt_title(&raw_text)
-                {
-                    first_user = Some(clean);
-                }
-            }
-            _ => {}
-        }
-        let Some(msg) = v.get("message") else {
-            continue;
-        };
-        let Some(u) = msg.get("usage").and_then(parse_acp_usage_value) else {
-            continue;
-        };
-        let model = msg
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("claude")
-            .to_owned();
-        let unix_secs = v
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339_unix)
-            .unwrap_or(latest);
-        if unix_secs > latest {
-            latest = unix_secs;
-        }
-        let turn = ParsedTurn {
-            unix_secs,
-            model,
-            usage: u,
-        };
-        if let Some(mid) = msg
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(&idx) = msg_id_to_idx.get(mid) {
-                let prev = &turns[idx];
-                let prev_tot = prev
-                    .usage
-                    .input_tokens
-                    .saturating_add(prev.usage.output_tokens);
-                let new_tot = turn
-                    .usage
-                    .input_tokens
-                    .saturating_add(turn.usage.output_tokens);
-                if new_tot >= prev_tot {
-                    turns[idx] = turn;
-                }
-            } else {
-                msg_id_to_idx.insert(mid.to_owned(), turns.len());
-                turns.push(turn);
-            }
-        } else {
-            turns.push(turn);
-        }
-    }
-    if turns.is_empty() {
-        return None;
-    }
-    let is_subagent = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("subagents"));
-    let file_stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("subagent");
-    let effective_id = if is_subagent {
-        format!("{session_id}:{file_stem}")
-    } else {
-        session_id.clone()
-    };
-    let effective_title = custom_title
-        .or(ai_title)
-        .or(first_user)
-        .or(last_prompt)
-        .unwrap_or_else(|| {
-            if is_subagent {
-                format!("Claude subagent ({file_stem})")
-            } else {
-                session_id
-            }
-        });
-    Some(ParsedSessionFile {
-        session_id: effective_id,
-        title: effective_title,
-        backend: "claude".to_owned(),
-        cwd,
-        updated_unix: latest,
-        turns,
-    })
+    telemetry_to_parsed_session(parse_claude_transcript_telemetry(path)?, "claude")
 }
 
 /// Parse `~/.claude/stats-cache.json` to recover historical Claude Code token usage whose raw
@@ -1866,119 +1461,7 @@ fn parse_claude_json_projects(claude_json: &Path, history_path: &Path) -> Vec<Pa
 }
 
 fn parse_dsh_projcache_file(path: &Path, home_dir: &Path) -> Option<ParsedSessionFile> {
-    let raw = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let record = v.get("record")?;
-    let rows = record.get("rows")?;
-    let totals = rows
-        .get("tokenUsage")
-        .and_then(|r| r.get("val"))
-        .and_then(|val| val.get("totals"))?;
-
-    let uncached = totals
-        .get("uncachedInputTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_read = totals
-        .get("cacheReadTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = totals
-        .get("cacheWriteTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = totals
-        .get("outputTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let input_total = uncached
-        .saturating_add(cache_read)
-        .saturating_add(cache_write);
-    if input_total == 0 && output == 0 {
-        return None;
-    }
-
-    let session_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("dsh-session")
-        .to_owned();
-    let cwd = record
-        .get("identity")
-        .and_then(|i| i.get("cwd"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let title = rows
-        .get("title")
-        .and_then(|t| t.get("val"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            rows.get("titleInput")
-                .and_then(|t| t.get("val"))
-                .and_then(|val| val.get("first"))
-                .and_then(|f| f.get("text"))
-                .and_then(Value::as_str)
-        })
-        .map(truncate_title)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| session_id.clone());
-
-    let mtime = file_mtime_secs(path);
-    let created_secs = record
-        .get("identity")
-        .and_then(|i| i.get("createdAt"))
-        .and_then(Value::as_i64)
-        .map(|ms| ms / 1000)
-        .unwrap_or(mtime);
-    let updated_unix = mtime.max(created_secs);
-
-    let model = crate::import::inspect_dsh_session_telemetry(home_dir, &session_id)
-        .model
-        .unwrap_or_else(|| "deepseek".to_owned());
-
-    Some(ParsedSessionFile {
-        session_id,
-        title,
-        backend: "dsh".to_owned(),
-        cwd,
-        updated_unix,
-        turns: vec![ParsedTurn {
-            unix_secs: updated_unix,
-            model,
-            usage: TokenUsage {
-                input_tokens: input_total,
-                output_tokens: output,
-                cached_tokens: (cache_read > 0).then_some(cache_read),
-                cache_write_tokens: (cache_write > 0).then_some(cache_write),
-                reasoning_tokens: None,
-                cost: None,
-            },
-        }],
-    })
-}
-
-fn load_codex_titles(codex_home: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(f) = File::open(codex_home.join("session_index.jsonl")) else {
-        return map;
-    };
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if let (Some(id), Some(name)) = (
-            v.get("id").and_then(Value::as_str),
-            v.get("thread_name").and_then(Value::as_str),
-        ) && !id.is_empty()
-            && !name.trim().is_empty()
-            && !name.eq_ignore_ascii_case("Guardian review")
-        {
-            map.insert(id.to_owned(), truncate_title(name));
-        }
-    }
-    map
+    telemetry_to_parsed_session(parse_dsh_projcache_telemetry(path, home_dir)?, "dsh")
 }
 
 fn collect_files_recursive<F>(
@@ -2058,57 +1541,6 @@ fn clean_anix_session_title(raw: &str) -> Option<String> {
         return None;
     }
     Some(clean)
-}
-
-/// Normalize raw prompt text from external transcripts into a readable single-line title:
-/// unwraps Antigravity `<USER_REQUEST>`, Anix structured prompt framing, and filters XML metadata.
-fn clean_prompt_title(raw: &str) -> Option<String> {
-    let unwrapped = unwrap_agy_user_request(raw);
-    let body = match workbench_proto::extract_framed_prompt(&unwrapped) {
-        Some((_, inner)) => inner,
-        None => unwrapped,
-    };
-    let body = workbench_proto::strip_anix_ui_spec_prefix(&body);
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // Skip synthetic IDE/system XML tags (`<ide_opened_file>`, `<local-command-caveat>`,
-    // `<system-reminder>`, `<CONTEXT_SUMMARY>`, etc.).
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in [
-        "<ide_",
-        "<local-command-",
-        "<command-message>",
-        "<system-reminder>",
-        "<context_summary>",
-        "<additional_metadata>",
-        "<environment_context>",
-    ] {
-        if lower.starts_with(prefix) {
-            return None;
-        }
-    }
-    let clean = truncate_title(trimmed);
-    (!clean.is_empty()).then_some(clean)
-}
-
-fn extract_claude_user_text(v: &Value) -> Option<String> {
-    let content = v.get("message").and_then(|m| m.get("content"))?;
-    if let Some(s) = content.as_str() {
-        return Some(s.to_owned());
-    }
-    if let Some(arr) = content.as_array() {
-        for block in arr {
-            if block.get("type").and_then(Value::as_str) == Some("text")
-                && let Some(t) = block.get("text").and_then(Value::as_str)
-                && clean_prompt_title(t).is_some()
-            {
-                return Some(t.to_owned());
-            }
-        }
-    }
-    None
 }
 
 fn unix_secs_to_date(secs: i64) -> String {

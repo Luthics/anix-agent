@@ -271,59 +271,10 @@ impl Drop for ClusterSseGuard {
 }
 
 fn is_remote_workbench_peer(peer: &anix_hive::TopologyPeerView, local_node_id: &str) -> bool {
-    if !peer.enabled || peer.is_relay || peer.id == local_node_id {
+    if !peer.enabled || peer.is_relay || peer.id == local_node_id || peer.scheme == "maildir" {
         return false;
     }
-    if peer.scheme == "maildir" {
-        return false;
-    }
-    let has_desktop_cap = peer
-        .capabilities
-        .iter()
-        .any(|c| c == "spawn.agent" || c.starts_with("spawn.") || c.starts_with("exec."));
-    if has_desktop_cap {
-        return true;
-    }
-    let os = peer
-        .labels
-        .get("os")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(
-        os.as_str(),
-        "espidf" | "freertos" | "zephyr" | "embassy" | "wasm" | "mcu" | "iot" | "rtos"
-    ) {
-        return false;
-    }
-    let runtime = peer
-        .labels
-        .get("runtime")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if runtime.contains("esp32")
-        || runtime.contains("iot")
-        || runtime.contains("mcu")
-        || runtime.contains("light")
-    {
-        return false;
-    }
-    let kind = peer
-        .labels
-        .get("node_kind")
-        .or_else(|| peer.labels.get("kind"))
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(kind.as_str(), "iot" | "light" | "edge" | "device") {
-        return false;
-    }
-    if peer
-        .capabilities
-        .iter()
-        .any(|c| c == &format!("describe.{}", peer.id) || c == &format!("tool.{}", peer.id))
-    {
-        return false;
-    }
-    true
+    !anix_hive::is_light_iot_peer(&peer.id, &peer.capabilities, &peer.labels)
 }
 
 fn discover_online_remote_workbench_peers(hive: &HiveWebState) -> Vec<String> {
@@ -745,108 +696,38 @@ async fn fetch_remote_sessions_legacy_http(
     peer_id: &str,
     etag: &mut Option<String>,
 ) -> Result<Option<Vec<SessionListItem>>, StatusCode> {
-    let shared = Arc::clone(&hive.mesh_shared);
-    let target = peer_id.to_owned();
-    let direct_addr =
-        tokio::task::spawn_blocking(move || anix_hive::resolve_node_http_addr(&shared, &target))
-            .await
-            .ok()
-            .flatten();
-    let relay_fallback = hive
-        .mesh_shared
-        .relay_client()
-        .filter(|r| r.has_peer(peer_id));
-    let hive_token = hive.mesh_shared.token();
-    let pq_cfg = hive.mesh_shared.pq_config();
-
-    if let Some(ref addr) = direct_addr {
-        let connect_timeout = if relay_fallback.is_some() {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(6)
-        };
-        if let Ok(mut sender) =
-            connect_direct_http_sender(peer_id, addr, connect_timeout, pq_cfg.clone()).await
-        {
-            let mut src_hdrs = HeaderMap::new();
-            if let Some(ref tag) = *etag
-                && let Ok(hv) = HeaderValue::from_str(tag)
-            {
-                src_hdrs.insert(header::IF_NONE_MATCH, hv);
-            }
-            let uri: Uri = "/v1/workbench/api/sessions"
-                .parse()
-                .expect("static valid URI");
-            if let Some(req) = build_proxy_upstream_request(
-                &hyper::Method::GET,
-                &uri,
-                &src_hdrs,
-                addr,
-                hive_token.as_deref(),
-                true,
-                Body::empty(),
-            ) && let Ok(resp) = sender.send_request(req).await
-            {
-                let status = resp.status();
-                if status == StatusCode::NOT_MODIFIED {
-                    return Ok(None);
-                }
-                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    return Err(status);
-                }
-                if status.is_success() {
-                    if let Some(new_etag) = resp
-                        .headers()
-                        .get(header::ETAG)
-                        .and_then(|v| v.to_str().ok())
-                    {
-                        *etag = Some(new_etag.to_owned());
-                    }
-                    if let Ok(collected) =
-                        axum::body::to_bytes(Body::new(resp.into_body()), 8 * 1024 * 1024).await
-                        && let Ok(list) = serde_json::from_slice::<Vec<SessionListItem>>(&collected)
-                    {
-                        return Ok(Some(list));
-                    }
-                }
-            }
-        }
+    let mut src_hdrs = HeaderMap::new();
+    if let Some(ref tag) = *etag
+        && let Ok(hv) = HeaderValue::from_str(tag)
+    {
+        src_hdrs.insert(header::IF_NONE_MATCH, hv);
     }
+    let (status, resp_hdrs, body) = call_remote_node_http(
+        hive,
+        peer_id,
+        "GET",
+        "api/sessions",
+        &src_hdrs,
+        b"",
+        true,
+        Duration::from_secs(12),
+        8 * 1024 * 1024,
+    )
+    .await
+    .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
-    if let Some(relay) = relay_fallback {
-        let mut hdrs = vec![("x-anix-ingress".to_owned(), "human".to_owned())];
-        if let Some(ref tag) = *etag {
-            hdrs.push(("if-none-match".to_owned(), tag.clone()));
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok(None);
+    }
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(status);
+    }
+    if status.is_success() {
+        if let Some(new_etag) = resp_hdrs.get(header::ETAG).and_then(|v| v.to_str().ok()) {
+            *etag = Some(new_etag.to_owned());
         }
-        if let Ok(resp) = relay
-            .tunnel_http(
-                peer_id,
-                "GET".to_owned(),
-                "/api/sessions".to_owned(),
-                hdrs,
-                Vec::new(),
-                Duration::from_secs(12),
-            )
-            .await
-        {
-            let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            if status == StatusCode::NOT_MODIFIED {
-                return Ok(None);
-            }
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                return Err(status);
-            }
-            if status.is_success() {
-                for (k, v) in resp.headers {
-                    if k.eq_ignore_ascii_case("etag") {
-                        *etag = Some(v);
-                        break;
-                    }
-                }
-                if let Ok(list) = serde_json::from_slice::<Vec<SessionListItem>>(&resp.body) {
-                    return Ok(Some(list));
-                }
-            }
+        if let Ok(list) = serde_json::from_slice::<Vec<SessionListItem>>(&body) {
+            return Ok(Some(list));
         }
     }
 
