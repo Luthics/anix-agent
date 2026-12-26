@@ -66,7 +66,7 @@ body[data-anix-dark] {
   white-space: nowrap;
 }
 
-.anix-sidebar-pop-item span,
+.anix-sidebar-pop-item > span:not(.anix-nav-row-ico),
 .anix-nav-row-label,
 .anix-settings-nav-label,
 .anix-attn-rhythm-sub {
@@ -75,6 +75,15 @@ body[data-anix-dark] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.anix-sidebar-pop-item .anix-nav-row-ico {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .anix-ns-label-row,
@@ -14624,7 +14633,7 @@ textarea.anix-input {
    Lark / Feishu 3-Column Primary Navigation Rail (.anix-lark-*)
    ============================================================================ */
 .anix-lark-rail {
-  width: 62px;
+  width: 64px;
   flex-shrink: 0;
   height: 100%;
   display: flex;
@@ -14633,26 +14642,40 @@ textarea.anix-input {
   padding: 10px 6px 10px;
   gap: 6px;
   background: var(--anix-specific-sidebar-fill);
-  border-right: 0.5px solid var(--anix-alias-border-l2);
+  border-right: 1px solid var(--anix-alias-border-l1);
   user-select: none;
   z-index: 30;
 }
 
-.anix-lark-brand {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  display: inline-flex;
+.anix-lark-rail.is-expanded {
+  width: 204px;
+  align-items: stretch;
+  padding: 10px 10px 10px;
+}
+
+.anix-lark-top {
+  width: 100%;
+  display: flex;
   align-items: center;
   justify-content: center;
   margin-bottom: 4px;
-  cursor: pointer;
   flex-shrink: 0;
-  transition: transform 120ms ease, opacity 120ms ease;
 }
 
-.anix-lark-brand:hover {
-  transform: scale(1.03);
+.anix-lark-rail.is-expanded .anix-lark-top {
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.anix-lark-brand {
+  height: 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
 .anix-lark-brand-badge {
@@ -14669,11 +14692,85 @@ textarea.anix-input {
   letter-spacing: -0.04em;
 }
 
+.anix-lark-brand-name {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-search-pill {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-layer-1);
+  color: var(--anix-alias-label-tertiary);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 110ms ease, color 110ms ease, background-color 110ms ease;
+}
+
+.anix-lark-search-pill:hover {
+  border-color: var(--anix-alias-border-l3);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-lark-search-pill span {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anix-lark-search-pill kbd {
+  font-family: var(--anix-font-family-code);
+  font-size: 10.5px;
+  color: var(--anix-alias-label-caption);
+}
+
+/* Feishu Grouped More + Active Overflow Capsule */
+.anix-lark-more-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.anix-lark-more-wrap.has-active-overflow {
+  padding: 3px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--anix-alias-interactive-bg-hover) 80%, transparent);
+}
+
+.anix-lark-rail.is-expanded .anix-lark-more-wrap.has-active-overflow {
+  padding: 4px;
+  border-radius: 10px;
+}
+
+.anix-lark-overflow-active .anix-lark-btn.active {
+  background: var(--anix-alias-button-elevated-fill);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
+  background: var(--anix-alias-bg-layer-3);
+  box-shadow: none;
+}
+
 .anix-lark-nav {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 4px;
+  align-items: stretch;
+  gap: 3px;
   width: 100%;
   flex-shrink: 0;
 }
@@ -14682,7 +14779,7 @@ textarea.anix-input {
   position: relative;
   width: 100%;
   display: flex;
-  justify-content: center;
+  align-items: center;
 }
 
 .anix-lark-item-wrap.is-dragging {
@@ -14693,8 +14790,8 @@ textarea.anix-input {
 .anix-lark-item-wrap.drop-after::after {
   content: '';
   position: absolute;
-  left: 8px;
-  right: 8px;
+  left: 6px;
+  right: 6px;
   height: 2px;
   border-radius: 2px;
   background: var(--anix-alias-state-business-primary);
@@ -14709,7 +14806,7 @@ textarea.anix-input {
 }
 
 .anix-lark-btn {
-  width: 50px;
+  width: 100%;
   padding: 6px 2px 5px;
   border-radius: 10px;
   display: flex;
@@ -14720,6 +14817,15 @@ textarea.anix-input {
   color: var(--anix-alias-label-tertiary);
   cursor: pointer;
   transition: background-color 110ms ease, color 110ms ease;
+}
+
+.anix-lark-rail.is-expanded .anix-lark-btn {
+  flex-direction: row;
+  justify-content: flex-start;
+  height: 34px;
+  padding: 0 28px 0 9px;
+  gap: 9px;
+  border-radius: 8px;
 }
 
 .anix-lark-btn:hover {
@@ -14737,18 +14843,57 @@ textarea.anix-input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
 }
 
 .anix-lark-btn-label {
   font-size: 10px;
   font-weight: 520;
-  line-height: 1.1;
-  max-width: 48px;
+  line-height: 1.15;
+  max-width: 100%;
+  padding: 0 2px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.anix-lark-rail.is-expanded .anix-lark-btn-label {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 480;
+  text-align: left;
+}
+
+.anix-lark-rail.is-expanded .anix-lark-btn.active .anix-lark-btn-label {
+  font-weight: 550;
+}
+
+.anix-lark-inline-badge {
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 17px;
+  text-align: center;
+  background: var(--anix-alias-bg-tertiary);
+  color: var(--anix-alias-label-secondary);
+}
+
+.anix-lark-inline-badge.accent {
+  background: var(--anix-alias-state-business-primary);
+  color: #fff;
+}
+
+.anix-lark-inline-badge.warn {
+  background: var(--anix-alias-state-warn-primary);
+  color: #fff;
 }
 
 .anix-lark-badge {
@@ -14804,8 +14949,8 @@ textarea.anix-input {
 
 .anix-lark-unpin-btn {
   position: absolute;
-  top: 1px;
-  right: 1px;
+  top: 2px;
+  right: 2px;
   width: 16px;
   height: 16px;
   border-radius: 50%;
@@ -14813,19 +14958,30 @@ textarea.anix-input {
   align-items: center;
   justify-content: center;
   background: var(--anix-alias-bg-layer-1);
-  border: 0.5px solid var(--anix-alias-border-l2);
+  border: 1px solid var(--anix-alias-border-l2);
   color: var(--anix-alias-label-tertiary);
-  opacity: 0;
+  visibility: hidden;
   cursor: pointer;
-  transition: opacity 110ms ease, color 110ms ease;
 }
 
-.anix-lark-item-wrap:hover .anix-lark-unpin-btn {
-  opacity: 0.9;
+.anix-lark-rail.is-expanded .anix-lark-unpin-btn {
+  top: 50%;
+  right: 5px;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+}
+
+.anix-lark-item-wrap:hover .anix-lark-unpin-btn,
+.anix-lark-unpin-btn:focus-visible {
+  visibility: visible;
 }
 
 .anix-lark-unpin-btn:hover {
-  opacity: 1 !important;
+  background: var(--anix-alias-interactive-bg-hover);
   color: var(--anix-alias-label-primary);
 }
 
@@ -14833,17 +14989,22 @@ textarea.anix-input {
   position: absolute;
   left: calc(100% + 10px);
   top: 0;
-  min-width: 210px;
+  min-width: 216px;
   padding: 6px;
   border-radius: 12px;
   background: var(--anix-specific-menu);
   backdrop-filter: var(--anix-menu-backdrop-filter);
-  border: 0.5px solid var(--anix-alias-border-l3);
+  border: 1px solid var(--anix-alias-border-l2);
   box-shadow: var(--anix-elevation-prominent);
   display: flex;
   flex-direction: column;
   gap: 2px;
   z-index: 200;
+}
+
+.anix-lark-more-pop .anix-sidebar-pop-item {
+  justify-content: flex-start;
+  text-align: left;
 }
 
 /* Lower Dynamic Recent Dock */
@@ -14855,8 +15016,8 @@ textarea.anix-input {
   scrollbar-width: none;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 4px;
+  align-items: stretch;
+  gap: 3px;
   margin-top: 2px;
   padding-top: 4px;
 }
@@ -14870,31 +15031,52 @@ textarea.anix-input {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 4px 2px 3px;
-  font-size: 9.5px;
-  font-weight: 560;
+  gap: 6px;
+  padding: 6px 6px 5px;
+  font-size: 10.5px;
+  font-weight: 500;
   color: var(--anix-alias-label-caption);
-  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: color 110ms ease;
 }
 
-.anix-lark-recent-sep::before,
-.anix-lark-recent-sep::after {
-  content: '';
-  flex: 1;
-  height: 0.5px;
+.anix-lark-recent-sep:hover {
+  color: var(--anix-alias-label-secondary);
+}
+
+.anix-lark-recent-line {
+  width: 22px;
+  height: 1px;
   background: var(--anix-alias-border-l2);
+  border-radius: 1px;
+}
+
+.anix-lark-rail.is-expanded .anix-lark-recent-sep {
+  padding: 6px 4px 4px;
+}
+
+.anix-lark-rail.is-expanded .anix-lark-recent-line {
+  flex: 1;
+  width: auto;
+}
+
+.anix-lark-recent-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  font-size: 11px;
 }
 
 .anix-lark-recent-wrap {
   position: relative;
   width: 100%;
   display: flex;
-  justify-content: center;
+  align-items: center;
 }
 
 .anix-lark-recent-btn {
-  width: 48px;
+  width: 100%;
   padding: 5px 2px 4px;
   border-radius: 9px;
   display: flex;
@@ -14904,6 +15086,15 @@ textarea.anix-input {
   color: var(--anix-alias-label-secondary);
   cursor: pointer;
   transition: background-color 110ms ease, color 110ms ease;
+}
+
+.anix-lark-rail.is-expanded .anix-lark-recent-btn {
+  flex-direction: row;
+  justify-content: flex-start;
+  height: 32px;
+  padding: 0 26px 0 8px;
+  gap: 8px;
+  border-radius: 8px;
 }
 
 .anix-lark-recent-btn:hover {
@@ -14923,23 +15114,40 @@ textarea.anix-input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   background: var(--anix-alias-bg-layer-1);
-  border: 0.5px solid var(--anix-alias-border-l2);
+  border: 1px solid var(--anix-alias-border-l1);
+}
+
+.anix-lark-rail.is-expanded .anix-lark-recent-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
 }
 
 .anix-lark-recent-lbl {
   font-size: 9.5px;
-  line-height: 1.1;
-  max-width: 46px;
+  line-height: 1.15;
+  max-width: 100%;
+  padding: 0 2px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--anix-alias-label-tertiary);
 }
 
+.anix-lark-rail.is-expanded .anix-lark-recent-lbl {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  font-size: 12.5px;
+  color: var(--anix-alias-label-secondary);
+  text-align: left;
+}
+
 .anix-lark-recent-act {
   position: absolute;
-  top: 0;
+  top: 1px;
   right: 2px;
   width: 15px;
   height: 15px;
@@ -14948,32 +15156,48 @@ textarea.anix-input {
   align-items: center;
   justify-content: center;
   background: var(--anix-alias-bg-layer-1);
-  border: 0.5px solid var(--anix-alias-border-l2);
+  border: 1px solid var(--anix-alias-border-l2);
   color: var(--anix-alias-label-tertiary);
-  opacity: 0;
+  visibility: hidden;
   cursor: pointer;
-  transition: opacity 110ms ease, color 110ms ease;
 }
 
-.anix-lark-recent-wrap:hover .anix-lark-recent-act {
-  opacity: 0.92;
+.anix-lark-rail.is-expanded .anix-lark-recent-act {
+  top: 50%;
+  right: 5px;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+}
+
+.anix-lark-recent-wrap:hover .anix-lark-recent-act,
+.anix-lark-recent-act:focus-visible {
+  visibility: visible;
 }
 
 .anix-lark-recent-act:hover {
-  opacity: 1 !important;
+  background: var(--anix-alias-interactive-bg-hover);
   color: var(--anix-alias-label-primary);
 }
 
 .anix-lark-footer {
   margin-top: auto;
   padding-top: 8px;
-  border-top: 0.5px solid var(--anix-alias-border-l2);
+  border-top: 1px solid var(--anix-alias-border-l1);
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.anix-lark-rail.is-expanded .anix-lark-footer {
+  flex-direction: row;
+  justify-content: space-around;
 }
 
 .anix-lark-util-btn {

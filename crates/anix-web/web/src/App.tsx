@@ -1347,6 +1347,24 @@ export function App() {
     [hiveMesh.mesh],
   );
 
+  const [railExpanded, setRailExpanded] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('anix.rail_expanded.v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleRailExpanded = useCallback(() => {
+    setRailExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('anix.rail_expanded.v1', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [sidebarDragging, setSidebarDragging] = useState(false);
@@ -1370,7 +1388,8 @@ export function App() {
   useEffect(() => {
     if (!sidebarDragging) return;
     const onMove = (e: MouseEvent) => {
-      const next = Math.min(400, Math.max(210, e.clientX - 62));
+      const railW = railExpanded ? 204 : 64;
+      const next = Math.min(400, Math.max(210, e.clientX - railW));
       setSidebarWidth(next);
     };
     const onUp = () => setSidebarDragging(false);
@@ -1380,7 +1399,7 @@ export function App() {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [sidebarDragging]);
+  }, [sidebarDragging, railExpanded]);
 
   useEffect(() => {
     if (inspectorTab === 'tree' && snapshot && !snapshot.capabilities.supports_wal_tree) {
@@ -2079,6 +2098,8 @@ export function App() {
     <div className="anix-frame">
       {!isMobile && (
         <PrimaryRail
+          expanded={railExpanded}
+          onToggleExpanded={toggleRailExpanded}
           activeView={activeView}
           activeBotId={selectedBotId}
           activePluginId={activePluginId}

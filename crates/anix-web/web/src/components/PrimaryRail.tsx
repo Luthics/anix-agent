@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   BarChart3,
   Bell,
   Bot,
@@ -12,6 +14,8 @@ import {
   Moon,
   Network,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pin,
   PinOff,
   Puzzle,
@@ -44,6 +48,8 @@ import type { ThemePref } from '../hooks/useTheme';
 import type { BotListItemDto, InstalledPluginDto, PluginBadgeDto } from '../types';
 
 export interface PrimaryRailProps {
+  expanded: boolean;
+  onToggleExpanded: () => void;
   activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage' | 'plugin';
   activeBotId: string | null;
   activePluginId: string | null;
@@ -77,16 +83,9 @@ export interface PrimaryRailProps {
   onChangeTheme: (pref: ThemePref) => void;
 }
 
-function shortRailLabel(label: string): string {
-  const clean = label.trim();
-  if (!clean) return '';
-  // Keep compact 2-4 CJK or up to 7 ASCII chars for clean 62px Lark rail captions
-  const hasCjk = /[\u4e00-\u9fff]/.test(clean);
-  const max = hasCjk ? 4 : 7;
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
-}
-
 export function PrimaryRail({
+  expanded,
+  onToggleExpanded,
   activeView,
   activeBotId,
   activePluginId,
@@ -121,6 +120,24 @@ export function PrimaryRail({
 }: PrimaryRailProps) {
   const { t } = useI18n();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [recentCollapsed, setRecentCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('anix.rail_recent_collapsed.v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleRecentCollapsed = () => {
+    setRecentCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('anix.rail_recent_collapsed.v1', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; position: 'before' | 'after' } | null>(
     null,
@@ -190,16 +207,18 @@ export function PrimaryRail({
     setDropTarget(null);
   };
 
-  const describeNavItem = (item: SidebarNavItem, shortcutDigit: number | null) => {
+  const iconSize = expanded ? 16 : 18;
+
+  const describeNavItem = (item: SidebarNavItem, shortcutDigit: number | null, popIconSize?: number) => {
     const sc = formatCtrlDigitShortcut(shortcutDigit);
     const withSc = (tip: string) => (sc ? `${tip} (${sc})` : tip);
+    const sz = popIconSize ?? iconSize;
 
     if (item.kind === 'bot') {
       return {
         label: item.name,
-        shortLabel: shortRailLabel(item.name),
         title: withSc(`${item.name} (@${item.botId})`),
-        icon: <Bot size={18} strokeWidth={1.75} />,
+        icon: <Bot size={sz} strokeWidth={1.75} />,
         isActive: activeView === 'bots' && activeBotId === item.botId,
         badge: item.pendingRequests > 0 ? String(item.pendingRequests) : null,
         badgeTone: item.pendingRequests > 0 ? 'warn' : null,
@@ -219,9 +238,8 @@ export function PrimaryRail({
           : null);
       return {
         label: item.label,
-        shortLabel: shortRailLabel(item.label),
         title: withSc(item.description ? `${item.label} — ${item.description}` : item.label),
-        icon: renderPluginIcon(item.icon, 18),
+        icon: renderPluginIcon(item.icon, sz),
         isActive:
           activeView === 'plugin' &&
           activePluginId === item.pluginId &&
@@ -238,50 +256,49 @@ export function PrimaryRail({
         display: {
           label: t('settings.tab_display'),
           tip: t('settings.sub_display'),
-          icon: <Palette size={18} strokeWidth={1.75} />,
+          icon: <Palette size={sz} strokeWidth={1.75} />,
           open: () => onOpenSettings('display'),
         },
         plugins: {
           label: t('settings.tab_plugins'),
           tip: t('settings.sub_plugins'),
-          icon: <Puzzle size={18} strokeWidth={1.75} />,
+          icon: <Puzzle size={sz} strokeWidth={1.75} />,
           open: () => onOpenSettings('plugins'),
         },
         providers: {
           label: t('settings.tab_providers'),
           tip: t('settings.sub_providers'),
-          icon: <KeyRound size={18} strokeWidth={1.75} />,
+          icon: <KeyRound size={sz} strokeWidth={1.75} />,
           open: () => onOpenSettings('providers'),
         },
         anix: {
           label: t('settings.tab_anix'),
           tip: t('settings.sub_anix'),
-          icon: <Cpu size={18} strokeWidth={1.75} />,
+          icon: <Cpu size={sz} strokeWidth={1.75} />,
           open: () => onOpenSettings('anix'),
         },
         agent: {
           label: t('settings.tab_agent'),
           tip: t('settings.sub_agent'),
-          icon: <SlidersHorizontal size={18} strokeWidth={1.75} />,
+          icon: <SlidersHorizontal size={sz} strokeWidth={1.75} />,
           open: () => onOpenSettings('agent'),
         },
         cluster: {
           label: t('settings.tab_hive'),
           tip: t('settings.sub_cluster'),
-          icon: <Network size={18} strokeWidth={1.75} />,
+          icon: <Network size={sz} strokeWidth={1.75} />,
           open: () => onOpenSettings('cluster'),
         },
         security: {
           label: t('sidebar.security_label'),
           tip: t('header.security_tip'),
-          icon: <ShieldCheck size={18} strokeWidth={1.75} />,
+          icon: <ShieldCheck size={sz} strokeWidth={1.75} />,
           open: () => onOpenSecurity(),
         },
       };
       const sm = map[item.section];
       return {
         label: sm.label,
-        shortLabel: shortRailLabel(sm.label),
         title: withSc(sm.tip),
         icon: sm.icon,
         isActive: activeSettingsSection === item.section,
@@ -296,9 +313,8 @@ export function PrimaryRail({
       case 'bots':
         return {
           label: t('nav.bots'),
-          shortLabel: shortRailLabel(t('nav.bots')),
           title: withSc(t('sidebar.bots_tip')),
-          icon: <Bot size={18} strokeWidth={1.75} />,
+          icon: <Bot size={sz} strokeWidth={1.75} />,
           isActive: activeView === 'bots' && !pinnedIdSet.has(`bot:${activeBotId ?? ''}`),
           badge: totalPendingBotRequests > 0 ? String(totalPendingBotRequests) : null,
           badgeTone: totalPendingBotRequests > 0 ? 'warn' : null,
@@ -308,9 +324,8 @@ export function PrimaryRail({
       case 'schedules':
         return {
           label: t('nav.schedules'),
-          shortLabel: shortRailLabel(t('nav.schedules')),
           title: withSc(t('sidebar.schedules_tip')),
-          icon: <CalendarClock size={18} strokeWidth={1.75} />,
+          icon: <CalendarClock size={sz} strokeWidth={1.75} />,
           isActive: activeView === 'schedules',
           badge: null,
           badgeTone: null,
@@ -320,9 +335,8 @@ export function PrimaryRail({
       case 'hive':
         return {
           label: t('nav.hive'),
-          shortLabel: shortRailLabel(t('nav.hive')),
           title: withSc(t('sidebar.hive_topology_tip', { count: hiveOnlineCount })),
-          icon: <Network size={18} strokeWidth={1.75} />,
+          icon: <Network size={sz} strokeWidth={1.75} />,
           isActive: activeView === 'hive',
           badge: hiveTotalCount > 1 ? String(hiveOnlineCount) : null,
           badgeTone: null,
@@ -332,9 +346,8 @@ export function PrimaryRail({
       case 'tasks':
         return {
           label: t('nav.tasks'),
-          shortLabel: shortRailLabel(t('nav.tasks')),
           title: withSc(t('sidebar.tasks_tip')),
-          icon: <Activity size={18} strokeWidth={1.75} />,
+          icon: <Activity size={sz} strokeWidth={1.75} />,
           isActive: activeView === 'tasks',
           badge: activeTasksCount > 0 ? String(activeTasksCount) : null,
           badgeTone: activeTasksCount > 0 ? 'accent' : null,
@@ -344,9 +357,8 @@ export function PrimaryRail({
       case 'workflows':
         return {
           label: t('nav.workflows'),
-          shortLabel: shortRailLabel(t('nav.workflows')),
           title: withSc(t('sidebar.workflows_tip')),
-          icon: <Workflow size={18} strokeWidth={1.75} />,
+          icon: <Workflow size={sz} strokeWidth={1.75} />,
           isActive: activeView === 'workflows',
           badge: activeWorkflowCount > 0 ? String(activeWorkflowCount) : null,
           badgeTone: activeWorkflowCount > 0 ? 'accent' : null,
@@ -356,9 +368,8 @@ export function PrimaryRail({
       case 'usage':
         return {
           label: t('nav.usage'),
-          shortLabel: shortRailLabel(t('nav.usage')),
           title: withSc(t('sidebar.usage_analytics_tip')),
-          icon: <BarChart3 size={18} strokeWidth={1.75} />,
+          icon: <BarChart3 size={sz} strokeWidth={1.75} />,
           isActive: activeView === 'usage',
           badge: null,
           badgeTone: null,
@@ -388,6 +399,19 @@ export function PrimaryRail({
     }
   };
 
+  const activeOverflowItem = useMemo(
+    () => resolvedNav.overflow.find((item) => describeNavItem(item, null).isActive) ?? null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      resolvedNav.overflow,
+      activeView,
+      activeBotId,
+      activePluginId,
+      activePluginMenuId,
+      activeSettingsSection,
+    ],
+  );
+
   const isDark =
     themePref === 'dark' ||
     (themePref === 'system' &&
@@ -395,19 +419,49 @@ export function PrimaryRail({
       document.body.hasAttribute('data-anix-dark'));
 
   return (
-    <aside className="anix-lark-rail" aria-label={t('rail.primary_nav_aria')}>
-      {/* Brand mark */}
-      <button
-        type="button"
-        className="anix-lark-brand"
-        title="Anix"
-        onClick={() => {
-          if (activeView === 'chat') onToggleChatPane();
-          else onChangeView('chat');
-        }}
-      >
-        <span className="anix-lark-brand-badge">A</span>
-      </button>
+    <aside
+      className={`anix-lark-rail${expanded ? ' is-expanded' : ''}`}
+      aria-label={t('rail.primary_nav_aria')}
+    >
+      {/* Top Brand + Expand/Collapse Header */}
+      <div className="anix-lark-top">
+        <button
+          type="button"
+          className="anix-lark-brand"
+          title="Anix"
+          onClick={() => {
+            if (activeView === 'chat') onToggleChatPane();
+            else onChangeView('chat');
+          }}
+        >
+          <span className="anix-lark-brand-badge">A</span>
+          {expanded && <span className="anix-lark-brand-name">Anix</span>}
+        </button>
+        {expanded && (
+          <button
+            type="button"
+            className="anix-lark-util-btn"
+            title={t('rail.collapse_rail')}
+            aria-label={t('rail.collapse_rail')}
+            onClick={onToggleExpanded}
+          >
+            <PanelLeftClose size={15} strokeWidth={1.75} />
+          </button>
+        )}
+      </div>
+
+      {/* Expanded Search Pill (Feishu style) */}
+      {expanded && (
+        <button
+          type="button"
+          className="anix-lark-search-pill"
+          onClick={onOpenCommandPalette}
+        >
+          <Search size={13.5} />
+          <span>{t('header.search')}</span>
+          <kbd>⌘K</kbd>
+        </button>
+      )}
 
       {/* Primary Pinned Navigation */}
       <nav className="anix-lark-nav">
@@ -429,14 +483,19 @@ export function PrimaryRail({
             }}
           >
             <span className="anix-lark-btn-ico">
-              <MessageSquare size={18} strokeWidth={1.75} />
-              {chatUnreadCount > 0 && (
+              <MessageSquare size={iconSize} strokeWidth={1.75} />
+              {!expanded && chatUnreadCount > 0 && (
                 <span className="anix-lark-badge accent">
                   {chatUnreadCount > 99 ? '99+' : chatUnreadCount}
                 </span>
               )}
             </span>
             <span className="anix-lark-btn-label">{t('rail.chat_label')}</span>
+            {expanded && chatUnreadCount > 0 && (
+              <span className="anix-lark-inline-badge accent">
+                {chatUnreadCount > 99 ? '99+' : chatUnreadCount}
+              </span>
+            )}
           </button>
         </div>
 
@@ -492,7 +551,7 @@ export function PrimaryRail({
               >
                 <span className="anix-lark-btn-ico">
                   {meta.icon}
-                  {meta.badge ? (
+                  {!expanded && meta.badge ? (
                     <span className={`anix-lark-badge${meta.badgeTone ? ` ${meta.badgeTone}` : ''}`}>
                       {meta.badge}
                     </span>
@@ -500,7 +559,14 @@ export function PrimaryRail({
                     <span className={`anix-lark-status-dot ${meta.statusDot}`} />
                   ) : null}
                 </span>
-                <span className="anix-lark-btn-label">{meta.shortLabel}</span>
+                <span className="anix-lark-btn-label">{meta.label}</span>
+                {expanded && meta.badge && (
+                  <span
+                    className={`anix-lark-inline-badge${meta.badgeTone ? ` ${meta.badgeTone}` : ''}`}
+                  >
+                    {meta.badge}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -515,33 +581,66 @@ export function PrimaryRail({
                   handleTogglePin(item.id);
                 }}
               >
-                <PinOff size={10} />
+                <PinOff size={10.5} />
               </button>
             </div>
           );
         })}
 
-        {/* More Popover */}
-        <div className="anix-lark-item-wrap" ref={moreRef}>
-          <button
-            type="button"
-            className={`anix-lark-btn${moreOpen ? ' active' : ''}`}
-            title={t('sidebar.more_nav')}
-            aria-expanded={moreOpen}
-            onClick={() => setMoreOpen((v) => !v)}
-          >
-            <span className="anix-lark-btn-ico">
-              <LayoutGrid size={17} strokeWidth={1.75} />
-            </span>
-            <span className="anix-lark-btn-label">{t('sidebar.more_nav')}</span>
-          </button>
+        {/* More Popover + Feishu Active Overflow Grouped Capsule */}
+        <div
+          className={`anix-lark-more-wrap${activeOverflowItem ? ' has-active-overflow' : ''}`}
+          ref={moreRef}
+        >
+          <div className="anix-lark-item-wrap">
+            <button
+              type="button"
+              className={`anix-lark-btn${moreOpen ? ' active' : ''}`}
+              title={t('sidebar.more_nav')}
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((v) => !v)}
+            >
+              <span className="anix-lark-btn-ico">
+                <LayoutGrid size={expanded ? 16 : 17} strokeWidth={1.75} />
+              </span>
+              <span className="anix-lark-btn-label">{t('sidebar.more_nav')}</span>
+            </button>
+          </div>
+
+          {activeOverflowItem && (() => {
+            const meta = describeNavItem(activeOverflowItem, null);
+            return (
+              <div className="anix-lark-item-wrap anix-lark-overflow-active">
+                <button
+                  type="button"
+                  className="anix-lark-btn active"
+                  title={meta.title}
+                  onClick={meta.onActivate}
+                >
+                  <span className="anix-lark-btn-ico">{meta.icon}</span>
+                  <span className="anix-lark-btn-label">{meta.label}</span>
+                </button>
+                <button
+                  type="button"
+                  className="anix-lark-unpin-btn"
+                  title={t('sidebar.nav_pin')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleTogglePin(activeOverflowItem.id);
+                  }}
+                >
+                  <Pin size={10.5} />
+                </button>
+              </div>
+            );
+          })()}
 
           {moreOpen && (
             <div className="anix-lark-more-pop" role="menu">
               {resolvedNav.overflow.map((item) => {
-                const meta = describeNavItem(item, null);
+                const meta = describeNavItem(item, null, 15);
                 return (
-                  <div key={item.id} className="anix-sidebar-pop-nav-row">
+                  <div key={item.id} className="anix-sidebar-pop-row">
                     <button
                       type="button"
                       role="menuitem"
@@ -552,9 +651,7 @@ export function PrimaryRail({
                       }}
                     >
                       <span className="anix-nav-row-ico">{meta.icon}</span>
-                      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {meta.label}
-                      </span>
+                      <span>{meta.label}</span>
                     </button>
                     <button
                       type="button"
@@ -565,7 +662,7 @@ export function PrimaryRail({
                         handleTogglePin(item.id);
                       }}
                     >
-                      <Pin size={12} />
+                      <Pin size={12.5} />
                     </button>
                   </div>
                 );
@@ -582,7 +679,7 @@ export function PrimaryRail({
                   onOpenSettings('display');
                 }}
               >
-                <Settings size={14} />
+                <Settings size={14} className="anix-nav-row-ico" />
                 <span>{t('sidebar.more_open_settings')}</span>
               </button>
 
@@ -596,7 +693,7 @@ export function PrimaryRail({
                     onChangePinnedNavIds(null);
                   }}
                 >
-                  <RotateCcw size={14} />
+                  <RotateCcw size={13.5} className="anix-nav-row-ico" />
                   <span>{t('sidebar.nav_reset')}</span>
                 </button>
               )}
@@ -605,13 +702,24 @@ export function PrimaryRail({
         </div>
       </nav>
 
-      {/* Lower Dynamic Recent Dock (any clickable item: Bot, Session, Plugin, Settings) */}
+      {/* Lower Dynamic Recent Dock (Feishu minimalist hairline + collapsible toggle) */}
       {visibleRecent.length > 0 && (
         <div className="anix-lark-recent" aria-label={t('rail.recent_title')}>
-          <div className="anix-lark-recent-sep" title={t('rail.recent_title')}>
-            <span>{t('rail.recent_short')}</span>
-          </div>
-          {visibleRecent.map((item) => {
+          <button
+            type="button"
+            className="anix-lark-recent-sep"
+            title={recentCollapsed ? t('rail.recent_title') : t('rail.recent_collapse')}
+            onClick={toggleRecentCollapsed}
+          >
+            <span className="anix-lark-recent-line" />
+            {expanded && (
+              <span className="anix-lark-recent-toggle">
+                {recentCollapsed ? <ArrowUp size={10.5} /> : <ArrowDown size={10.5} />}
+                <span>{recentCollapsed ? t('rail.recent_expand') : t('rail.recent_collapse')}</span>
+              </span>
+            )}
+          </button>
+          {!recentCollapsed && visibleRecent.map((item) => {
             const pinnableId = pinnableNavIdForRecent(item);
             const isActive =
               (item.kind === 'bot' && activeView === 'bots' && activeBotId === item.botId) ||
@@ -628,7 +736,7 @@ export function PrimaryRail({
                   onClick={() => onActivateRecent(item)}
                 >
                   <span className="anix-lark-recent-ico">{renderRecentIcon(item)}</span>
-                  <span className="anix-lark-recent-lbl">{shortRailLabel(item.label)}</span>
+                  <span className="anix-lark-recent-lbl">{item.label}</span>
                 </button>
                 {pinnableId ? (
                   <button
@@ -640,7 +748,7 @@ export function PrimaryRail({
                       handleTogglePin(pinnableId);
                     }}
                   >
-                    <Pin size={9.5} />
+                    <Pin size={10} />
                   </button>
                 ) : (
                   <button
@@ -652,7 +760,7 @@ export function PrimaryRail({
                       onDismissRecent(item.id);
                     }}
                   >
-                    <X size={9.5} />
+                    <X size={10} />
                   </button>
                 )}
               </div>
@@ -663,15 +771,28 @@ export function PrimaryRail({
 
       {/* Bottom Utility Cluster */}
       <div className="anix-lark-footer">
-        <button
-          type="button"
-          className="anix-lark-util-btn"
-          title={`${t('header.search')} (⌘K)`}
-          aria-label={t('header.search')}
-          onClick={onOpenCommandPalette}
-        >
-          <Search size={16} strokeWidth={1.75} />
-        </button>
+        {!expanded && (
+          <>
+            <button
+              type="button"
+              className="anix-lark-util-btn"
+              title={t('rail.expand_rail')}
+              aria-label={t('rail.expand_rail')}
+              onClick={onToggleExpanded}
+            >
+              <PanelLeftOpen size={16} strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              className="anix-lark-util-btn"
+              title={`${t('header.search')} (⌘K)`}
+              aria-label={t('header.search')}
+              onClick={onOpenCommandPalette}
+            >
+              <Search size={16} strokeWidth={1.75} />
+            </button>
+          </>
+        )}
 
         <button
           type="button"
