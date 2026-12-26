@@ -50,7 +50,7 @@ fn default_proxy_allowed_roles() -> Vec<String> {
 }
 
 /// Configuration for the built-in HMAC-SHA256 `signed-proxy` Auth Provider.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedProxyAuthConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -73,6 +73,20 @@ pub struct SignedProxyAuthConfig {
     /// with `401` instead of falling back to anonymous/loopback `LocalOwner`.
     #[serde(default = "default_true")]
     pub strict: bool,
+}
+
+impl Default for SignedProxyAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            secret: None,
+            secret_file: None,
+            trust_domain: default_proxy_trust_domain(),
+            allowed_roles: default_proxy_allowed_roles(),
+            max_skew_secs: default_proxy_max_skew_secs(),
+            strict: true,
+        }
+    }
 }
 
 impl SignedProxyAuthConfig {
@@ -277,5 +291,56 @@ default_ttl_secs = 86400
         assert_eq!(oidc.trust_domain.as_deref(), Some("org:acme"));
         assert_eq!(oidc.allowed_roles, vec!["member".to_owned()]);
         assert!(cfg.enabled_plugin("unknown").is_none());
+    }
+
+    #[test]
+    fn signed_proxy_env_only_config_preserves_non_zero_skew_and_defaults() {
+        let missing = PathBuf::from("/nonexistent-anix-auth-config/auth.toml");
+        let prev_sec = std::env::var_os(ENV_PROXY_AUTH_SECRET);
+        let prev_td = std::env::var_os(ENV_PROXY_AUTH_TRUST_DOMAIN);
+        let prev_roles = std::env::var_os(ENV_PROXY_AUTH_ALLOWED_ROLES);
+        let prev_disable = std::env::var_os(ENV_AUTH_DISABLE_PAIRING);
+
+        // SAFETY: isolated unit test restoring all modified env vars before returning.
+        unsafe {
+            std::env::set_var(ENV_PROXY_AUTH_SECRET, "env-only-hmac-secret");
+            std::env::remove_var(ENV_PROXY_AUTH_TRUST_DOMAIN);
+            std::env::remove_var(ENV_PROXY_AUTH_ALLOWED_ROLES);
+            std::env::set_var(ENV_AUTH_DISABLE_PAIRING, "1");
+        }
+        let cfg = load_host_auth_config_from(&missing);
+        unsafe {
+            match prev_sec {
+                Some(v) => std::env::set_var(ENV_PROXY_AUTH_SECRET, v),
+                None => std::env::remove_var(ENV_PROXY_AUTH_SECRET),
+            }
+            match prev_td {
+                Some(v) => std::env::set_var(ENV_PROXY_AUTH_TRUST_DOMAIN, v),
+                None => std::env::remove_var(ENV_PROXY_AUTH_TRUST_DOMAIN),
+            }
+            match prev_roles {
+                Some(v) => std::env::set_var(ENV_PROXY_AUTH_ALLOWED_ROLES, v),
+                None => std::env::remove_var(ENV_PROXY_AUTH_ALLOWED_ROLES),
+            }
+            match prev_disable {
+                Some(v) => std::env::set_var(ENV_AUTH_DISABLE_PAIRING, v),
+                None => std::env::remove_var(ENV_AUTH_DISABLE_PAIRING),
+            }
+        }
+
+        assert!(!cfg.local_pairing);
+        assert!(cfg.signed_proxy.enabled);
+        assert!(cfg.signed_proxy.strict);
+        assert!(cfg.enforces_strict_auth());
+        assert_eq!(cfg.signed_proxy.max_skew_secs, 60);
+        assert_eq!(cfg.signed_proxy.trust_domain, "org:default");
+        assert_eq!(
+            cfg.signed_proxy.allowed_roles,
+            vec!["member".to_owned(), "admin".to_owned()]
+        );
+        assert_eq!(
+            cfg.signed_proxy.resolved_secret().as_deref(),
+            Some(b"env-only-hmac-secret".as_slice())
+        );
     }
 }
