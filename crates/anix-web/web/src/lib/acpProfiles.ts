@@ -1,4 +1,4 @@
-import type { HostInfo, ModelOptionInfo } from '../types';
+import type { AcpProfileStatusDto, HostInfo, ModelOptionInfo } from '../types';
 
 export type KnownAcpProfileId = 'agy' | 'claude' | 'codex' | 'dsh';
 
@@ -73,6 +73,69 @@ export function getAcpModelOptions(
     if (k.toLowerCase() === lower && v.length > 0) return v;
   }
   return [];
+}
+
+/**
+ * Resolve the list of ACP engine profiles for a target host.
+ * Uses live `host.acp_profiles` when available (including custom user profiles),
+ * falling back to built-in profiles only for un-upgraded legacy hosts.
+ */
+export function resolveHostAcpProfiles(
+  host: Pick<HostInfo, 'acp_available' | 'acp_profiles'> | null | undefined,
+): AcpProfileStatusDto[] {
+  if (host?.acp_profiles && host.acp_profiles.length > 0) {
+    return host.acp_profiles;
+  }
+  const fallbackInstalled = host ? Boolean(host.acp_available) : true;
+  return KNOWN_ACP_PROFILES.map((p) => ({
+    id: p.id,
+    title: p.title,
+    command: p.id,
+    installed: fallbackInstalled,
+    installable: false,
+    builtin: true,
+  }));
+}
+
+export function isAcpProfileInstalled(
+  host: Pick<HostInfo, 'acp_available' | 'acp_profiles'> | null | undefined,
+  profileId: string,
+): boolean {
+  if (!host || !host.acp_available) return false;
+  return resolveHostAcpProfiles(host).some((p) => p.id === profileId && p.installed);
+}
+
+export function hasAnyInstalledAcpProfile(
+  host: Pick<HostInfo, 'acp_available' | 'acp_profiles'> | null | undefined,
+): boolean {
+  if (!host || !host.acp_available) return false;
+  return resolveHostAcpProfiles(host).some((p) => p.installed);
+}
+
+/**
+ * Pick the best default engine for a host given a preferred engine ID.
+ * Keeps `preferred` when it is `'native'` or installed on `host`, otherwise selects
+ * the first installed ACP profile on `host`, falling back to `'native'`.
+ */
+export function pickDefaultEngineForHost(
+  host: Pick<HostInfo, 'acp_available' | 'acp_profiles'> | null | undefined,
+  preferred: string,
+): string {
+  if (preferred === 'native') return 'native';
+  if (!host) return preferred;
+  if (!host.acp_available) return 'native';
+  const profiles = resolveHostAcpProfiles(host);
+  if (profiles.some((p) => p.id === preferred && p.installed)) {
+    return preferred;
+  }
+  const firstInstalled = profiles.find((p) => p.installed);
+  return firstInstalled ? firstInstalled.id : 'native';
+}
+
+export function getAcpProfileShortLabel(profileId: string, title?: string): string {
+  const known = KNOWN_ACP_PROFILES.find((p) => p.id === profileId);
+  if (known) return known.shortLabel;
+  return title?.trim() || profileId;
 }
 
 /**

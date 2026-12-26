@@ -4415,6 +4415,131 @@ body[data-ds-dark-theme] .anix-ns-mode-btn.active {
   padding: 8px 11px;
 }
 
+.anix-ns-engine-card.is-uninstalled {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--dsw-alias-bg-base) 65%, transparent);
+}
+
+.anix-ns-engine-card.is-uninstalled .anix-ns-engine-badge {
+  opacity: 0.52;
+  filter: grayscale(0.35);
+}
+
+.anix-ns-engine-card.is-uninstalled .anix-ns-engine-name {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.anix-ns-engine-card.is-uninstalled.is-inspecting {
+  border-style: solid;
+  border-color: var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.anix-ns-install-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 11%, var(--dsw-alias-bg-base));
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.anix-ns-install-btn:hover:not(:disabled) {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, var(--dsw-alias-bg-base));
+}
+
+.anix-ns-install-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.anix-ns-uninstalled-pill {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.anix-ns-install-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.anix-ns-install-guide.is-error {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-danger-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-danger-primary) 6%, var(--dsw-alias-bg-base));
+}
+
+.anix-ns-install-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.anix-ns-install-guide-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.anix-ns-install-guide.is-error .anix-ns-install-guide-title {
+  color: var(--dsw-alias-state-danger-primary);
+}
+
+.anix-ns-install-guide-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.anix-ns-install-guide-hint {
+  margin: 0;
+  font-family: var(--ds-font-family-code);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-secondary);
+  word-break: break-word;
+}
+
+.anix-ns-install-log {
+  margin: 2px 0 0;
+  padding: 7px 9px;
+  max-height: 110px;
+  overflow: auto;
+  border-radius: 7px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--dsw-alias-label-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .anix-ns-engine-badge {
   flex: none;
   width: 28px;

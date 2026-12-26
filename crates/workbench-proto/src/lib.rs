@@ -39,9 +39,10 @@ pub use paths::{
     xdg_cache_root, xdg_config_root, xdg_data_root, xdg_state_root,
 };
 pub use protocol::{
-    ActiveSubagentSnapshot, ActiveToolSnapshot, AgentMessageIntent, BackgroundTaskSnapshot,
-    ClientCommand, ContextBreakdownDto, CreateSessionRequest, CustomSlashCommandDto, DiffFileDto,
-    DiffResponse, ExternalSessionDto, HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION,
+    AcpProfileStatusDto, ActiveSubagentSnapshot, ActiveToolSnapshot, AgentMessageIntent,
+    BackgroundTaskSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
+    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HOST_CAPABILITIES,
+    HostFrame, HostInfo, InstallAcpProfileRequest, InstallAcpProfileResponse, PROTOCOL_VERSION,
     PromptDelivery, PromptOrigin, QueuedPromptSnapshot, RemoteChildRef, ServerEvent,
     SessionListItem, SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto,
     WalTreeResponse, WorkerSnapshot, extract_framed_prompt, format_model_prompt,

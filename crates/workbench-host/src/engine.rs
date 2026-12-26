@@ -1927,6 +1927,7 @@ impl WorkbenchEngine {
             git_branch,
             git_dirty,
             acp_available,
+            acp_profiles: anix_acp::profiles::discover_profile_statuses(),
             open_sessions,
             active_session_id,
             known_models,
@@ -1936,6 +1937,19 @@ impl WorkbenchEngine {
             acp_models,
             custom_commands,
         }
+    }
+
+    /// Controlled installation of a declared ACP profile (`codex`, `claude`, or custom profile with
+    /// `npm_package` / `install_argv`). Bumps `host_generation` so HTTP caches refresh immediately.
+    pub fn install_acp_profile(
+        &self,
+        profile: &str,
+    ) -> Result<workbench_proto::InstallAcpProfileResponse, String> {
+        let res = anix_acp::profiles::install_profile(profile)?;
+        if res.installed {
+            self.host_gen.fetch_add(1, Ordering::Release);
+        }
+        Ok(res)
     }
 
     pub fn anix_config_path(&self) -> PathBuf {

@@ -548,6 +548,7 @@ pub(super) async fn relay_http_fallback(
         _ => format!("/{clean_rest}"),
     };
     let relay_timeout = if clean_rest == "api/sessions/delegate"
+        || clean_rest == "api/acp/install"
         || clean_rest.ends_with("/wait")
         || clean_rest.ends_with("/send")
     {

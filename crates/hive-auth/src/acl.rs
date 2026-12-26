@@ -137,6 +137,7 @@ impl Action {
         }
         if clean == "api/config"
             || clean.starts_with("api/config/")
+            || clean == "api/acp/install"
             || (clean.starts_with("api/locales/") && !method.eq_ignore_ascii_case("GET"))
             || clean == "api/fleet/upgrade"
             || clean.starts_with("api/fleet/upgrade/")

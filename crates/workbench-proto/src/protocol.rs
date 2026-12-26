@@ -947,6 +947,56 @@ pub struct CustomSlashCommandDto {
     pub source: String,
 }
 
+/// Live availability and installation metadata for one ACP engine profile on a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProfileStatusDto {
+    /// Canonical profile identifier (e.g. `agy`, `claude`, `codex`, `dsh`, or custom `.toml` stem).
+    pub id: String,
+    /// Human-friendly display title (e.g. `Codex CLI`).
+    pub title: String,
+    /// Executable command probed on the host (e.g. `codex-acp`).
+    pub command: String,
+    /// Whether the profile's executable was found on the host.
+    pub installed: bool,
+    /// Resolved executable path when installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    /// Whether the host can run a controlled 1-click install for this profile right now.
+    #[serde(default)]
+    pub installable: bool,
+    /// Preview of the exact controlled command that 1-click install will run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    /// Human-readable install/auth guidance from the profile TOML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+    /// Whether this profile is built into `anix-acp` (vs discovered from user `profiles/*.toml`).
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// Request payload for `POST /api/acp/install` (controlled installation of a known ACP profile).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallAcpProfileRequest {
+    pub profile: String,
+}
+
+/// Response payload for `POST /api/acp/install`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallAcpProfileResponse {
+    pub ok: bool,
+    pub profile: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_ran: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Host environment overview (`GET /api/host`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostInfo {
@@ -956,6 +1006,9 @@ pub struct HostInfo {
     pub git_branch: Option<String>,
     pub git_dirty: bool,
     pub acp_available: bool,
+    /// Per-profile ACP availability & install metadata probed on this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_profiles: Vec<AcpProfileStatusDto>,
     pub open_sessions: Vec<String>,
     pub active_session_id: String,
     pub known_models: Vec<String>,

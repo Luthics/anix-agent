@@ -42,6 +42,7 @@ fn build_canonical_wire_fixture() -> Value {
         git_branch: Some("main".to_owned()),
         git_dirty: false,
         acp_available: true,
+        acp_profiles: Vec::new(),
         open_sessions: vec!["s-root-01".to_owned()],
         active_session_id: "s-root-01".to_owned(),
         known_models: vec!["openai/gpt-5".to_owned()],

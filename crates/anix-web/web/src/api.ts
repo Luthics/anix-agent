@@ -13,6 +13,7 @@ import type {
   HiveSendResponse,
   HiveStatusResponse,
   HostInfo,
+  InstallAcpProfileResponse,
   InstalledPluginDto,
   KillRuntimeTaskRequestDto,
   LocaleListResponseDto,
@@ -310,6 +311,34 @@ export function fetchTimelineItem(
 
 export function fetchHost(nodeId: string | null = activeApiNodeId): Promise<HostInfo> {
   return requestJson<HostInfo>(`${nodePrefix(nodeId)}/api/host`);
+}
+
+export async function installAcpProfile(
+  profile: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<InstallAcpProfileResponse> {
+  const res = await fetchWithTimeout(`${nodePrefix(nodeId)}/api/acp/install`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ profile }),
+    timeoutMs: 145_000,
+  });
+  if (res.ok) {
+    return (await res.json()) as InstallAcpProfileResponse;
+  }
+  if (res.status === 422) {
+    const raw = await res.text().catch(() => '');
+    try {
+      const data = JSON.parse(raw) as InstallAcpProfileResponse;
+      if (typeof data?.ok === 'boolean' && typeof data?.profile === 'string') {
+        return data;
+      }
+    } catch {
+      // fall through to generic ApiError
+    }
+    throw new ApiError(raw.trim() || `${res.status} ${res.statusText}`, res.status);
+  }
+  throw await parseApiErrorResponse(res);
 }
 
 const sessionsEtagCache = new Map<string, { etag: string; data: SessionListItem[] }>();

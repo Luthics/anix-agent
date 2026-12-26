@@ -2157,6 +2157,12 @@ export function App() {
           handleOpenAgentSession(targetNodeId, created.session_id);
           return created;
         }}
+        onHostUpdated={(nodeId) => {
+          if (nodeId === activeNodeId) {
+            void refreshHost();
+          }
+        }}
+        onToast={pushToast}
       />
 
       <SecurityModal

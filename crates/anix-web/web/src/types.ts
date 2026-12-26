@@ -423,6 +423,28 @@ export interface CustomSlashCommandDto {
   source: string;
 }
 
+export interface AcpProfileStatusDto {
+  id: string;
+  title: string;
+  command: string;
+  installed: boolean;
+  resolved_path?: string | null;
+  installable: boolean;
+  install_command?: string | null;
+  install_hint?: string | null;
+  builtin: boolean;
+}
+
+export interface InstallAcpProfileResponse {
+  ok: boolean;
+  profile: string;
+  installed: boolean;
+  resolved_path?: string | null;
+  command_ran?: string | null;
+  output?: string;
+  error?: string | null;
+}
+
 export interface HostInfo {
   version: string;
   cwd: string;
@@ -430,6 +452,7 @@ export interface HostInfo {
   git_branch?: string | null;
   git_dirty: boolean;
   acp_available: boolean;
+  acp_profiles?: AcpProfileStatusDto[];
   open_sessions: string[];
   active_session_id: string;
   known_models: string[];

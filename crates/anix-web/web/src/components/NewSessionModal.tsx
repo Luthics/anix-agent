@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowRight,
   ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
+  Download,
   Folder,
   Laptop,
   Loader2,
@@ -14,18 +17,22 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { fetchExternalSessions, fetchHost } from '../api';
+import { fetchExternalSessions, fetchHost, installAcpProfile } from '../api';
 import type { ClusterSessionEntry } from '../hooks/useClusterSessions';
 import {
-  KNOWN_ACP_PROFILES,
   formatAcpSessionTitle,
   getAcpModelOptions,
-  type KnownAcpProfileId,
+  getAcpProfileShortLabel,
+  hasAnyInstalledAcpProfile,
+  isAcpProfileInstalled,
+  pickDefaultEngineForHost,
+  resolveHostAcpProfiles,
 } from '../lib/acpProfiles';
 import { fmtRelativeTime, folderBaseName, shortPath } from '../lib/format';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
 import type {
+  AcpProfileStatusDto,
   ApprovalPolicy,
   CreateSessionRequest,
   ExternalSessionDto,
@@ -47,18 +54,23 @@ interface NewSessionModalProps {
   recentWorkspaces?: string[];
   onClose: () => void;
   onCreate: (req: CreateSessionRequest, targetNodeId: string | null) => Promise<unknown>;
+  onHostUpdated?: (nodeId: string | null) => void;
+  onToast?: (msg: string, kind?: 'info' | 'error' | 'success') => void;
 }
 
 type ModalTab = 'new' | 'external';
-type EngineChoice = 'native' | KnownAcpProfileId;
+type EngineChoice = 'native' | string;
 type PolicyChoice = 'default' | ApprovalPolicy | 'turbo';
 
 const LAST_ENGINE_STORAGE_KEY = 'anix.newSession.lastEngine';
 
-const ENGINE_BRAND: Record<
-  EngineChoice,
-  { monogram: string; accent: string; tint: string }
-> = {
+interface EngineBrand {
+  monogram: string;
+  accent: string;
+  tint: string;
+}
+
+const KNOWN_ENGINE_BRAND: Record<string, EngineBrand> = {
   agy: { monogram: 'AG', accent: '#4f7df3', tint: 'rgba(79, 125, 243, 0.13)' },
   codex: { monogram: 'CX', accent: '#10b981', tint: 'rgba(16, 185, 129, 0.13)' },
   claude: { monogram: 'CL', accent: '#d97706', tint: 'rgba(217, 119, 6, 0.13)' },
@@ -66,15 +78,27 @@ const ENGINE_BRAND: Record<
   native: { monogram: 'NX', accent: '#8b5cf6', tint: 'rgba(139, 92, 246, 0.13)' },
 };
 
+function getEngineBrand(id: string): EngineBrand {
+  const known = KNOWN_ENGINE_BRAND[id.toLowerCase()];
+  if (known) return known;
+  const parts = id
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean);
+  const monogram =
+    parts.length >= 2
+      ? `${parts[0][0]}${parts[1][0]}`.toUpperCase()
+      : id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || 'AC';
+  return {
+    monogram,
+    accent: '#06b6d4',
+    tint: 'rgba(6, 182, 212, 0.13)',
+  };
+}
+
 function readLastEngine(): EngineChoice {
   try {
-    const raw = window.localStorage.getItem(LAST_ENGINE_STORAGE_KEY);
-    if (
-      raw === 'native' ||
-      KNOWN_ACP_PROFILES.some((p) => p.id === raw)
-    ) {
-      return raw as EngineChoice;
-    }
+    const raw = window.localStorage.getItem(LAST_ENGINE_STORAGE_KEY)?.trim();
+    if (raw) return raw;
   } catch {
     // ignore storage errors
   }
@@ -108,6 +132,8 @@ function NewSessionModalInner({
   recentWorkspaces = [],
   onClose,
   onCreate,
+  onHostUpdated,
+  onToast,
   hostCacheRef,
 }: NewSessionModalProps & { hostCacheRef: React.MutableRefObject<Record<string, HostInfo>> }) {
   const { t } = useI18n();
@@ -119,7 +145,13 @@ function NewSessionModalInner({
     return hostCacheRef.current[initNode ?? '__local__'] ?? null;
   });
   const [hostLoading, setHostLoading] = useState(false);
-  const [engine, setEngine] = useState<EngineChoice>(() => readLastEngine());
+  const preferredEngineRef = useRef<EngineChoice>(readLastEngine());
+  const [engine, setEngine] = useState<EngineChoice>(() =>
+    pickDefaultEngineForHost(
+      initNode === activeNodeId ? host : (hostCacheRef.current[initNode ?? '__local__'] ?? null),
+      preferredEngineRef.current,
+    ),
+  );
   const [policy, setPolicy] = useState<PolicyChoice>('default');
   const [model, setModel] = useState('');
   const [customModelMode, setCustomModelMode] = useState(false);
@@ -128,6 +160,26 @@ function NewSessionModalInner({
   const [resumeId, setResumeId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [installingId, setInstallingId] = useState<string | null>(null);
+  const [installError, setInstallError] = useState<{
+    profile: string;
+    title: string;
+    message: string;
+    command?: string | null;
+    output?: string;
+  } | null>(null);
+  const [guideProfileId, setGuideProfileId] = useState<string | null>(null);
+  const [copiedHint, setCopiedHint] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const [extSessions, setExtSessions] = useState<ExternalSessionDto[]>([]);
   const [extLoading, setExtLoading] = useState(false);
@@ -187,8 +239,12 @@ function NewSessionModalInner({
     const applyHost = (h: HostInfo) => {
       setResolvedHost(h);
       setHostLoading(false);
-      if (!h.acp_available) {
-        setEngine((prev) => (prev !== 'native' ? 'native' : prev));
+      const nextEngine = pickDefaultEngineForHost(h, preferredEngineRef.current);
+      setEngine(nextEngine);
+      if (nextEngine !== 'agy') {
+        setPolicy((prev) => (prev === 'turbo' ? 'auto' : prev));
+      }
+      if (!hasAnyInstalledAcpProfile(h)) {
         setTab((prev) => (prev === 'external' ? 'new' : prev));
       }
       setCwd((prev) => {
@@ -247,6 +303,37 @@ function NewSessionModalInner({
   }, [tab, targetNodeId]);
 
   const effectiveHost = resolvedHost;
+  const acpProfiles = useMemo(
+    () => resolveHostAcpProfiles(effectiveHost),
+    [effectiveHost],
+  );
+  const acpBridgeMissing = Boolean(effectiveHost && !effectiveHost.acp_available);
+  const anyAcpInstalled = effectiveHost ? hasAnyInstalledAcpProfile(effectiveHost) : true;
+  const externalTabDisabled = acpBridgeMissing || !anyAcpInstalled;
+  const selectedEngineInstalled =
+    engine === 'native' || (!acpBridgeMissing && isAcpProfileInstalled(effectiveHost, engine));
+
+  const guideProfile = useMemo<AcpProfileStatusDto | null>(() => {
+    if (!guideProfileId) return null;
+    const found = acpProfiles.find((p) => p.id === guideProfileId);
+    return found && !found.installed ? found : null;
+  }, [acpProfiles, guideProfileId]);
+
+  const extSourceOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of acpProfiles) {
+      map.set(p.id, getAcpProfileShortLabel(p.id, p.title));
+    }
+    for (const ext of extSessions) {
+      if (!map.has(ext.acp_profile)) {
+        map.set(ext.acp_profile, getAcpProfileShortLabel(ext.acp_profile));
+      }
+    }
+    return [
+      ['all', t('common.all')] as const,
+      ...Array.from(map.entries()).map(([id, label]) => [id, label] as const),
+    ];
+  }, [acpProfiles, extSessions, t]);
 
   const engineModelChoices = useMemo<Array<{ id: string; label: string }>>(() => {
     if (!effectiveHost) return [];
@@ -292,15 +379,15 @@ function NewSessionModalInner({
 
   const selectedEngineTitle = useMemo(() => {
     if (engine === 'native') return 'Native Anix';
-    return KNOWN_ACP_PROFILES.find((p) => p.id === engine)?.title ?? engine;
-  }, [engine]);
-
-  const acpDisabled = Boolean(effectiveHost && !effectiveHost.acp_available);
+    return acpProfiles.find((p) => p.id === engine)?.title ?? engine;
+  }, [engine, acpProfiles]);
 
   const handleSelectTargetNode = (nextNodeId: string | null) => {
-    if (nextNodeId === targetNodeId || submitting) return;
+    if (nextNodeId === targetNodeId || submitting || installingId) return;
     setTargetNodeId(nextNodeId);
     setError(null);
+    setInstallError(null);
+    setGuideProfileId(null);
     setModel('');
     setCustomModelMode(false);
     setResumeId('');
@@ -309,8 +396,11 @@ function NewSessionModalInner({
   };
 
   const selectEngine = (next: EngineChoice) => {
+    preferredEngineRef.current = next;
     setEngine(next);
     saveLastEngine(next);
+    setGuideProfileId(null);
+    setInstallError(null);
     setModel('');
     setCustomModelMode(false);
     if (next === 'native') {
@@ -322,8 +412,70 @@ function NewSessionModalInner({
     }
   };
 
+  const handleCopyHint = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    void navigator.clipboard?.writeText(clean).then(() => {
+      if (!isMountedRef.current) return;
+      setCopiedHint(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        if (isMountedRef.current) setCopiedHint(false);
+      }, 1800);
+    });
+  };
+
+  const handleInstallProfile = async (prof: AcpProfileStatusDto) => {
+    if (installingId || submitting || hostLoading || acpBridgeMissing) return;
+    const installNode = targetNodeId;
+    const cacheKey = installNode ?? '__local__';
+    setInstallingId(prof.id);
+    setError(null);
+    setInstallError(null);
+    setGuideProfileId(null);
+    try {
+      const res = await installAcpProfile(prof.id, installNode);
+      let freshHost: HostInfo | null = null;
+      try {
+        freshHost = await fetchHost(installNode);
+        hostCacheRef.current[cacheKey] = freshHost;
+        onHostUpdated?.(installNode);
+      } catch {
+        // best-effort host refresh
+      }
+      if (!isMountedRef.current) return;
+      if (freshHost && targetNodeId === installNode) {
+        setResolvedHost(freshHost);
+      }
+      if (res.ok && res.installed) {
+        selectEngine(prof.id);
+        onToast?.(t('new_session.install_ok', { engine: prof.title }), 'success');
+      } else {
+        setInstallError({
+          profile: prof.id,
+          title: prof.title,
+          message: res.error || t('new_session.install_failed', { engine: prof.title }),
+          command: res.command_ran || prof.install_command,
+          output: res.output,
+        });
+      }
+    } catch (e) {
+      if (!isMountedRef.current) return;
+      setInstallError({
+        profile: prof.id,
+        title: prof.title,
+        message: e instanceof Error ? e.message : String(e),
+        command: prof.install_command,
+      });
+    } finally {
+      if (isMountedRef.current) {
+        setInstallingId(null);
+      }
+    }
+  };
+
   const handleSubmitNew = async () => {
-    if (submitting || hostLoading) return;
+    if (submitting || hostLoading || Boolean(installingId) || !selectedEngineInstalled) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -463,8 +615,14 @@ function NewSessionModalInner({
                 aria-selected={tab === 'external'}
                 className={`anix-ns-mode-btn${tab === 'external' ? ' active' : ''}`}
                 onClick={() => setTab('external')}
-                disabled={acpDisabled}
-                title={acpDisabled ? t('new_session.acp_unavailable') : undefined}
+                disabled={externalTabDisabled}
+                title={
+                  acpBridgeMissing
+                    ? t('new_session.acp_unavailable')
+                    : !anyAcpInstalled
+                      ? t('new_session.no_acp_installed')
+                      : undefined
+                }
               >
                 {t('new_session.tab_external')}
               </button>
@@ -502,7 +660,7 @@ function NewSessionModalInner({
                       type="button"
                       role="radio"
                       aria-checked={active}
-                      disabled={submitting}
+                      disabled={submitting || Boolean(installingId)}
                       className={`anix-ns-node-btn${active ? ' active' : ''}`}
                       onClick={() => handleSelectTargetNode(gwNodeTarget)}
                       title={`${gw.id}${gw.os ? ` · ${gw.os}` : ''}`}
@@ -530,17 +688,97 @@ function NewSessionModalInner({
                 </div>
 
                 <div className="anix-ns-acp-grid">
-                  {KNOWN_ACP_PROFILES.map((prof) => {
-                    const active = engine === prof.id;
-                    const brand = ENGINE_BRAND[prof.id];
+                  {acpProfiles.map((prof) => {
+                    const isInstalled = !acpBridgeMissing && prof.installed;
+                    const active = isInstalled && engine === prof.id;
+                    const brand = getEngineBrand(prof.id);
                     const cachedCount = getAcpModelOptions(effectiveHost, prof.id).length;
+
+                    if (isInstalled) {
+                      return (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          disabled={Boolean(installingId)}
+                          className={`anix-ns-engine-card${active ? ' active' : ''}`}
+                          onClick={() => selectEngine(prof.id)}
+                          title={prof.resolved_path || prof.command}
+                        >
+                          <span
+                            className="anix-ns-engine-badge"
+                            style={{ color: brand.accent, background: brand.tint }}
+                          >
+                            {brand.monogram}
+                          </span>
+                          <span className="anix-ns-engine-copy">
+                            <span className="anix-ns-engine-name">{prof.title}</span>
+                            <span className="anix-ns-engine-sub">
+                              ACP · {prof.id}
+                              {cachedCount > 0 ? ` · ${cachedCount}` : ''}
+                            </span>
+                          </span>
+                          <span className={`anix-ns-check${active ? ' is-on' : ''}`}>
+                            {active && <Check size={11} strokeWidth={2.5} />}
+                          </span>
+                        </button>
+                      );
+                    }
+
+                    if (prof.installable && !acpBridgeMissing) {
+                      const isInstalling = installingId === prof.id;
+                      return (
+                        <div
+                          key={prof.id}
+                          className="anix-ns-engine-card is-uninstalled is-installable"
+                          title={prof.install_command || prof.install_hint || undefined}
+                        >
+                          <span
+                            className="anix-ns-engine-badge"
+                            style={{ color: brand.accent, background: brand.tint }}
+                          >
+                            {brand.monogram}
+                          </span>
+                          <span className="anix-ns-engine-copy">
+                            <span className="anix-ns-engine-name">{prof.title}</span>
+                            <span className="anix-ns-engine-sub">
+                              {t('new_session.not_installed')}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="anix-ns-install-btn"
+                            disabled={Boolean(installingId) || submitting || hostLoading}
+                            onClick={() => void handleInstallProfile(prof)}
+                            title={prof.install_command || prof.install_hint || undefined}
+                          >
+                            {isInstalling ? (
+                              <>
+                                <Loader2 size={12} className="anix-spin" />
+                                <span>{t('new_session.installing_btn')}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Download size={12} />
+                                <span>{t('new_session.install_btn')}</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    const isInspecting = guideProfileId === prof.id;
                     return (
                       <button
                         key={prof.id}
                         type="button"
-                        disabled={acpDisabled}
-                        className={`anix-ns-engine-card${active ? ' active' : ''}`}
-                        onClick={() => selectEngine(prof.id)}
+                        disabled={acpBridgeMissing}
+                        className={`anix-ns-engine-card is-uninstalled is-manual${isInspecting ? ' is-inspecting' : ''}`}
+                        onClick={() => {
+                          setInstallError(null);
+                          setGuideProfileId((prev) => (prev === prof.id ? null : prof.id));
+                        }}
+                        title={prof.install_hint || prof.command}
                       >
                         <span
                           className="anix-ns-engine-badge"
@@ -550,18 +788,81 @@ function NewSessionModalInner({
                         </span>
                         <span className="anix-ns-engine-copy">
                           <span className="anix-ns-engine-name">{prof.title}</span>
-                          <span className="anix-ns-engine-sub">
-                            ACP · {prof.id}
-                            {cachedCount > 0 ? ` · ${cachedCount}` : ''}
-                          </span>
+                          <span className="anix-ns-engine-sub">ACP · {prof.id}</span>
                         </span>
-                        <span className={`anix-ns-check${active ? ' is-on' : ''}`}>
-                          {active && <Check size={11} strokeWidth={2.5} />}
+                        <span className="anix-ns-uninstalled-pill">
+                          {t('new_session.not_installed')}
                         </span>
                       </button>
                     );
                   })}
                 </div>
+
+                {installError && (
+                  <div className="anix-ns-install-guide is-error" role="alert">
+                    <div className="anix-ns-install-guide-head">
+                      <span className="anix-ns-install-guide-title">
+                        <AlertCircle size={13} />
+                        <span>{installError.message}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="anix-ns-input-clear"
+                        onClick={() => setInstallError(null)}
+                        aria-label={t('common.close')}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                    {installError.command && (
+                      <p className="anix-ns-install-guide-hint">
+                        {t('new_session.install_cmd_label')}: {installError.command}
+                      </p>
+                    )}
+                    {installError.output && (
+                      <pre className="anix-ns-install-log">{installError.output}</pre>
+                    )}
+                  </div>
+                )}
+
+                {!installError && guideProfile && (
+                  <div className="anix-ns-install-guide">
+                    <div className="anix-ns-install-guide-head">
+                      <span className="anix-ns-install-guide-title">
+                        <span>
+                          {t('new_session.install_manual_title', {
+                            engine: guideProfile.title,
+                          })}
+                        </span>
+                      </span>
+                      <span className="anix-ns-install-guide-actions">
+                        {guideProfile.install_hint && (
+                          <button
+                            type="button"
+                            className="anix-ns-link-btn"
+                            onClick={() => handleCopyHint(guideProfile.install_hint || '')}
+                          >
+                            <Copy size={11} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+                            {copiedHint
+                              ? t('new_session.copied_hint')
+                              : t('new_session.copy_hint')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="anix-ns-input-clear"
+                          onClick={() => setGuideProfileId(null)}
+                          aria-label={t('common.close')}
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    </div>
+                    <p className="anix-ns-install-guide-hint">
+                      {guideProfile.install_hint || guideProfile.command}
+                    </p>
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -571,11 +872,11 @@ function NewSessionModalInner({
                   <span
                     className="anix-ns-engine-badge"
                     style={{
-                      color: ENGINE_BRAND.native.accent,
-                      background: ENGINE_BRAND.native.tint,
+                      color: KNOWN_ENGINE_BRAND.native.accent,
+                      background: KNOWN_ENGINE_BRAND.native.tint,
                     }}
                   >
-                    {ENGINE_BRAND.native.monogram}
+                    {KNOWN_ENGINE_BRAND.native.monogram}
                   </span>
                   <span className="anix-ns-engine-copy is-inline">
                     <span className="anix-ns-engine-name">Native Anix</span>
@@ -786,12 +1087,7 @@ function NewSessionModalInner({
 
                 <div className="anix-ns-ext-filters">
                   <div className="anix-ns-source-pills">
-                    {(
-                      [
-                        ['all', t('common.all')],
-                        ...KNOWN_ACP_PROFILES.map((p) => [p.id, p.shortLabel] as const),
-                      ] as ReadonlyArray<readonly [string, string]>
-                    ).map(([val, label]) => (
+                    {extSourceOptions.map(([val, label]) => (
                       <button
                         key={val}
                         type="button"
@@ -815,8 +1111,7 @@ function NewSessionModalInner({
               ) : (
                 <div className="anix-ns-ext-list">
                   {filteredExternal.map((ext) => {
-                    const brand =
-                      ENGINE_BRAND[ext.acp_profile as EngineChoice] ?? ENGINE_BRAND.native;
+                    const brand = getEngineBrand(ext.acp_profile);
                     return (
                       <button
                         key={`${ext.acp_profile}:${ext.id}`}
@@ -881,7 +1176,7 @@ function NewSessionModalInner({
                 type="button"
                 className="anix-btn-primary anix-ns-submit-btn"
                 onClick={() => void handleSubmitNew()}
-                disabled={submitting || hostLoading}
+                disabled={submitting || hostLoading || Boolean(installingId) || !selectedEngineInstalled}
               >
                 {submitting ? (
                   <>

@@ -347,6 +347,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/sessions", get(api_auth_list_sessions))
         .route("/api/auth/sessions/{id}", delete(api_auth_revoke_session))
         .route("/api/host", get(api_host))
+        .route("/api/acp/install", post(api_install_acp_profile))
         .route("/api/internal/shutdown", post(api_internal_shutdown))
         .route("/api/hive/status", get(api_hive_status))
         .route("/api/hive/mesh", get(api_hive_mesh))
@@ -620,6 +621,39 @@ async fn api_internal_shutdown(
     }
     notify.notify_waiters();
     (StatusCode::OK, "shutting down").into_response()
+}
+
+async fn api_install_acp_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<workbench_proto::InstallAcpProfileRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let profile = body.profile.trim().to_owned();
+    if profile.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "profile is required");
+    }
+    let engine = state.engine.clone();
+    let res = tokio::task::spawn_blocking(move || engine.install_acp_profile(&profile)).await;
+    *state.host_cache.write().await = None;
+    match res {
+        Ok(Ok(payload)) => {
+            let status = if payload.ok {
+                StatusCode::OK
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            (status, Json(payload)).into_response()
+        }
+        Ok(Err(err)) => json_err(StatusCode::BAD_REQUEST, err),
+        Err(err) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("ACP install task failed: {err}"),
+        ),
+    }
 }
 
 async fn api_host(
