@@ -946,6 +946,10 @@ export const EN_MESSAGES = {
   'bots.req_send_answer': 'Send Reply',
   'bots.no_requests': 'No async human requests yet.',
   'bots.toast_request_resolved': 'Decision sent back to bot',
+  'bots.section_profile': 'Identity & Instructions',
+  'bots.section_runtime': 'Runtime & Visibility',
+  'bots.wake_count': '{count} wake(s)',
+  'bots.a2a_card_toggle': 'A2A AgentCard JSON',
 
   // First-class Scheduler & Triggers view
   'schedules.title': 'Schedules & Triggers',

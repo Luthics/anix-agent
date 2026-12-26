@@ -2,10 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bot,
   Check,
+  ChevronRight,
   Clock,
+  Code2,
   Copy,
   ExternalLink,
   FileText,
+  Folder,
   HelpCircle,
   KeyRound,
   Menu,
@@ -37,7 +40,7 @@ import {
   wakeBot,
 } from '../api';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { fmtRelativeTime } from '../lib/format';
+import { fmtBytes, fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import type {
   BotDetailDto,
@@ -62,19 +65,6 @@ interface BotsViewProps {
 
 type BotDetailTab = 'overview' | 'requests' | 'triggers' | 'timers' | 'memory';
 
-function stateBadgeStyle(state: BotRuntimeState): { bg: string; fg: string } {
-  switch (state) {
-    case 'running':
-      return { bg: 'rgba(16, 185, 129, 0.16)', fg: '#10b981' };
-    case 'awake':
-      return { bg: 'rgba(59, 130, 246, 0.16)', fg: '#3b82f6' };
-    case 'sleeping':
-      return { bg: 'var(--anix-alias-bg-tertiary)', fg: 'var(--anix-alias-label-secondary)' };
-    case 'disabled':
-      return { bg: 'rgba(239, 68, 68, 0.12)', fg: 'var(--anix-alias-state-error-primary)' };
-  }
-}
-
 function fmtUnix(unixSecs?: number | null): string {
   if (!unixSecs) return '';
   try {
@@ -84,7 +74,16 @@ function fmtUnix(unixSecs?: number | null): string {
   }
 }
 
-const DELAY_OPTIONS: Array<{ labelKey: 'bots.wake_now' | 'bots.delay_5m' | 'bots.delay_15m' | 'bots.delay_1h' | 'bots.delay_6h' | 'bots.delay_1d'; secs: number }> = [
+const DELAY_OPTIONS: Array<{
+  labelKey:
+    | 'bots.wake_now'
+    | 'bots.delay_5m'
+    | 'bots.delay_15m'
+    | 'bots.delay_1h'
+    | 'bots.delay_6h'
+    | 'bots.delay_1d';
+  secs: number;
+}> = [
   { labelKey: 'bots.wake_now', secs: 0 },
   { labelKey: 'bots.delay_5m', secs: 300 },
   { labelKey: 'bots.delay_15m', secs: 900 },
@@ -154,7 +153,9 @@ export function BotsView({
   const [trigStoreNs, setTrigStoreNs] = useState('');
   const [trigStorePrefix, setTrigStorePrefix] = useState('');
   const [savingTrig, setSavingTrig] = useState(false);
-  const [revealedSecret, setRevealedSecret] = useState<{ slug: string; secret: string } | null>(null);
+  const [revealedSecret, setRevealedSecret] = useState<{ slug: string; secret: string } | null>(
+    null,
+  );
 
   const effectiveNodeId = selectedNodeId === localGatewayId ? null : selectedNodeId;
 
@@ -205,6 +206,22 @@ export function BotsView({
   useEffect(() => {
     void refreshDetail(selectedBotId);
   }, [refreshDetail, selectedBotId]);
+
+  const botRequests = useMemo(() => detail?.requests ?? [], [detail?.requests]);
+  const pendingRequests = useMemo(
+    () => botRequests.filter((r) => r.status === 'pending'),
+    [botRequests],
+  );
+
+  const agentCardText = useMemo(
+    () => (detail?.agent_card ? JSON.stringify(detail.agent_card, null, 2) : ''),
+    [detail?.agent_card],
+  );
+
+  const onlineGateways = useMemo(
+    () => gateways.filter((g) => g.online || g.id === localGatewayId),
+    [gateways, localGatewayId],
+  );
 
   const handleCreateBot = async () => {
     const cleanId = newId.trim().toLowerCase();
@@ -313,10 +330,7 @@ export function BotsView({
         effectiveNodeId,
       );
       setWakePrompt('');
-      onToast(
-        res.scheduled ? t('bots.toast_scheduled') : t('bots.toast_woken'),
-        'success',
-      );
+      onToast(res.scheduled ? t('bots.toast_scheduled') : t('bots.toast_woken'), 'success');
       await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -424,22 +438,6 @@ export function BotsView({
     }
   };
 
-  const botRequests = useMemo(() => detail?.requests ?? [], [detail?.requests]);
-  const pendingRequests = useMemo(
-    () => botRequests.filter((r) => r.status === 'pending'),
-    [botRequests],
-  );
-
-  const agentCardText = useMemo(
-    () => (detail?.agent_card ? JSON.stringify(detail.agent_card, null, 2) : ''),
-    [detail?.agent_card],
-  );
-
-  const onlineGateways = useMemo(
-    () => gateways.filter((g) => g.online || g.id === localGatewayId),
-    [gateways, localGatewayId],
-  );
-
   const stateLabel = (state: BotRuntimeState): string => {
     switch (state) {
       case 'running':
@@ -454,48 +452,32 @@ export function BotsView({
   };
 
   return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        height: '100%',
-        overflow: 'hidden',
-        background: 'var(--anix-alias-bg-primary)',
-      }}
-    >
-      {/* Top header */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          padding: '12px 18px',
-          borderBottom: '1px solid var(--anix-alias-border-primary)',
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+    <div className="anix-bots-page">
+      {/* Top Header */}
+      <header className="anix-bots-header">
+        <div className="anix-bots-header-left">
           {isMobile && (
             <button type="button" className="anix-icon-btn" onClick={onOpenMobileMenu}>
               <Menu size={16} />
             </button>
           )}
-          <Bot size={18} />
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 15 }}>{t('bots.title')}</div>
-            <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
-              {t('bots.subtitle')}
+          <span className="anix-bots-header-ico">
+            <Bot size={16} strokeWidth={1.85} />
+          </span>
+          <div style={{ minWidth: 0 }}>
+            <div className="anix-bots-header-title">
+              <span>{t('bots.title')}</span>
+              {bots.length > 0 && <span className="anix-bots-tab-count">{bots.length}</span>}
             </div>
+            <div className="anix-bots-header-sub">{t('bots.subtitle')}</div>
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div className="anix-bots-header-actions">
           {onlineGateways.length > 1 && (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <Server size={13} style={{ color: 'var(--anix-alias-label-tertiary)' }} />
+            <div className="anix-bots-node-select">
+              <Server size={13} />
               <select
                 className="anix-input"
-                style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
                 value={selectedNodeId ?? localGatewayId ?? ''}
                 onChange={(e) => {
                   const val = e.target.value;
@@ -522,235 +504,166 @@ export function BotsView({
           >
             <RefreshCw size={14} />
           </button>
-          <button
-            type="button"
-            className="anix-btn primary"
-            onClick={() => setCreateOpen(true)}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}
-          >
+          <button type="button" className="anix-btn primary" onClick={() => setCreateOpen(true)}>
             <Plus size={14} />
-            {t('bots.new_btn')}
+            <span>{t('bots.new_btn')}</span>
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Main 2-pane body */}
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          display: 'grid',
-          gridTemplateColumns: isMobile ? '1fr' : '270px 1fr',
-          overflow: 'hidden',
-        }}
-      >
-        {/* Left bot roster */}
-        <div
-          style={{
-            borderRight: isMobile ? 'none' : '1px solid var(--anix-alias-border-primary)',
-            borderBottom: isMobile ? '1px solid var(--anix-alias-border-primary)' : 'none',
-            overflowY: 'auto',
-            padding: 12,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-            maxHeight: isMobile ? '34vh' : undefined,
-          }}
-        >
+      {/* Main 2-Pane Body */}
+      <div className="anix-bots-body">
+        {/* Left Bot Roster Rail */}
+        <aside className="anix-bots-rail">
           {loading ? (
-            <div style={{ padding: 16, fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)' }}>
+            <div className="anix-bots-empty" style={{ border: 'none', padding: '24px 12px' }}>
               {t('common.loading')}
             </div>
           ) : bots.length === 0 ? (
-            <div
-              style={{
-                padding: '24px 12px',
-                textAlign: 'center',
-                fontSize: 12.5,
-                color: 'var(--anix-alias-label-tertiary)',
-                lineHeight: 1.5,
-              }}
-            >
-              {t('bots.empty_list')}
+            <div className="anix-bots-empty" style={{ padding: '24px 12px' }}>
+              <span className="anix-bots-empty-ico">
+                <Bot size={18} />
+              </span>
+              <span>{t('bots.empty_list')}</span>
             </div>
           ) : (
             bots.map((item) => {
               const active = item.bot.id === selectedBotId;
-              const badge = stateBadgeStyle(item.state);
               return (
                 <button
                   key={item.bot.id}
                   type="button"
                   onClick={() => onSelectBotId(item.bot.id)}
-                  style={{
-                    textAlign: 'left',
-                    padding: '10px 12px',
-                    borderRadius: 10,
-                    border: active
-                      ? '1px solid var(--anix-alias-accent-primary)'
-                      : '1px solid var(--anix-alias-border-primary)',
-                    background: active ? 'var(--anix-alias-bg-secondary)' : 'transparent',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6,
-                    color: 'inherit',
-                  }}
+                  className={`anix-bots-roster-item${active ? ' active' : ''}`}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                    <span style={{ fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {item.bot.name}
+                  <span className="anix-bots-avatar">
+                    <Bot size={16} strokeWidth={1.8} />
+                    <span className={`anix-bots-avatar-dot ${item.state}`} />
+                  </span>
+                  <span className="anix-bots-roster-copy">
+                    <span className="anix-bots-roster-top">
+                      <span className="anix-bots-roster-name">{item.bot.name}</span>
+                      <span className="anix-bots-roster-pill">{stateLabel(item.state)}</span>
                     </span>
-                    <span
-                      style={{
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        padding: '1px 7px',
-                        borderRadius: 999,
-                        background: badge.bg,
-                        color: badge.fg,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {stateLabel(item.state)}
+                    <span className="anix-bots-roster-slug">@{item.bot.id}</span>
+                    <span className="anix-bots-roster-meta">
+                      <span>{t('bots.meta_triggers', { count: item.trigger_count })}</span>
+                      {item.scheduled_timers > 0 && (
+                        <span>· {t('bots.meta_timers', { count: item.scheduled_timers })}</span>
+                      )}
+                      {(item.pending_requests ?? 0) > 0 && (
+                        <span className="anix-bots-roster-pill warn">
+                          {t('bots.meta_requests', { count: item.pending_requests ?? 0 })}
+                        </span>
+                      )}
+                      {item.pending_inbox > 0 && (
+                        <span className="anix-bots-roster-pill accent">
+                          {t('bots.meta_inbox', { count: item.pending_inbox })}
+                        </span>
+                      )}
                     </span>
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 11.5,
-                      color: 'var(--anix-alias-label-tertiary)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <span style={{ fontFamily: 'var(--anix-font-family-code)' }}>{item.bot.id}</span>
-                    <span>·</span>
-                    <span>{t('bots.meta_triggers', { count: item.trigger_count })}</span>
-                    {item.scheduled_timers > 0 && (
-                      <span>· {t('bots.meta_timers', { count: item.scheduled_timers })}</span>
-                    )}
-                    {(item.pending_requests ?? 0) > 0 && (
-                      <span style={{ color: '#f59e0b', fontWeight: 600 }}>
-                        · {t('bots.meta_requests', { count: item.pending_requests ?? 0 })}
-                      </span>
-                    )}
-                    {item.pending_inbox > 0 && (
-                      <span style={{ color: 'var(--anix-alias-accent-primary)' }}>
-                        · {t('bots.meta_inbox', { count: item.pending_inbox })}
-                      </span>
-                    )}
-                  </div>
+                  </span>
                 </button>
               );
             })
           )}
-        </div>
+        </aside>
 
-        {/* Right detail workspace */}
-        <div style={{ overflowY: 'auto', padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {/* Right Detail Canvas */}
+        <main className="anix-bots-canvas">
           {!detail ? (
-            <div
-              style={{
-                padding: '48px 16px',
-                textAlign: 'center',
-                color: 'var(--anix-alias-label-tertiary)',
-                fontSize: 13,
-              }}
-            >
-              {t('bots.select_hint')}
+            <div className="anix-bots-inner">
+              <div className="anix-bots-empty">
+                <span className="anix-bots-empty-ico">
+                  <Bot size={18} />
+                </span>
+                <span>{t('bots.select_hint')}</span>
+              </div>
             </div>
           ) : (
-            <>
-              {/* Bot detail header */}
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 17, fontWeight: 650 }}>{detail.bot.name}</span>
-                  <code
-                    style={{
-                      fontSize: 11.5,
-                      padding: '2px 7px',
-                      borderRadius: 6,
-                      background: 'var(--anix-alias-bg-tertiary)',
-                    }}
-                  >
-                    {detail.bot.id}
-                  </code>
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 600,
-                      padding: '2px 8px',
-                      borderRadius: 999,
-                      background: stateBadgeStyle(detail.state).bg,
-                      color: stateBadgeStyle(detail.state).fg,
-                    }}
-                  >
-                    {stateLabel(detail.state)}
+            <div className="anix-bots-inner">
+              {/* Bot Identity Hero */}
+              <div className="anix-bots-hero">
+                <div className="anix-bots-hero-id">
+                  <span className="anix-bots-hero-avatar">
+                    <Bot size={21} strokeWidth={1.75} />
                   </span>
-                  {detail.bot.last_wake_at && (
-                    <span style={{ fontSize: 11.5, color: 'var(--anix-alias-label-tertiary)' }}>
-                      {t('bots.last_wake', { time: fmtRelativeTime(detail.bot.last_wake_at) })}
-                    </span>
-                  )}
+                  <div className="anix-bots-hero-copy">
+                    <div className="anix-bots-hero-title-row">
+                      <h1 className="anix-bots-hero-name">{detail.bot.name}</h1>
+                      <span className={`anix-bots-state-pill ${detail.state}`}>
+                        <span className="dot" />
+                        {stateLabel(detail.state)}
+                      </span>
+                      <code className="anix-bots-slug-chip">@{detail.bot.id}</code>
+                    </div>
+                    {detail.bot.description && (
+                      <p className="anix-bots-hero-desc">{detail.bot.description}</p>
+                    )}
+                    <div className="anix-bots-hero-meta">
+                      {detail.bot.last_wake_at && (
+                        <span>
+                          {t('bots.last_wake', { time: fmtRelativeTime(detail.bot.last_wake_at) })}
+                        </span>
+                      )}
+                      {(detail.bot.wake_count ?? 0) > 0 && (
+                        <span>· {t('bots.wake_count', { count: detail.bot.wake_count ?? 0 })}</span>
+                      )}
+                      {detail.bot.binding.cwd && (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          · <Folder size={11.5} />
+                          <code style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 11 }}>
+                            {detail.bot.binding.cwd}
+                          </code>
+                        </span>
+                      )}
+                      {detail.bot.tags && detail.bot.tags.length > 0 && (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                          {detail.bot.tags.map((tag) => (
+                            <span key={tag} className="anix-bots-tag">
+                              #{tag}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+
+                <div className="anix-bots-hero-actions">
                   {detail.bot.session_id && (
                     <button
                       type="button"
-                      className="anix-btn"
+                      className="anix-btn primary"
                       onClick={() => onOpenSession(effectiveNodeId, detail.bot.session_id!)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}
                     >
                       <ExternalLink size={13} />
-                      {t('bots.open_session')}
+                      <span>{t('bots.open_session')}</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="anix-btn"
-                    onClick={handleToggleEnabled}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}
-                  >
+                  <button type="button" className="anix-btn" onClick={handleToggleEnabled}>
                     <Power size={13} />
-                    {detail.bot.enabled ? t('bots.disable') : t('bots.enable')}
+                    <span>{detail.bot.enabled ? t('bots.disable') : t('bots.enable')}</span>
                   </button>
                   <button
                     type="button"
-                    className="anix-icon-btn"
+                    className="anix-btn subtle danger"
                     onClick={handleDeleteBot}
                     title={t('bots.delete')}
+                    aria-label={t('bots.delete')}
+                    style={{ width: 32, padding: 0 }}
                   >
                     <Trash2 size={14} />
                   </button>
                 </div>
               </div>
 
-              {/* Quick Wake / Self-Schedule Bar */}
-              <div
-                style={{
-                  display: 'flex',
-                  gap: 8,
-                  padding: 12,
-                  borderRadius: 10,
-                  border: '1px solid var(--anix-alias-border-primary)',
-                  background: 'var(--anix-alias-bg-secondary)',
-                  flexWrap: 'wrap',
-                }}
-              >
+              {/* Floating Composer-style Quick Wake Bar */}
+              <div className="anix-bots-wake">
+                <Sparkles size={15} className="anix-bots-wake-ico" />
                 <input
                   type="text"
-                  className="anix-input"
-                  style={{ flex: '1 1 240px', fontSize: 13 }}
+                  className="anix-bots-wake-input"
                   placeholder={t('bots.wake_placeholder')}
                   value={wakePrompt}
                   onChange={(e) => setWakePrompt(e.target.value)}
@@ -761,93 +674,58 @@ export function BotsView({
                     }
                   }}
                 />
-                <select
-                  className="anix-input"
-                  style={{ width: 'auto', fontSize: 12.5 }}
-                  value={wakeDelaySecs}
-                  onChange={(e) => setWakeDelaySecs(Number(e.target.value))}
-                >
-                  {DELAY_OPTIONS.map((opt) => (
-                    <option key={opt.secs} value={opt.secs}>
-                      {t(opt.labelKey)}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="anix-btn primary"
-                  disabled={waking || !wakePrompt.trim()}
-                  onClick={() => void handleWake()}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}
-                >
-                  {wakeDelaySecs > 0 ? <Clock size={13} /> : <Play size={13} />}
-                  {wakeDelaySecs > 0 ? t('bots.schedule_btn') : t('bots.wake_btn')}
-                </button>
+                <div className="anix-bots-wake-controls">
+                  <select
+                    className="anix-bots-wake-select"
+                    value={wakeDelaySecs}
+                    onChange={(e) => setWakeDelaySecs(Number(e.target.value))}
+                  >
+                    {DELAY_OPTIONS.map((opt) => (
+                      <option key={opt.secs} value={opt.secs}>
+                        {t(opt.labelKey)}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="anix-btn primary sm"
+                    disabled={waking || !wakePrompt.trim()}
+                    onClick={() => void handleWake()}
+                  >
+                    {wakeDelaySecs > 0 ? <Clock size={12.5} /> : <Play size={12.5} />}
+                    <span>{wakeDelaySecs > 0 ? t('bots.schedule_btn') : t('bots.wake_btn')}</span>
+                  </button>
+                </div>
               </div>
 
-              {/* Pinned pending async human requests banner */}
+              {/* Pending Async Human Requests Banner */}
               {pendingRequests.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="anix-bots-stack" style={{ gap: 10 }}>
                   {pendingRequests.map((req) => {
                     const busy = respondingReqId === req.id;
                     const isPropose = req.kind === 'propose';
                     return (
                       <div
                         key={req.id}
-                        style={{
-                          padding: '12px 14px',
-                          borderRadius: 10,
-                          border: isPropose
-                            ? '1px solid rgba(245, 158, 11, 0.5)'
-                            : '1px solid var(--anix-alias-accent-primary)',
-                          background: isPropose
-                            ? 'rgba(245, 158, 11, 0.08)'
-                            : 'var(--anix-alias-bg-secondary)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 8,
-                        }}
+                        className={`anix-bots-card ${isPropose ? 'is-pending-propose' : 'is-pending-ask'}`}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
-                            {isPropose ? <ShieldAlert size={14} color="#d97706" /> : <HelpCircle size={14} />}
+                        <div className="anix-bots-card-top">
+                          <div className="anix-bots-card-title">
+                            {isPropose ? (
+                              <ShieldAlert size={14} color="var(--anix-alias-state-warn-primary)" />
+                            ) : (
+                              <HelpCircle size={14} color="var(--anix-alias-state-business-primary)" />
+                            )}
                             <span>{req.title}</span>
-                            <span
-                              style={{
-                                fontSize: 10.5,
-                                padding: '1px 6px',
-                                borderRadius: 999,
-                                background: 'var(--anix-alias-bg-tertiary)',
-                                fontWeight: 500,
-                              }}
-                            >
+                            <span className={`anix-bots-code-chip ${isPropose ? 'warn' : ''}`}>
                               {isPropose ? t('bots.req_kind_propose') : t('bots.req_kind_ask')}
                             </span>
                           </div>
-                          <code style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
-                            {req.id}
-                          </code>
+                          <code className="anix-bots-card-meta">{req.id}</code>
                         </div>
-                        {req.prompt && (
-                          <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)', whiteSpace: 'pre-wrap' }}>
-                            {req.prompt}
-                          </div>
-                        )}
+                        {req.prompt && <div className="anix-bots-card-body">{req.prompt}</div>}
                         {req.action?.cmd && (
-                          <pre
-                            style={{
-                              margin: 0,
-                              padding: '8px 10px',
-                              borderRadius: 8,
-                              background: 'var(--anix-alias-bg-primary)',
-                              border: '1px solid var(--anix-alias-border-primary)',
-                              fontFamily: 'var(--anix-font-family-code)',
-                              fontSize: 12,
-                              overflowX: 'auto',
-                            }}
-                          >
-                            {req.action.cmd}
-                          </pre>
+                          <pre className="anix-bots-code-pre">{req.action.cmd}</pre>
                         )}
                         {req.choices && req.choices.length > 0 && (
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -855,9 +733,8 @@ export function BotsView({
                               <button
                                 key={ch}
                                 type="button"
-                                className="anix-btn"
+                                className="anix-btn sm"
                                 disabled={busy}
-                                style={{ fontSize: 12 }}
                                 onClick={() => void handleRespondRequest(req, 'answer', ch)}
                               >
                                 {ch}
@@ -869,14 +746,20 @@ export function BotsView({
                           <input
                             type="text"
                             className="anix-input"
-                            style={{ flex: '1 1 200px', fontSize: 12.5 }}
-                            placeholder={isPropose ? t('bots.req_note_ph') : t('bots.req_answer_ph')}
+                            style={{ flex: '1 1 220px' }}
+                            placeholder={
+                              isPropose ? t('bots.req_note_ph') : t('bots.req_answer_ph')
+                            }
                             value={reqAnswers[req.id] ?? ''}
                             onChange={(e) =>
                               setReqAnswers((prev) => ({ ...prev, [req.id]: e.target.value }))
                             }
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !isPropose && (reqAnswers[req.id] ?? '').trim()) {
+                              if (
+                                e.key === 'Enter' &&
+                                !isPropose &&
+                                (reqAnswers[req.id] ?? '').trim()
+                              ) {
                                 e.preventDefault();
                                 void handleRespondRequest(req, 'answer');
                               }
@@ -886,20 +769,18 @@ export function BotsView({
                             <>
                               <button
                                 type="button"
-                                className="anix-btn primary"
+                                className="anix-btn primary sm"
                                 disabled={busy}
                                 onClick={() => void handleRespondRequest(req, 'approve')}
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}
                               >
                                 <Check size={13} />
-                                {t('bots.req_approve')}
+                                <span>{t('bots.req_approve')}</span>
                               </button>
                               <button
                                 type="button"
-                                className="anix-btn"
+                                className="anix-btn sm"
                                 disabled={busy}
                                 onClick={() => void handleRespondRequest(req, 'reject')}
-                                style={{ fontSize: 12 }}
                               >
                                 {t('bots.req_reject')}
                               </button>
@@ -908,19 +789,17 @@ export function BotsView({
                             <>
                               <button
                                 type="button"
-                                className="anix-btn primary"
+                                className="anix-btn primary sm"
                                 disabled={busy || !(reqAnswers[req.id] ?? '').trim()}
                                 onClick={() => void handleRespondRequest(req, 'answer')}
-                                style={{ fontSize: 12 }}
                               >
                                 {t('bots.req_send_answer')}
                               </button>
                               <button
                                 type="button"
-                                className="anix-btn"
+                                className="anix-btn sm"
                                 disabled={busy}
                                 onClick={() => void handleRespondRequest(req, 'cancel')}
-                                style={{ fontSize: 12 }}
                               >
                                 {t('common.cancel')}
                               </button>
@@ -933,86 +812,157 @@ export function BotsView({
                 </div>
               )}
 
-              {/* Tabs */}
-              <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--anix-alias-border-primary)', paddingBottom: 8, flexWrap: 'wrap' }}>
-                {(
-                  [
-                    { id: 'overview', label: t('bots.tab_overview'), icon: <Sparkles size={13} /> },
-                    {
-                      id: 'requests',
-                      label: `${t('bots.tab_requests')} (${pendingRequests.length}/${botRequests.length})`,
-                      icon: <HelpCircle size={13} />,
-                    },
-                    {
-                      id: 'triggers',
-                      label: `${t('bots.tab_triggers')} (${detail.triggers.length})`,
-                      icon: <Zap size={13} />,
-                    },
-                    {
-                      id: 'timers',
-                      label: `${t('bots.tab_timers')} (${detail.timers.length})`,
-                      icon: <Clock size={13} />,
-                    },
-                    { id: 'memory', label: t('bots.tab_memory'), icon: <FileText size={13} /> },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    className={`anix-btn${detailTab === tab.id ? ' primary' : ''}`}
-                    onClick={() => setDetailTab(tab.id)}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}
+              {/* Underline Tabs */}
+              <nav className="anix-bots-tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === 'overview'}
+                  className={`anix-bots-tab${detailTab === 'overview' ? ' active' : ''}`}
+                  onClick={() => setDetailTab('overview')}
+                >
+                  <Sparkles size={13.5} />
+                  <span>{t('bots.tab_overview')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === 'requests'}
+                  className={`anix-bots-tab${detailTab === 'requests' ? ' active' : ''}`}
+                  onClick={() => setDetailTab('requests')}
+                >
+                  <HelpCircle size={13.5} />
+                  <span>{t('bots.tab_requests')}</span>
+                  <span
+                    className={`anix-bots-tab-count${pendingRequests.length > 0 ? ' warn' : ''}`}
                   >
-                    {tab.icon}
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
+                    {pendingRequests.length > 0
+                      ? `${pendingRequests.length}/${botRequests.length}`
+                      : botRequests.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === 'triggers'}
+                  className={`anix-bots-tab${detailTab === 'triggers' ? ' active' : ''}`}
+                  onClick={() => setDetailTab('triggers')}
+                >
+                  <Zap size={13.5} />
+                  <span>{t('bots.tab_triggers')}</span>
+                  <span className="anix-bots-tab-count">{detail.triggers.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === 'timers'}
+                  className={`anix-bots-tab${detailTab === 'timers' ? ' active' : ''}`}
+                  onClick={() => setDetailTab('timers')}
+                >
+                  <Clock size={13.5} />
+                  <span>{t('bots.tab_timers')}</span>
+                  <span className="anix-bots-tab-count">{detail.timers.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === 'memory'}
+                  className={`anix-bots-tab${detailTab === 'memory' ? ' active' : ''}`}
+                  onClick={() => setDetailTab('memory')}
+                >
+                  <FileText size={13.5} />
+                  <span>{t('bots.tab_memory')}</span>
+                  {(detail.memory_bytes ?? 0) > 0 && (
+                    <span className="anix-bots-tab-count">
+                      {fmtBytes(detail.memory_bytes ?? 0)}
+                    </span>
+                  )}
+                </button>
+              </nav>
 
-              {/* Tab 1: Overview & A2A AgentCard */}
+              {/* Tab 1: Overview & A2A */}
               {detailTab === 'overview' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
-                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                      <span>{t('bots.field_name')}</span>
-                      <input className="anix-input" value={editName} onChange={(e) => setEditName(e.target.value)} />
-                    </label>
-                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                      <span>{t('bots.field_export')}</span>
-                      <select
-                        className="anix-input"
-                        value={editExport}
-                        onChange={(e) => setEditExport(e.target.value as 'private' | 'federated' | 'public')}
-                      >
-                        <option value="private">private</option>
-                        <option value="federated">federated</option>
-                        <option value="public">public</option>
-                      </select>
-                    </label>
-                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                      <span>{t('bots.field_acp')}</span>
-                      <input
-                        className="anix-input"
-                        placeholder="codex / claude / agy (empty = native anix)"
-                        value={editAcpProfile}
-                        onChange={(e) => setEditAcpProfile(e.target.value)}
+                <div className="anix-bots-stack">
+                  <section className="anix-bots-section">
+                    <div className="anix-bots-section-hdr">
+                      <span className="anix-bots-section-title">{t('bots.section_profile')}</span>
+                    </div>
+
+                    <div className="anix-bots-grid-profile">
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.field_name')}</span>
+                        <input
+                          className="anix-input"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                        />
+                      </label>
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.field_desc')}</span>
+                        <input
+                          className="anix-input"
+                          value={editDesc}
+                          onChange={(e) => setEditDesc(e.target.value)}
+                        />
+                      </label>
+                    </div>
+
+                    <label className="anix-bots-field">
+                      <span className="anix-bots-field-label">{t('bots.field_instructions')}</span>
+                      <textarea
+                        className="anix-input mono"
+                        rows={5}
+                        value={editInstr}
+                        onChange={(e) => setEditInstr(e.target.value)}
                       />
                     </label>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>{t('bots.field_policy')}</span>
+                  </section>
+
+                  <section className="anix-bots-section">
+                    <div className="anix-bots-section-hdr">
+                      <span className="anix-bots-section-title">{t('bots.section_runtime')}</span>
+                    </div>
+
+                    <div className="anix-bots-grid-2">
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.field_export')}</span>
+                        <select
+                          className="anix-input"
+                          value={editExport}
+                          onChange={(e) =>
+                            setEditExport(e.target.value as 'private' | 'federated' | 'public')
+                          }
+                        >
+                          <option value="private">private</option>
+                          <option value="federated">federated</option>
+                          <option value="public">public</option>
+                        </select>
+                      </label>
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.field_acp')}</span>
+                        <input
+                          className="anix-input"
+                          placeholder="codex / claude / agy (empty = native anix)"
+                          value={editAcpProfile}
+                          onChange={(e) => setEditAcpProfile(e.target.value)}
+                        />
+                      </label>
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.field_policy')}</span>
                         <select
                           className="anix-input"
                           value={editPolicy}
-                          onChange={(e) => setEditPolicy(e.target.value as 'auto' | 'ask' | 'plan')}
+                          onChange={(e) =>
+                            setEditPolicy(e.target.value as 'auto' | 'ask' | 'plan')
+                          }
                         >
                           <option value="auto">auto</option>
                           <option value="ask">ask</option>
                           <option value="plan">plan</option>
                         </select>
                       </label>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>{t('bots.field_idle_sleep')}</span>
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.field_idle_sleep')}</span>
                         <input
                           className="anix-input"
                           type="number"
@@ -1022,144 +972,111 @@ export function BotsView({
                         />
                       </label>
                     </div>
-                  </div>
-                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                    <span>{t('bots.field_desc')}</span>
-                    <input className="anix-input" value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
-                  </label>
-                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                    <span>{t('bots.field_instructions')}</span>
-                    <textarea
-                      className="anix-input"
-                      rows={5}
-                      style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 12 }}
-                      value={editInstr}
-                      onChange={(e) => setEditInstr(e.target.value)}
-                    />
-                  </label>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
-                    <input
-                      type="checkbox"
-                      checked={editMuted}
-                      onChange={(e) => setEditMuted(e.target.checked)}
-                    />
-                    <span>{t('bots.field_muted_sidebar')}</span>
-                  </label>
-                  <div>
-                    <button
-                      type="button"
-                      className="anix-btn primary"
-                      disabled={savingSpec}
-                      onClick={() => void handleSaveSpec()}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}
-                    >
-                      <Save size={13} />
-                      {t('bots.save_btn')}
-                    </button>
-                  </div>
 
-                  {/* A2A AgentCard Export */}
-                  <div
-                    style={{
-                      borderRadius: 10,
-                      border: '1px solid var(--anix-alias-border-primary)',
-                      padding: 12,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontWeight: 600, fontSize: 12.5 }}>{t('bots.a2a_card_title')}</span>
+                    <div className="anix-bots-toggle-row">
+                      <span className="anix-bots-toggle-label">
+                        {t('bots.field_muted_sidebar')}
+                      </span>
+                      <label className="anix-toggle">
+                        <input
+                          type="checkbox"
+                          className="sr-only"
+                          style={{ position: 'absolute', opacity: 0, width: 0, height: 0 }}
+                          checked={editMuted}
+                          onChange={(e) => setEditMuted(e.target.checked)}
+                        />
+                        <span className="anix-toggle-track" />
+                      </label>
+                    </div>
+
+                    <div className="anix-bots-save-bar">
+                      <span />
                       <button
                         type="button"
-                        className="anix-btn"
-                        style={{ fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                        onClick={() => {
+                        className="anix-btn primary"
+                        disabled={savingSpec}
+                        onClick={() => void handleSaveSpec()}
+                      >
+                        <Save size={13.5} />
+                        <span>{t('bots.save_btn')}</span>
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Collapsible A2A AgentCard Export */}
+                  <details className="anix-bots-a2a">
+                    <summary className="anix-bots-a2a-summary">
+                      <span className="anix-bots-a2a-summary-left">
+                        <ChevronRight size={14} />
+                        <Code2 size={14} />
+                        <span>{t('bots.a2a_card_toggle')}</span>
+                        <code className="anix-bots-code-chip">
+                          /api/bots/{detail.bot.id}/card
+                        </code>
+                      </span>
+                      <button
+                        type="button"
+                        className="anix-btn sm"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
                           void copyTextToClipboard(agentCardText);
                           onToast(t('bots.toast_card_copied'), 'success');
                         }}
                       >
                         <Copy size={12} />
-                        {t('common.copy')}
+                        <span>{t('common.copy')}</span>
                       </button>
-                    </div>
-                    <pre
-                      style={{
-                        margin: 0,
-                        padding: 10,
-                        borderRadius: 8,
-                        background: 'var(--anix-alias-bg-secondary)',
-                        fontFamily: 'var(--anix-font-family-code)',
-                        fontSize: 11.5,
-                        maxHeight: 220,
-                        overflow: 'auto',
-                      }}
-                    >
-                      {agentCardText}
-                    </pre>
-                  </div>
+                    </summary>
+                    <pre className="anix-bots-a2a-pre">{agentCardText}</pre>
+                  </details>
                 </div>
               )}
 
               {/* Tab 2: Async Requests History */}
               {detailTab === 'requests' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="anix-bots-stack" style={{ gap: 10 }}>
                   {botRequests.length === 0 ? (
-                    <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)', padding: '14px 4px' }}>
-                      {t('bots.no_requests')}
+                    <div className="anix-bots-empty">
+                      <span className="anix-bots-empty-ico">
+                        <HelpCircle size={17} />
+                      </span>
+                      <span>{t('bots.no_requests')}</span>
                     </div>
                   ) : (
                     botRequests.map((req) => (
-                      <div
-                        key={req.id}
-                        style={{
-                          padding: '10px 12px',
-                          borderRadius: 10,
-                          border: '1px solid var(--anix-alias-border-primary)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 6,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <strong style={{ fontSize: 13 }}>{req.title}</strong>
-                            <code style={{ fontSize: 11, padding: '1px 6px', borderRadius: 6, background: 'var(--anix-alias-bg-tertiary)' }}>
+                      <div key={req.id} className="anix-bots-card">
+                        <div className="anix-bots-card-top">
+                          <div className="anix-bots-card-title">
+                            <span>{req.title}</span>
+                            <code
+                              className={`anix-bots-code-chip${
+                                req.status === 'resolved'
+                                  ? ' ok'
+                                  : req.status === 'pending'
+                                    ? ' warn'
+                                    : ''
+                              }`}
+                            >
                               {req.kind} · {req.status}
                             </code>
                           </div>
-                          <span style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
+                          <span className="anix-bots-card-meta">
                             {fmtUnix(req.created_at_unix)}
                           </span>
                         </div>
-                        {req.prompt && (
-                          <div style={{ fontSize: 12, color: 'var(--anix-alias-label-secondary)', whiteSpace: 'pre-wrap' }}>
-                            {req.prompt}
-                          </div>
-                        )}
+                        {req.prompt && <div className="anix-bots-card-body">{req.prompt}</div>}
                         {req.resolution && (
-                          <div style={{ fontSize: 12, color: 'var(--anix-alias-label-secondary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <div>
+                          <div className="anix-bots-stack" style={{ gap: 6 }}>
+                            <div className="anix-bots-card-body">
                               <strong>{req.resolution.decision}</strong>
                               {req.resolution.answer ? `: ${req.resolution.answer}` : ''}
-                              {req.resolution.exit_code != null ? ` (exit=${req.resolution.exit_code})` : ''}
+                              {req.resolution.exit_code != null
+                                ? ` (exit=${req.resolution.exit_code})`
+                                : ''}
                             </div>
                             {req.resolution.output && (
-                              <pre
-                                style={{
-                                  margin: 0,
-                                  padding: 8,
-                                  borderRadius: 6,
-                                  background: 'var(--anix-alias-bg-secondary)',
-                                  fontFamily: 'var(--anix-font-family-code)',
-                                  fontSize: 11.5,
-                                  maxHeight: 160,
-                                  overflow: 'auto',
-                                }}
-                              >
-                                {req.resolution.output}
-                              </pre>
+                              <pre className="anix-bots-code-pre">{req.resolution.output}</pre>
                             )}
                           </div>
                         )}
@@ -1171,41 +1088,31 @@ export function BotsView({
 
               {/* Tab 3: Unified Triggers */}
               {detailTab === 'triggers' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)' }}>
-                      {t('bots.triggers_desc')}
-                    </span>
+                <div className="anix-bots-stack" style={{ gap: 12 }}>
+                  <div className="anix-bots-card-top">
+                    <span className="anix-bots-section-sub">{t('bots.triggers_desc')}</span>
                     <button
                       type="button"
-                      className="anix-btn primary"
+                      className="anix-btn primary sm"
                       onClick={() => setShowAddTrig((v) => !v)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}
                     >
                       <Plus size={13} />
-                      {t('bots.add_trigger')}
+                      <span>{t('bots.add_trigger')}</span>
                     </button>
                   </div>
 
                   {revealedSecret && (
-                    <div
-                      style={{
-                        padding: 12,
-                        borderRadius: 10,
-                        border: '1px solid rgba(245, 158, 11, 0.45)',
-                        background: 'rgba(245, 158, 11, 0.08)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 6,
-                        fontSize: 12,
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div className="anix-bots-secret-banner">
+                      <div className="anix-bots-card-top">
                         <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <KeyRound size={13} />
                           {t('bots.webhook_secret_once')}
                         </strong>
-                        <button type="button" className="anix-icon-btn" onClick={() => setRevealedSecret(null)}>
+                        <button
+                          type="button"
+                          className="anix-icon-btn"
+                          onClick={() => setRevealedSecret(null)}
+                        >
                           <X size={13} />
                         </button>
                       </div>
@@ -1213,13 +1120,17 @@ export function BotsView({
                         POST /api/hooks/{revealedSecret.slug}
                       </code>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <code style={{ fontFamily: 'var(--anix-font-family-code)', wordBreak: 'break-all' }}>
+                        <code
+                          style={{
+                            fontFamily: 'var(--anix-font-family-code)',
+                            wordBreak: 'break-all',
+                          }}
+                        >
                           {revealedSecret.secret}
                         </code>
                         <button
                           type="button"
-                          className="anix-btn"
-                          style={{ fontSize: 11.5 }}
+                          className="anix-btn sm"
                           onClick={() => {
                             void copyTextToClipboard(revealedSecret.secret);
                             onToast(t('bots.toast_secret_copied'), 'success');
@@ -1232,20 +1143,10 @@ export function BotsView({
                   )}
 
                   {showAddTrig && (
-                    <div
-                      style={{
-                        padding: 14,
-                        borderRadius: 10,
-                        border: '1px solid var(--anix-alias-border-primary)',
-                        background: 'var(--anix-alias-bg-secondary)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 10 }}>
-                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                          <span>{t('bots.trig_name')}</span>
+                    <div className="anix-bots-card" style={{ gap: 12 }}>
+                      <div className="anix-bots-grid-2">
+                        <label className="anix-bots-field">
+                          <span className="anix-bots-field-label">{t('bots.trig_name')}</span>
                           <input
                             className="anix-input"
                             placeholder="morning-check"
@@ -1253,8 +1154,8 @@ export function BotsView({
                             onChange={(e) => setTrigName(e.target.value)}
                           />
                         </label>
-                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                          <span>{t('bots.trig_cron')}</span>
+                        <label className="anix-bots-field">
+                          <span className="anix-bots-field-label">{t('bots.trig_cron')}</span>
                           <input
                             className="anix-input"
                             placeholder="*/30 * * * *"
@@ -1262,8 +1163,10 @@ export function BotsView({
                             onChange={(e) => setTrigCron(e.target.value)}
                           />
                         </label>
-                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                          <span>{t('bots.trig_webhook_slug')}</span>
+                        <label className="anix-bots-field">
+                          <span className="anix-bots-field-label">
+                            {t('bots.trig_webhook_slug')}
+                          </span>
                           <input
                             className="anix-input"
                             placeholder="ops-alert"
@@ -1271,9 +1174,11 @@ export function BotsView({
                             onChange={(e) => setTrigWebhookSlug(e.target.value)}
                           />
                         </label>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                            <span>{t('bots.trig_store_ns')}</span>
+                        <div className="anix-bots-grid-2" style={{ gap: 8 }}>
+                          <label className="anix-bots-field">
+                            <span className="anix-bots-field-label">
+                              {t('bots.trig_store_ns')}
+                            </span>
                             <input
                               className="anix-input"
                               placeholder="board"
@@ -1281,8 +1186,10 @@ export function BotsView({
                               onChange={(e) => setTrigStoreNs(e.target.value)}
                             />
                           </label>
-                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                            <span>{t('bots.trig_store_prefix')}</span>
+                          <label className="anix-bots-field">
+                            <span className="anix-bots-field-label">
+                              {t('bots.trig_store_prefix')}
+                            </span>
                             <input
                               className="anix-input"
                               placeholder="alerts/"
@@ -1292,8 +1199,8 @@ export function BotsView({
                           </label>
                         </div>
                       </div>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>{t('bots.trig_prompt')}</span>
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.trig_prompt')}</span>
                         <input
                           className="anix-input"
                           placeholder={t('bots.trig_prompt_ph')}
@@ -1302,12 +1209,16 @@ export function BotsView({
                         />
                       </label>
                       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                        <button type="button" className="anix-btn" onClick={() => setShowAddTrig(false)}>
+                        <button
+                          type="button"
+                          className="anix-btn sm"
+                          onClick={() => setShowAddTrig(false)}
+                        >
                           {t('common.cancel')}
                         </button>
                         <button
                           type="button"
-                          className="anix-btn primary"
+                          className="anix-btn primary sm"
                           disabled={savingTrig}
                           onClick={() => void handleAddTrigger()}
                         >
@@ -1318,61 +1229,47 @@ export function BotsView({
                   )}
 
                   {detail.triggers.length === 0 ? (
-                    <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)', padding: '14px 4px' }}>
-                      {t('bots.no_triggers')}
+                    <div className="anix-bots-empty">
+                      <span className="anix-bots-empty-ico">
+                        <Zap size={17} />
+                      </span>
+                      <span>{t('bots.no_triggers')}</span>
                     </div>
                   ) : (
                     detail.triggers.map((tr) => (
-                      <div
-                        key={tr.name}
-                        style={{
-                          padding: '10px 12px',
-                          borderRadius: 10,
-                          border: '1px solid var(--anix-alias-border-primary)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 10,
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                            <strong style={{ fontSize: 13 }}>{tr.name}</strong>
+                      <div key={tr.name} className="anix-bots-card-row">
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
+                          <div className="anix-bots-card-title">
+                            <span>{tr.name}</span>
                             {tr.schedule && (
-                              <code style={{ fontSize: 11, padding: '1px 6px', borderRadius: 6, background: 'var(--anix-alias-bg-tertiary)' }}>
-                                cron: {tr.schedule}
-                              </code>
+                              <code className="anix-bots-code-chip">cron: {tr.schedule}</code>
                             )}
                             {tr.fire_at_unix && (
-                              <code style={{ fontSize: 11, padding: '1px 6px', borderRadius: 6, background: 'var(--anix-alias-bg-tertiary)' }}>
+                              <code className="anix-bots-code-chip">
                                 once: {fmtUnix(tr.fire_at_unix)}
                               </code>
                             )}
                             {tr.webhook && (
-                              <code style={{ fontSize: 11, padding: '1px 6px', borderRadius: 6, background: 'var(--anix-alias-bg-tertiary)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <code className="anix-bots-code-chip">
                                 <Webhook size={11} />
                                 {tr.webhook.path}
                               </code>
                             )}
                             {tr.store && (
-                              <code style={{ fontSize: 11, padding: '1px 6px', borderRadius: 6, background: 'var(--anix-alias-bg-tertiary)' }}>
+                              <code className="anix-bots-code-chip">
                                 store: {tr.store.namespace}
                                 {tr.store.key_prefix ? `:${tr.store.key_prefix}` : ''}
                               </code>
                             )}
                           </div>
                           {tr.target.kind === 'bot' && tr.target.prompt && (
-                            <div style={{ fontSize: 12, color: 'var(--anix-alias-label-secondary)' }}>
-                              {tr.target.prompt}
-                            </div>
+                            <div className="anix-bots-card-body">{tr.target.prompt}</div>
                           )}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                           <button
                             type="button"
-                            className="anix-btn"
-                            style={{ fontSize: 11.5 }}
+                            className="anix-btn sm"
                             onClick={async () => {
                               await toggleTrigger(tr.name, !tr.enabled, effectiveNodeId);
                               await refreshDetail(detail.bot.id);
@@ -1382,7 +1279,8 @@ export function BotsView({
                           </button>
                           <button
                             type="button"
-                            className="anix-icon-btn"
+                            className="anix-btn subtle danger sm"
+                            style={{ width: 28, padding: 0 }}
                             onClick={async () => {
                               await deleteTrigger(tr.name, effectiveNodeId);
                               await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
@@ -1397,42 +1295,31 @@ export function BotsView({
                 </div>
               )}
 
-              {/* Tab 3: Scheduled Timers */}
+              {/* Tab 4: Scheduled Timers */}
               {detailTab === 'timers' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="anix-bots-stack" style={{ gap: 10 }}>
                   {detail.timers.length === 0 ? (
-                    <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)', padding: '14px 4px' }}>
-                      {t('bots.no_timers')}
+                    <div className="anix-bots-empty">
+                      <span className="anix-bots-empty-ico">
+                        <Clock size={17} />
+                      </span>
+                      <span>{t('bots.no_timers')}</span>
                     </div>
                   ) : (
                     detail.timers.map((tm) => (
-                      <div
-                        key={tm.id}
-                        style={{
-                          padding: '10px 12px',
-                          borderRadius: 10,
-                          border: '1px solid var(--anix-alias-border-primary)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 10,
-                        }}
-                      >
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                            <Clock size={12} />
-                            <strong>{fmtUnix(tm.fire_at_unix)}</strong>
-                            <code style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
-                              {tm.id}
-                            </code>
+                      <div key={tm.id} className="anix-bots-card-row">
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                          <div className="anix-bots-card-title" style={{ fontSize: 13 }}>
+                            <Clock size={13} />
+                            <span>{fmtUnix(tm.fire_at_unix)}</span>
+                            <code className="anix-bots-code-chip">{tm.id}</code>
                           </div>
-                          <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)' }}>
-                            {tm.prompt}
-                          </div>
+                          <div className="anix-bots-card-body">{tm.prompt}</div>
                         </div>
                         <button
                           type="button"
-                          className="anix-icon-btn"
+                          className="anix-btn subtle danger sm"
+                          style={{ width: 28, padding: 0 }}
                           onClick={() => void handleCancelTimer(tm.id)}
                           title={t('bots.cancel_timer')}
                         >
@@ -1444,36 +1331,32 @@ export function BotsView({
                 </div>
               )}
 
-              {/* Tab 4: Persistent MEMORY.md */}
+              {/* Tab 5: Persistent MEMORY.md */}
               {detailTab === 'memory' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
-                    {t('bots.memory_hint')}
+                <div className="anix-bots-stack" style={{ gap: 12 }}>
+                  <div className="anix-bots-card-top">
+                    <span className="anix-bots-section-sub">{t('bots.memory_hint')}</span>
+                    <button
+                      type="button"
+                      className="anix-btn primary sm"
+                      disabled={savingMemory}
+                      onClick={() => void handleSaveMemory()}
+                    >
+                      <Save size={13} />
+                      <span>{t('bots.save_memory')}</span>
+                    </button>
                   </div>
                   <textarea
-                    className="anix-input"
-                    rows={14}
-                    style={{ fontFamily: 'var(--anix-font-family-code)', fontSize: 12.5, lineHeight: 1.5 }}
+                    className="anix-bots-memory-editor"
+                    rows={15}
                     value={memoryDraft}
                     onChange={(e) => setMemoryDraft(e.target.value)}
                   />
-                  <div>
-                    <button
-                      type="button"
-                      className="anix-btn primary"
-                      disabled={savingMemory}
-                      onClick={() => void handleSaveMemory()}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}
-                    >
-                      <Save size={13} />
-                      {t('bots.save_memory')}
-                    </button>
-                  </div>
                 </div>
               )}
-            </>
+            </div>
           )}
-        </div>
+        </main>
       </div>
 
       {/* Create Bot Modal */}
@@ -1486,35 +1369,39 @@ export function BotsView({
             if (e.target === e.currentTarget) setCreateOpen(false);
           }}
         >
-          <div className="anix-modal" style={{ maxWidth: 500, width: '92vw' }}>
+          <div className="anix-modal" style={{ maxWidth: 520, width: '92vw' }}>
             <div className="anix-modal-header" style={{ justifyContent: 'space-between' }}>
               <span style={{ fontWeight: 600, fontSize: 14.5 }}>{t('bots.create_title')}</span>
-              <button type="button" className="anix-icon-btn" onClick={() => setCreateOpen(false)}>
+              <button
+                type="button"
+                className="anix-icon-btn"
+                onClick={() => setCreateOpen(false)}
+              >
                 <X size={15} />
               </button>
             </div>
-            <div className="anix-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                <span>{t('bots.field_id')}</span>
-                <input
-                  className="anix-input"
-                  placeholder="ops-watchdog"
-                  value={newId}
-                  onChange={(e) => setNewId(e.target.value)}
-                />
-              </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                <span>{t('bots.field_name')}</span>
-                <input
-                  className="anix-input"
-                  placeholder="Ops Watchdog"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                />
-              </label>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                  <span>{t('bots.field_acp')}</span>
+            <div className="anix-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="anix-bots-grid-2">
+                <label className="anix-bots-field">
+                  <span className="anix-bots-field-label">{t('bots.field_id')}</span>
+                  <input
+                    className="anix-input"
+                    placeholder="ops-watchdog"
+                    value={newId}
+                    onChange={(e) => setNewId(e.target.value)}
+                  />
+                </label>
+                <label className="anix-bots-field">
+                  <span className="anix-bots-field-label">{t('bots.field_name')}</span>
+                  <input
+                    className="anix-input"
+                    placeholder="Ops Watchdog"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                  />
+                </label>
+                <label className="anix-bots-field">
+                  <span className="anix-bots-field-label">{t('bots.field_acp')}</span>
                   <input
                     className="anix-input"
                     placeholder="codex / claude / agy"
@@ -1522,12 +1409,14 @@ export function BotsView({
                     onChange={(e) => setNewAcp(e.target.value)}
                   />
                 </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                  <span>{t('bots.field_export')}</span>
+                <label className="anix-bots-field">
+                  <span className="anix-bots-field-label">{t('bots.field_export')}</span>
                   <select
                     className="anix-input"
                     value={newExport}
-                    onChange={(e) => setNewExport(e.target.value as 'private' | 'federated' | 'public')}
+                    onChange={(e) =>
+                      setNewExport(e.target.value as 'private' | 'federated' | 'public')
+                    }
                   >
                     <option value="private">private</option>
                     <option value="federated">federated</option>
@@ -1535,21 +1424,29 @@ export function BotsView({
                   </select>
                 </label>
               </div>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                <span>{t('bots.field_desc')}</span>
-                <input className="anix-input" value={newDesc} onChange={(e) => setNewDesc(e.target.value)} />
-              </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                <span>{t('bots.field_instructions')}</span>
-                <textarea
+              <label className="anix-bots-field">
+                <span className="anix-bots-field-label">{t('bots.field_desc')}</span>
+                <input
                   className="anix-input"
+                  value={newDesc}
+                  onChange={(e) => setNewDesc(e.target.value)}
+                />
+              </label>
+              <label className="anix-bots-field">
+                <span className="anix-bots-field-label">{t('bots.field_instructions')}</span>
+                <textarea
+                  className="anix-input mono"
                   rows={4}
                   value={newInstr}
                   onChange={(e) => setNewInstr(e.target.value)}
                 />
               </label>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-                <button type="button" className="anix-btn" onClick={() => setCreateOpen(false)}>
+                <button
+                  type="button"
+                  className="anix-btn"
+                  onClick={() => setCreateOpen(false)}
+                >
                   {t('common.cancel')}
                 </button>
                 <button

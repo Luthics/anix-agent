@@ -299,48 +299,32 @@ export function SchedulesView({
   );
 
   return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        height: '100%',
-        overflow: 'hidden',
-        background: 'var(--anix-alias-bg-primary)',
-      }}
-    >
+    <div className="anix-bots-page">
       {/* Top header */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          padding: '12px 18px',
-          borderBottom: '1px solid var(--anix-alias-border-primary)',
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+      <header className="anix-bots-header">
+        <div className="anix-bots-header-left">
           {isMobile && (
             <button type="button" className="anix-icon-btn" onClick={onOpenMobileMenu}>
               <Menu size={16} />
             </button>
           )}
-          <CalendarClock size={18} />
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 15 }}>{t('schedules.title')}</div>
-            <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
-              {t('schedules.subtitle')}
+          <span className="anix-bots-header-ico">
+            <CalendarClock size={16} strokeWidth={1.85} />
+          </span>
+          <div style={{ minWidth: 0 }}>
+            <div className="anix-bots-header-title">
+              <span>{t('schedules.title')}</span>
+              {counts.all > 0 && <span className="anix-bots-tab-count">{counts.all}</span>}
             </div>
+            <div className="anix-bots-header-sub">{t('schedules.subtitle')}</div>
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div className="anix-bots-header-actions">
           {onlineGateways.length > 1 && (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <Server size={13} style={{ color: 'var(--anix-alias-label-tertiary)' }} />
+            <div className="anix-bots-node-select">
+              <Server size={13} />
               <select
                 className="anix-input"
-                style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
                 value={selectedNodeId ?? localGatewayId ?? ''}
                 onChange={(e) => {
                   const val = e.target.value;
@@ -363,24 +347,19 @@ export function SchedulesView({
           >
             <RefreshCw size={14} />
           </button>
-          <button
-            type="button"
-            className="anix-btn primary"
-            onClick={openCreateModal}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}
-          >
+          <button type="button" className="anix-btn primary" onClick={openCreateModal}>
             <Plus size={14} />
-            {t('schedules.new_btn')}
+            <span>{t('schedules.new_btn')}</span>
           </button>
         </div>
-      </div>
+      </header>
 
       {/* Centered content column (ChatGPT Schedules aesthetic) */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '18px 20px' }}>
-        <div style={{ maxWidth: 880, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div className="anix-bots-canvas">
+        <div className="anix-bots-inner" style={{ maxWidth: 880 }}>
           {/* Filter bar */}
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <div className="anix-disp-seg" role="tablist">
               {(
                 [
                   { id: 'all', label: `${t('common.all')} (${counts.all})` },
@@ -393,8 +372,7 @@ export function SchedulesView({
                 <button
                   key={f.id}
                   type="button"
-                  className={`anix-btn${filter === f.id ? ' primary' : ''}`}
-                  style={{ fontSize: 12, padding: '4px 10px' }}
+                  className={`anix-disp-seg-btn${filter === f.id ? ' active' : ''}`}
                   onClick={() => setFilter(f.id)}
                 >
                   {f.label}

@@ -902,6 +902,10 @@
     "bots.req_send_answer": "发送回复",
     "bots.no_requests": "暂无异步人工请求记录。",
     "bots.toast_request_resolved": "已提交决策并唤醒 Bot",
+    "bots.section_profile": "身份与指令",
+    "bots.section_runtime": "运行与可见性",
+    "bots.wake_count": "累计唤醒 {count} 次",
+    "bots.a2a_card_toggle": "A2A AgentCard JSON",
 
     "schedules.title": "调度器与触发器",
     "schedules.subtitle": "统一管理 Cron 定时、一次性任务、Webhook、PeerStore 事件与 Bot 自设闹钟。",

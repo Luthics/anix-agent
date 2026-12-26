@@ -210,6 +210,7 @@ body {
   --anix-alias-bg-layer-0: var(--anix-alias-bg-base);
   --anix-alias-bg-primary: var(--anix-alias-bg-base);
   --anix-alias-bg-secondary: var(--anix-alias-bg-layer-1);
+  --anix-alias-bg-tertiary: var(--anix-static-neutral-bluish-75);
   --anix-alias-bg-surface-1: var(--anix-alias-bg-layer-1);
   --anix-alias-border-primary: var(--anix-alias-border-l2);
   --anix-alias-border-subtle: var(--anix-alias-border-l1);
@@ -226,6 +227,7 @@ body[data-anix-dark] {
   --anix-alias-bg-layer-1: var(--anix-static-neutral-bluish-875);
   --anix-alias-bg-layer-2: var(--anix-static-neutral-bluish-850);
   --anix-alias-bg-layer-3: var(--anix-static-neutral-bluish-800);
+  --anix-alias-bg-tertiary: var(--anix-static-neutral-bluish-800);
   --anix-alias-bg-mask-1: rgba(0, 0, 0, 0.5);
   --anix-alias-bg-overlay: var(--anix-static-neutral-bluish-700);
 

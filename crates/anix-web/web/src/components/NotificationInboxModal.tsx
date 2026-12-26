@@ -148,7 +148,7 @@ export function NotificationInboxModal({
             automatically until you explicitly hand one to a dev agent.
           </p>
 
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <div className="anix-disp-seg" role="tablist">
             {(
               [
                 { id: 'all', label: `${t('common.all')} (${counts.all})` },
@@ -160,8 +160,7 @@ export function NotificationInboxModal({
               <button
                 key={f.id}
                 type="button"
-                className={`anix-btn${levelFilter === f.id ? ' primary' : ''}`}
-                style={{ fontSize: 11.5, padding: '3px 9px' }}
+                className={`anix-disp-seg-btn${levelFilter === f.id ? ' active' : ''}`}
                 onClick={() => setLevelFilter(f.id)}
               >
                 {f.label}
