@@ -607,50 +607,6 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
     }
 }
 
-fn is_edge_device_labels(labels: Option<&serde_json::Map<String, Value>>) -> bool {
-    let Some(map) = labels else {
-        return false;
-    };
-    if let Some(os) = map.get("os").and_then(Value::as_str)
-        && matches!(
-            os.to_ascii_lowercase().as_str(),
-            "android"
-                | "espidf"
-                | "freertos"
-                | "zephyr"
-                | "embassy"
-                | "wasm"
-                | "mcu"
-                | "iot"
-                | "rtos"
-        )
-    {
-        return true;
-    }
-    if let Some(rt) = map.get("runtime").and_then(Value::as_str) {
-        let low = rt.to_ascii_lowercase();
-        if low.contains("esp32")
-            || low.contains("android")
-            || low.contains("iot")
-            || low.contains("mcu")
-            || low.contains("light")
-        {
-            return true;
-        }
-    }
-    for key in ["node_kind", "kind"] {
-        if let Some(k) = map.get(key).and_then(Value::as_str)
-            && matches!(
-                k.to_ascii_lowercase().as_str(),
-                "iot" | "light" | "edge" | "device"
-            )
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Extract online coding-agent delegation nodes directly from the local daemon's in-memory
 /// `GET /api/hive/status` snapshot (O(N), zero network crawl, excludes IoT/MCU/mobile devices).
 fn extract_delegatable_nodes_from_hive_status(status: &Value) -> Vec<Value> {
@@ -688,15 +644,28 @@ fn extract_delegatable_nodes_from_hive_status(status: &Value) -> Vec<Value> {
             if !ep.starts_with("anixh://") && !ep.starts_with("anixr://") {
                 continue;
             }
-            let has_spawn_agent = p
+            let caps: Vec<String> = p
                 .get("capabilities")
                 .and_then(Value::as_array)
-                .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("spawn.agent")));
-            if !has_spawn_agent {
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !caps.iter().any(|c| c == "spawn.agent") {
                 continue;
             }
             let labels = p.get("labels").and_then(Value::as_object);
-            if is_edge_device_labels(labels) {
+            let label_map: std::collections::BTreeMap<String, String> = labels
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if workbench_proto::is_edge_device_peer(id, &caps, &label_map) {
                 continue;
             }
             let lat_ms = p

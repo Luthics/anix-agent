@@ -1414,6 +1414,98 @@ pub enum HostFrame {
     },
 }
 
+/// Returns `true` when a Hive peer is a lightweight / IoT / capability-only node
+/// (e.g. ESP32-S3 running `anix-esp32-hive`, MCU, WASM, or microservice) that does NOT
+/// host a desktop `workbench-host` HTTP/WS daemon.
+pub fn is_light_iot_peer(
+    peer_id: &str,
+    capabilities: &[String],
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    if capabilities
+        .iter()
+        .any(|c| c == "spawn.agent" || c.starts_with("spawn.") || c.starts_with("exec."))
+    {
+        return false;
+    }
+    if let Some(os) = labels.get("os")
+        && matches!(
+            os.to_ascii_lowercase().as_str(),
+            "espidf" | "freertos" | "zephyr" | "embassy" | "wasm" | "mcu" | "iot" | "rtos"
+        )
+    {
+        return true;
+    }
+    if let Some(rt) = labels.get("runtime") {
+        let low = rt.to_ascii_lowercase();
+        if low.contains("esp32")
+            || low.contains("iot")
+            || low.contains("mcu")
+            || low.contains("light")
+        {
+            return true;
+        }
+    }
+    for key in ["node_kind", "kind"] {
+        if let Some(k) = labels.get(key)
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "iot" | "light" | "edge" | "device"
+            )
+        {
+            return true;
+        }
+    }
+    let desc_cap = format!("describe.{peer_id}");
+    let tool_cap = format!("tool.{peer_id}");
+    capabilities
+        .iter()
+        .any(|c| c == &desc_cap || c == &tool_cap)
+}
+
+/// Returns `true` when a peer is an IoT / MCU / mobile edge device (e.g. ESP32-S3 or Android
+/// `anix-android`) that does NOT expose desktop `/_hive/topology`, `/api/config/cluster/*`,
+/// or coding-agent `/api/sessions/delegate` endpoints.
+///
+/// Unlike [`is_light_iot_peer`], Android device nodes return `true` here even when they advertise
+/// `spawn.<node_id>` and `workbench_available=true` for WebUI chat/device-tools.
+pub fn is_edge_device_peer(
+    peer_id: &str,
+    capabilities: &[String],
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    if is_light_iot_peer(peer_id, capabilities, labels) {
+        return true;
+    }
+    if capabilities
+        .iter()
+        .any(|c| c == "spawn.agent" || c.starts_with("exec."))
+    {
+        return false;
+    }
+    if let Some(os) = labels.get("os")
+        && os.eq_ignore_ascii_case("android")
+    {
+        return true;
+    }
+    if let Some(rt) = labels.get("runtime")
+        && rt.to_ascii_lowercase().contains("android")
+    {
+        return true;
+    }
+    for key in ["node_kind", "kind"] {
+        if let Some(k) = labels.get(key)
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "iot" | "light" | "edge" | "device"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

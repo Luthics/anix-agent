@@ -313,9 +313,79 @@ pub(super) fn online_desktop_peer_ids(hive: &HiveWebState) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DirectHttpFailure {
+    /// Failed before transmitting request bytes (safe to fall back to Relay for any method).
+    BeforeSend(String),
+    /// Failed while transmitting or reading response bytes (safe to retry/fallback ONLY for idempotent methods).
+    AfterSend(String),
+}
+
+fn is_idempotent_http_method(method: &hyper::Method) -> bool {
+    matches!(method, &hyper::Method::GET | &hyper::Method::HEAD)
+}
+
+/// Execute one HTTP request over a pooled Hyper keep-alive connection, retrying ONCE on a fresh
+/// socket strictly for idempotent (`GET`/`HEAD`) requests when a pooled idle socket fails.
+async fn send_direct_http_once_or_retry<FConnect, Fut, FBuild>(
+    pool: &Arc<HyperKeepAlivePool<String>>,
+    pool_key: &str,
+    is_idempotent: bool,
+    max_body_bytes: usize,
+    connect: FConnect,
+    make_req: FBuild,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), DirectHttpFailure>
+where
+    FConnect: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<Http1Sender, (StatusCode, String)>>,
+    FBuild: Fn() -> Option<hyper::Request<Body>>,
+{
+    let pooled = pool.checkout(&pool_key.to_owned()).await;
+    let used_pooled = pooled.is_some();
+    let mut sender = match pooled {
+        Some(s) => s,
+        None => connect()
+            .await
+            .map_err(|(_, msg)| DirectHttpFailure::BeforeSend(msg))?,
+    };
+    let req = make_req().ok_or_else(|| DirectHttpFailure::BeforeSend("build request failed".into()))?;
+    let first_resp = sender.send_request(req).await;
+    let (active_sender, resp_res) = match first_resp {
+        Ok(r) => (sender, Ok(r)),
+        Err(_) if used_pooled && is_idempotent => {
+            let mut fresh = connect()
+                .await
+                .map_err(|(_, msg)| DirectHttpFailure::AfterSend(msg))?;
+            let retry_req = make_req()
+                .ok_or_else(|| DirectHttpFailure::AfterSend("build request failed".into()))?;
+            let r = fresh
+                .send_request(retry_req)
+                .await
+                .map_err(|e| format!("request failed: {e}"));
+            (fresh, r)
+        }
+        Err(e) => (sender, Err(format!("request failed: {e}"))),
+    };
+    let resp = resp_res.map_err(DirectHttpFailure::AfterSend)?;
+    let (resp_parts, resp_body) = resp.into_parts();
+    let server_wants_close = resp_parts
+        .headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+    let body_bytes = axum::body::to_bytes(Body::new(resp_body), max_body_bytes)
+        .await
+        .map_err(|e| DirectHttpFailure::AfterSend(format!("reading response body failed: {e}")))?;
+    if !server_wants_close && !active_sender.is_closed() {
+        pool.checkin(pool_key.to_owned(), active_sender);
+    }
+    Ok((resp_parts.status, resp_parts.headers, body_bytes.to_vec()))
+}
+
 /// Execute an HTTP request against a remote node's `/v1/workbench/<api_path>` endpoint over
 /// the pooled keep-alive direct TCP/`APQT/1` pool, falling back to Blind-E2E Relay when direct
-/// dialing is unavailable or fails.
+/// dialing is unavailable or fails (and on post-send/body failures strictly for idempotent
+/// `GET`/`HEAD` requests so non-idempotent `POST`/`PUT`/`DELETE` calls are never duplicated).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn call_remote_node_http(
     hive: &HiveWebState,
@@ -348,6 +418,7 @@ pub(super) async fn call_remote_node_http(
     let hyper_method = method
         .parse::<hyper::Method>()
         .map_err(|e| format!("invalid HTTP method `{method}`: {e}"))?;
+    let is_idempotent = is_idempotent_http_method(&hyper_method);
 
     if let Some(ref addr) = direct_addr {
         let connect_timeout = if relay_fallback.is_some() {
@@ -363,17 +434,13 @@ pub(super) async fn call_remote_node_http(
         let pool = direct_http_pool();
         let pool_key = format!("{}|{}", addr, if pq_cfg.is_some() { "pq" } else { "plain" });
 
-        let pooled = pool.checkout(&pool_key).await;
-        let used_pooled = pooled.is_some();
-        let sender_res = match pooled {
-            Some(s) => Ok(s),
-            None => {
-                connect_direct_http_sender(node_id, addr, connect_timeout, pq_cfg.clone()).await
-            }
-        };
-
-        if let Ok(mut sender) = sender_res {
-            let make_req = || {
+        match send_direct_http_once_or_retry(
+            pool,
+            &pool_key,
+            is_idempotent,
+            max_body_bytes,
+            || connect_direct_http_sender(node_id, addr, connect_timeout, pq_cfg.clone()),
+            || {
                 build_proxy_upstream_request(
                     &hyper_method,
                     &uri,
@@ -383,49 +450,19 @@ pub(super) async fn call_remote_node_http(
                     human_ingress,
                     Body::from(payload.to_vec()),
                 )
-            };
-            if let Some(req) = make_req() {
-                let first_resp = sender.send_request(req).await;
-                let (active_sender, resp_res) = match first_resp {
-                    Ok(r) => (sender, Ok(r)),
-                    Err(_) if used_pooled => {
-                        if let Ok(mut fresh) = connect_direct_http_sender(
-                            node_id,
-                            addr,
-                            connect_timeout,
-                            pq_cfg.clone(),
-                        )
-                        .await
-                            && let Some(retry_req) = make_req()
-                        {
-                            let r = fresh
-                                .send_request(retry_req)
-                                .await
-                                .map_err(|e| format!("request failed: {e}"));
-                            (fresh, r)
-                        } else {
-                            (sender, Err("retry connect failed".to_owned()))
-                        }
-                    }
-                    Err(e) => (sender, Err(format!("request failed: {e}"))),
-                };
-
-                if let Ok(resp) = resp_res {
-                    let (resp_parts, resp_body) = resp.into_parts();
-                    let server_wants_close = resp_parts
-                        .headers
-                        .get(header::CONNECTION)
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-                    let body_bytes = axum::body::to_bytes(Body::new(resp_body), max_body_bytes)
-                        .await
-                        .map_err(|e| format!("reading response body failed: {e}"))?;
-                    if !server_wants_close && !active_sender.is_closed() {
-                        pool.checkin(pool_key, active_sender);
-                    }
-                    return Ok((resp_parts.status, resp_parts.headers, body_bytes.to_vec()));
-                } else if relay_fallback.is_none() {
-                    return Err(resp_res.unwrap_err());
+            },
+        )
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(DirectHttpFailure::BeforeSend(err)) => {
+                if relay_fallback.is_none() {
+                    return Err(err);
+                }
+            }
+            Err(DirectHttpFailure::AfterSend(err)) => {
+                if !is_idempotent || relay_fallback.is_none() {
+                    return Err(err);
                 }
             }
         }
@@ -498,4 +535,148 @@ pub(super) async fn call_internal_json_on_remote_node(
     }
     let msg = String::from_utf8_lossy(&body);
     Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn idempotent_method_classification() {
+        assert!(is_idempotent_http_method(&hyper::Method::GET));
+        assert!(is_idempotent_http_method(&hyper::Method::HEAD));
+        assert!(!is_idempotent_http_method(&hyper::Method::POST));
+        assert!(!is_idempotent_http_method(&hyper::Method::PUT));
+        assert!(!is_idempotent_http_method(&hyper::Method::DELETE));
+    }
+
+    #[tokio::test]
+    async fn pooled_retry_runs_for_get_and_never_retries_post() {
+        // Spawn a mock TCP server that serves 1 OK response on a keep-alive connection,
+        // then aborts the next request on that same socket (simulating a stale/dropping conn),
+        // while succeeding on any fresh connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let srv_count = Arc::clone(&req_count);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = Arc::clone(&srv_count);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    // First request on this TCP socket succeeds with keep-alive.
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                        )
+                        .await;
+                    // Second request on the SAME socket: read it and immediately drop socket!
+                    let n2 = sock.read(&mut buf).await.unwrap_or(0);
+                    if n2 > 0 {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    drop(sock);
+                });
+            }
+        });
+
+        let pool = Arc::new(HyperKeepAlivePool::<String>::new(
+            Duration::from_secs(30),
+            4,
+        ));
+        let key = format!("{addr}|plain");
+        let uri: Uri = "/test".parse().unwrap();
+        let empty_hdrs = HeaderMap::new();
+
+        // 1. Prime pool with a GET (req_count -> 1, connection returned to pool).
+        let (st, _, body) = send_direct_http_once_or_retry(
+            &pool,
+            &key,
+            true,
+            1024,
+            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), None),
+            || {
+                build_proxy_upstream_request(
+                    &hyper::Method::GET,
+                    &uri,
+                    &empty_hdrs,
+                    &addr,
+                    None,
+                    false,
+                    Body::empty(),
+                )
+            },
+        )
+        .await
+        .expect("initial GET succeeds");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, b"ok");
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        // 2. Second GET hits the pooled socket (dropped by server) -> retries ONCE on fresh socket!
+        let (st2, _, body2) = send_direct_http_once_or_retry(
+            &pool,
+            &key,
+            true,
+            1024,
+            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), None),
+            || {
+                build_proxy_upstream_request(
+                    &hyper::Method::GET,
+                    &uri,
+                    &empty_hdrs,
+                    &addr,
+                    None,
+                    false,
+                    Body::empty(),
+                )
+            },
+        )
+        .await
+        .expect("GET retries on stale pooled socket");
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(body2, b"ok");
+        assert_eq!(req_count.load(Ordering::SeqCst), 3);
+
+        // 3. Now a POST reuses the fresh pooled socket (dropped by server on 2nd req):
+        //    MUST fail with AfterSend and MUST NOT retry (req_count increments by 1, not 2!).
+        let post_res = send_direct_http_once_or_retry(
+            &pool,
+            &key,
+            false,
+            1024,
+            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), None),
+            || {
+                build_proxy_upstream_request(
+                    &hyper::Method::POST,
+                    &uri,
+                    &empty_hdrs,
+                    &addr,
+                    None,
+                    false,
+                    Body::from("hello"),
+                )
+            },
+        )
+        .await;
+        assert!(matches!(post_res, Err(DirectHttpFailure::AfterSend(_))));
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            4,
+            "non-idempotent POST must never be retried after transmission"
+        );
+
+        srv.abort();
+    }
 }

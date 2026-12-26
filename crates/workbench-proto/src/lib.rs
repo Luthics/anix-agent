@@ -49,7 +49,8 @@ pub use protocol::{
     SessionListItem, SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto,
     WalTreeResponse, WorkerSnapshot, extract_framed_prompt, format_model_prompt,
     is_active_delegate_activity, is_active_mcp_tool_activity, is_delegated_session_item,
-    resolve_active_mcp_caller_session_id, resolve_delegated_parent_session_id,
+    is_edge_device_peer, is_light_iot_peer, resolve_active_mcp_caller_session_id,
+    resolve_delegated_parent_session_id,
 };
 pub use time::{
     civil_from_days, days_from_civil, now_rfc3339, now_unix_secs, parse_duration_secs,

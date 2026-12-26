@@ -413,16 +413,28 @@ pub fn kill_pid_tree(pid: u32) {
     }
     #[cfg(windows)]
     {
+        use std::process::Stdio;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_TERMINATE, TerminateProcess,
         };
-        // SAFETY: terminating the root closes its Job Object (`KILL_ON_JOB_CLOSE`), reaping descendants.
-        unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !h.is_null() {
-                let _ = TerminateProcess(h, 130);
-                CloseHandle(h);
+        // Reap the entire Windows process subtree (`/T /F`) so non-Job-Object external PIDs
+        // never leave orphaned grandchildren behind, then fall back to direct `TerminateProcess`.
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child_process_group(&mut tk);
+        let _ = tk.status();
+        if pid_is_alive(pid) {
+            // SAFETY: fallback termination of root PID if `taskkill` was unavailable.
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    let _ = TerminateProcess(h, 130);
+                    CloseHandle(h);
+                }
             }
         }
     }
