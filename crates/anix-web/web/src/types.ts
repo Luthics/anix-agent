@@ -1606,6 +1606,7 @@ export interface UnifiedTriggerDto {
   schedule?: string | null;
   fire_at_unix?: number | null;
   fired_at_unix?: number | null;
+  next_fire_unix?: number | null;
   concurrency: 'skip' | 'queue' | 'replace';
   missed_trigger: 'skip' | 'catch_up_once';
   webhook?: {
@@ -1717,6 +1718,22 @@ export interface UpdateBotRequestDto {
   export?: 'private' | 'federated' | 'public';
   tags?: string[];
   binding?: BotBindingPatchDto;
+}
+
+export interface BotScheduledTimerItemDto {
+  id: string;
+  bot_id: string;
+  bot_name: string;
+  fire_at_unix?: number | null;
+  created_at_unix: number;
+  source: string;
+  prompt: string;
+}
+
+export interface TriggersListResponseDto {
+  triggers: UnifiedTriggerDto[];
+  bot_timers?: BotScheduledTimerItemDto[];
+  config_path: string;
 }
 
 export interface UpsertTriggerRequestDto {

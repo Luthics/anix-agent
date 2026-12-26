@@ -6,6 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anix_workflow::config::{
     ConcurrencyPolicy, CronExpr, HiveTriggerSpec, MissedTriggerPolicy, StoreTriggerSpec,
@@ -177,10 +180,214 @@ pub(super) fn dispatch_trigger_entry(
     }
 }
 
+/// Dedicated first-class Trigger Scheduler daemon loop.
+///
+/// Independently evaluates centralized UTC Cron schedules and one-shot `once` triggers from
+/// `~/.config/anix/triggers.toml` (falling back to legacy `workflows.toml`) and dispatches
+/// cleanly to either a `Bot` or a `Workflow` target.
+pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
+    let run_store = RunStore::open_default();
+    let mut last_cron_minute: i64 = -1;
+
+    while !shutdown.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let now_unix = workbench_proto::now_unix_secs();
+        let cur_minute = now_unix.div_euclid(60);
+        let cfg_path = default_triggers_config_path();
+        let Ok(mut cfg) = load_workflows_config(&cfg_path) else {
+            continue;
+        };
+
+        let mut cfg_dirty = false;
+        if cur_minute != last_cron_minute {
+            last_cron_minute = cur_minute;
+            let minute_ts = cur_minute * 60;
+            for (name, entry) in &cfg.workflows {
+                if !entry.enabled {
+                    continue;
+                }
+                let Some(ref cron_str) = entry.schedule else {
+                    continue;
+                };
+                if let Ok(expr) = CronExpr::parse(cron_str)
+                    && expr.matches_unix_utc(minute_ts)
+                {
+                    let dedup = format!("cron:{name}:{cur_minute}");
+                    let _ = dispatch_trigger_entry(
+                        &run_store,
+                        name,
+                        entry,
+                        "cron",
+                        BTreeMap::new(),
+                        None,
+                        None,
+                        Some(&dedup),
+                        entry.max_policy.clone(),
+                    );
+                }
+            }
+        }
+
+        for (name, entry) in &mut cfg.workflows {
+            if !entry.enabled || entry.fired_at_unix.is_some() {
+                continue;
+            }
+            let Some(due) = entry.fire_at_unix else {
+                continue;
+            };
+            if now_unix >= due {
+                let dedup = format!("once:{name}:{due}");
+                let _ = dispatch_trigger_entry(
+                    &run_store,
+                    name,
+                    entry,
+                    "once",
+                    BTreeMap::new(),
+                    None,
+                    None,
+                    Some(&dedup),
+                    entry.max_policy.clone(),
+                );
+                entry.fired_at_unix = Some(now_unix);
+                entry.enabled = false;
+                cfg_dirty = true;
+            }
+        }
+
+        if cfg_dirty {
+            let _ = save_workflows_config(&cfg_path, &cfg);
+        }
+    }
+}
+
+/// Fire any enabled `store` triggers configured in the centralized trigger registry whose
+/// `(namespace, key_prefix, include_deletes)` filter matches newly persisted `PeerStore` records.
+pub(super) fn trigger_store_events_for_records(
+    records: &[workbench_core::peer_store::StoreRecord],
+    source: &str,
+    source_workflow: Option<&str>,
+) {
+    if records.is_empty() {
+        return;
+    }
+    let cfg_path = default_triggers_config_path();
+    let Ok(cfg) = load_workflows_config(&cfg_path) else {
+        return;
+    };
+    let has_any = cfg
+        .workflows
+        .values()
+        .any(|e| e.enabled && e.store.is_some());
+    if !has_any {
+        return;
+    }
+
+    let run_store = RunStore::open_default();
+    for (trig_name, entry) in &cfg.workflows {
+        if !entry.enabled {
+            continue;
+        }
+        let Some(ref store_spec) = entry.store else {
+            continue;
+        };
+        if !store_spec.allow_self_trigger
+            && source_workflow.is_some_and(|src| src.eq_ignore_ascii_case(trig_name))
+        {
+            continue;
+        }
+        let mut matched: Vec<&workbench_core::peer_store::StoreRecord> = records
+            .iter()
+            .filter(|r| store_spec.matches(&r.ns, &r.key, r.deleted))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        matched.sort_by(|a, b| {
+            a.ts_ms
+                .cmp(&b.ts_ms)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.origin_node.cmp(&b.origin_node))
+        });
+
+        let mut dedup_sig = format!("store:{trig_name}");
+        for r in &matched {
+            dedup_sig.push('|');
+            dedup_sig.push_str(&r.ns);
+            dedup_sig.push(':');
+            dedup_sig.push_str(&r.key);
+            dedup_sig.push('@');
+            dedup_sig.push_str(&r.ts_ms.to_string());
+            dedup_sig.push('#');
+            dedup_sig.push_str(&r.origin_node);
+            if r.deleted {
+                dedup_sig.push_str("!del");
+            }
+        }
+        let dedup_key = format!(
+            "store:{trig_name}:{}",
+            anix_workflow::sha256_hex(dedup_sig.as_bytes())
+        );
+        let primary = matched[matched.len() - 1];
+
+        let payload = serde_json::json!({
+            "trigger": "store",
+            "workflow": trig_name,
+            "source": source,
+            "namespace": primary.ns,
+            "key": primary.key,
+            "origin_node": primary.origin_node,
+            "ts_ms": primary.ts_ms,
+            "deleted": primary.deleted,
+            "value": primary.value,
+            "records": matched,
+        });
+        let raw_bytes = serde_json::to_vec_pretty(&payload).ok();
+        let _ = dispatch_trigger_entry(
+            &run_store,
+            trig_name,
+            entry,
+            "store",
+            BTreeMap::new(),
+            raw_bytes,
+            Some(primary.origin_node.clone()),
+            Some(&dedup_key),
+            entry.max_policy.clone(),
+        );
+    }
+}
+
+fn compute_next_fire_unix(e: &WorkflowTriggerEntry, now_unix: i64) -> Option<i64> {
+    if !e.enabled {
+        return None;
+    }
+    let next_cron = e
+        .schedule
+        .as_deref()
+        .and_then(|s| CronExpr::parse(s).ok())
+        .and_then(|expr| expr.next_unix_utc(now_unix));
+    let next_once = if e.fired_at_unix.is_none() {
+        e.fire_at_unix.filter(|&ts| ts >= now_unix)
+    } else {
+        None
+    };
+    match (next_cron, next_once) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 pub(super) fn format_unified_trigger_redacted(
     name: &str,
     e: &WorkflowTriggerEntry,
 ) -> serde_json::Value {
+    let now_unix = workbench_proto::now_unix_secs();
+    let next_fire_unix = compute_next_fire_unix(e, now_unix);
     let (target_kind, target_json) = match e.effective_target() {
         Ok(TriggerTarget::Bot { bot_id, prompt }) => (
             "bot",
@@ -218,6 +425,7 @@ pub(super) fn format_unified_trigger_redacted(
         "schedule": e.schedule,
         "fire_at_unix": e.fire_at_unix,
         "fired_at_unix": e.fired_at_unix,
+        "next_fire_unix": next_fire_unix,
         "concurrency": e.concurrency,
         "missed_trigger": e.missed_trigger,
         "webhook": e.webhook.as_ref().map(|w| serde_json::json!({
@@ -284,11 +492,80 @@ pub(super) async fn api_list_triggers(
         .map(|(name, e)| format_unified_trigger_redacted(name, e))
         .collect();
 
+    let bot_store = BotStore::open_default();
+    let mut bot_timers: Vec<serde_json::Value> = Vec::new();
+    for bot in bot_store.list() {
+        if let Some(ref bf) = bot_filter
+            && !bot.id.eq_ignore_ascii_case(bf)
+        {
+            continue;
+        }
+        if target_filter.as_deref() == Some("workflow") {
+            continue;
+        }
+        for tm in bot_store.list_timers(&bot.id) {
+            bot_timers.push(serde_json::json!({
+                "id": tm.id,
+                "bot_id": bot.id,
+                "bot_name": bot.name,
+                "fire_at_unix": tm.fire_at_unix,
+                "created_at_unix": tm.created_at_unix,
+                "source": tm.source,
+                "prompt": tm.prompt,
+            }));
+        }
+    }
+    bot_timers.sort_by_key(|v| v["fire_at_unix"].as_i64().unwrap_or(i64::MAX));
+
     Json(serde_json::json!({
         "triggers": triggers,
+        "bot_timers": bot_timers,
         "config_path": cfg_path,
     }))
     .into_response()
+}
+
+/// Fire any centralized trigger immediately on demand (`POST /api/triggers/{name}/run`).
+pub(super) async fn api_run_trigger_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let (_, is_remote) = verified_audit_caller(&state, &headers);
+    if is_remote || headers.contains_key("x-anix-agent-caller") {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "manual trigger runs may only be invoked by the local human administrator",
+        );
+    }
+    let name = raw_name.trim();
+    let cfg_path = default_triggers_config_path();
+    let cfg = match load_workflows_config(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let Some(entry) = cfg.workflows.get(name) else {
+        return json_err(StatusCode::NOT_FOUND, format!("trigger `{name}` not found"));
+    };
+    let run_store = RunStore::open_default();
+    match dispatch_trigger_entry(
+        &run_store,
+        name,
+        entry,
+        "manual",
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+        entry.max_policy.clone(),
+    ) {
+        Ok(outcome) => (outcome.http_status(), Json(outcome.to_json(name))).into_response(),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
 }
 
 fn default_true() -> bool {

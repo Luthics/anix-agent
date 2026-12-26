@@ -27,6 +27,12 @@ describe('parseAppRoute & formatAppRoute', () => {
       view: 'bots',
       botId: 'ops-watchdog',
     });
+    expect(parseAppRoute('/schedules')).toEqual({ view: 'schedules', scheduleNodeId: null });
+    expect(parseAppRoute('/schedules/debian-dev')).toEqual({
+      view: 'schedules',
+      scheduleNodeId: 'debian-dev',
+    });
+    expect(parseAppRoute('/triggers')).toEqual({ view: 'schedules', scheduleNodeId: null });
     expect(parseAppRoute('/hive')).toEqual({ view: 'hive', selectedHiveNodeId: null });
     expect(parseAppRoute('/hive/cdn-01')).toEqual({
       view: 'hive',
@@ -84,6 +90,8 @@ describe('parseAppRoute & formatAppRoute', () => {
       { view: 'chat', nodeId: 'node/a', sessionId: 's-1' },
       { view: 'bots', botId: null },
       { view: 'bots', botId: 'ops-watchdog' },
+      { view: 'schedules', scheduleNodeId: null },
+      { view: 'schedules', scheduleNodeId: 'debian-dev' },
       { view: 'hive', selectedHiveNodeId: null },
       { view: 'hive', selectedHiveNodeId: 'cdn-01' },
       { view: 'usage', usageNodeId: null },

@@ -347,6 +347,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/triggers/toggle", Method::POST, false),
     ("/api/triggers/{name}", Method::PUT, false),
     ("/api/triggers/{name}", Method::DELETE, true),
+    ("/api/triggers/{name}/run", Method::POST, true),
     ("/api/diff", Method::GET, true),
     ("/api/files", Method::GET, true),
     ("/api/file", Method::GET, true),
@@ -3491,6 +3492,25 @@ async fn bots_and_unified_triggers_http_lifecycle() {
         serde_json::from_slice(&put_trig.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let secret = trig_json["webhook_secret"].as_str().unwrap().to_owned();
     assert_eq!(trig_json["trigger"]["target_kind"], "bot");
+    assert!(trig_json["trigger"]["next_fire_unix"].as_i64().is_some());
+
+    // 4b. Manual `POST /api/triggers/gh-ops/run` fires immediately and wakes the bot.
+    let run_now = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/triggers/gh-ops/run")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_now.status(), StatusCode::ACCEPTED);
+    let run_now_json: Value =
+        serde_json::from_slice(&run_now.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(run_now_json["target_kind"], "bot");
+    assert_eq!(run_now_json["enqueued"], true);
 
     // 5. Public webhook rejects wrong secret (`401`) and accepts valid secret -> enqueues Bot Maildir (`202` then `200` dedup).
     let bad_hook = app

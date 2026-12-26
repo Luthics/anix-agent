@@ -37,6 +37,7 @@ import type {
   ThemesListResponseDto,
   TimelineHistoryPage,
   TimelineItem,
+  TriggersListResponseDto,
   UnifiedTriggerDto,
   UpdateBotRequestDto,
   UploadedMediaDto,
@@ -1853,14 +1854,24 @@ export function respondBotRequest(
 export function fetchTriggers(
   opts: { target?: 'bot' | 'workflow'; botId?: string } = {},
   nodeId: string | null = null,
-): Promise<{ triggers: UnifiedTriggerDto[]; config_path: string }> {
+): Promise<TriggersListResponseDto> {
   const params = new URLSearchParams();
   if (opts.target) params.set('target', opts.target);
   if (opts.botId) params.set('bot_id', opts.botId);
   const qs = params.toString();
-  return requestJson(
+  return requestJson<TriggersListResponseDto>(
     `${nodePrefix(nodeId)}/api/triggers${qs ? `?${qs}` : ''}`,
     { timeoutMs: 8_000 },
+  );
+}
+
+export function runTriggerNow(
+  name: string,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; target_kind: string; status: string; bot_id?: string; run_id?: string }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/triggers/${encodeURIComponent(name)}/run`,
+    { method: 'POST', timeoutMs: 10_000 },
   );
 }
 

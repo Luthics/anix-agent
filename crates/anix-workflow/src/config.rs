@@ -297,9 +297,9 @@ impl Default for WorkflowsConfig {
     }
 }
 
-/// Resolve centralized triggers/workflows config path:
+/// Resolve centralized triggers config path:
 /// `$ANIX_TRIGGERS_CONFIG` -> `$ANIX_WF_CONFIG` -> `~/.config/anix/triggers.toml` (if present)
-/// -> `~/.config/anix/workflows.toml`.
+/// -> `~/.config/anix/workflows.toml` (if legacy file exists) -> `~/.config/anix/triggers.toml`.
 pub fn default_triggers_config_path() -> PathBuf {
     if let Ok(explicit) = std::env::var(ENV_TRIGGERS_CONFIG)
         && !explicit.trim().is_empty()
@@ -318,7 +318,11 @@ pub fn default_triggers_config_path() -> PathBuf {
     if triggers_path.is_file() {
         return triggers_path;
     }
-    dir.join("workflows.toml")
+    let legacy_path = dir.join("workflows.toml");
+    if legacy_path.is_file() {
+        return legacy_path;
+    }
+    triggers_path
 }
 
 /// Alias kept for existing workflow CLI/tests so workflow and trigger tools always share one file.
@@ -576,6 +580,46 @@ impl CronExpr {
             dom_ok || dow_ok
         }
     }
+
+    /// Compute the next matching UTC unix timestamp strictly after `after_unix` (within 366 days).
+    pub fn next_unix_utc(&self, after_unix: i64) -> Option<i64> {
+        let mut ts = (after_unix.div_euclid(60) + 1) * 60;
+        let limit = ts.saturating_add(366 * 86_400);
+        while ts <= limit {
+            let days = ts.div_euclid(86_400);
+            let rem = ts.rem_euclid(86_400);
+            let hour = (rem / 3600) as u32;
+            let minute = ((rem % 3600) / 60) as u32;
+            let (_y, month, dom) = workbench_proto::time::civil_from_days(days);
+            let dow = (days + 4).rem_euclid(7) as u32;
+
+            let month_ok = (self.months & (1u16 << month)) != 0;
+            let dom_ok = (self.doms & (1u32 << dom)) != 0;
+            let dow_ok = (self.dows & (1u8 << dow)) != 0;
+            let day_ok = if self.dom_wild && self.dow_wild {
+                true
+            } else if self.dom_wild {
+                dow_ok
+            } else if self.dow_wild {
+                dom_ok
+            } else {
+                dom_ok || dow_ok
+            };
+            if !month_ok || !day_ok {
+                ts = (days + 1) * 86_400;
+                continue;
+            }
+            if (self.hours & (1u32 << hour)) == 0 {
+                ts = days * 86_400 + i64::from(hour + 1) * 3600;
+                continue;
+            }
+            if (self.minutes & (1u64 << minute)) != 0 {
+                return Some(ts);
+            }
+            ts += 60;
+        }
+        None
+    }
 }
 
 fn parse_cron_field(
@@ -661,6 +705,14 @@ mod tests {
         assert!(expr.matches_unix_utc(fri_0930));
         assert!(!expr.matches_unix_utc(fri_0931));
         assert!(!expr.matches_unix_utc(sat_0930));
+        assert_eq!(
+            expr.next_unix_utc(fri_0930),
+            Some(workbench_proto::parse_rfc3339_unix("2026-12-18T09:45:00Z").unwrap())
+        );
+        assert_eq!(
+            expr.next_unix_utc(sat_0930),
+            Some(workbench_proto::parse_rfc3339_unix("2026-12-21T09:00:00Z").unwrap())
+        );
 
         // 7 == Sunday alias.
         let sun = CronExpr::parse("0 0 * * 7").unwrap();

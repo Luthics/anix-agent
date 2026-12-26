@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   Bot,
+  CalendarClock,
   Check,
   CheckCheck,
   ChevronDown,
@@ -83,8 +84,8 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
-  activeView: 'chat' | 'bots' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
-  onChangeView: (view: 'chat' | 'bots' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
+  activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
+  onChangeView: (view: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
   installedPlugins?: InstalledPluginDto[];
   activePluginId?: string | null;
   activePluginMenuId?: string | null;
@@ -307,6 +308,20 @@ export function Sidebar({
           badgeTone: null as string | null,
           onActivate: () => {
             onChangeView(activeView === 'bots' ? 'chat' : 'bots');
+            if (isMobile) onCloseMobile();
+          },
+        };
+      case 'schedules':
+        return {
+          label: t('nav.schedules'),
+          title: withShortcut(t('sidebar.schedules_tip')),
+          icon: <CalendarClock size={iconSize} strokeWidth={1.75} />,
+          isActive: activeView === 'schedules',
+          badge: null as string | null,
+          badgeDot: false,
+          badgeTone: null as string | null,
+          onActivate: () => {
+            onChangeView(activeView === 'schedules' ? 'chat' : 'schedules');
             if (isMobile) onCloseMobile();
           },
         };

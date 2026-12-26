@@ -337,7 +337,6 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
 
     let mut emitted_asks: HashSet<(String, String, u64)> = HashSet::new();
     let mut notified_session_approvals: HashSet<(String, String)> = HashSet::new();
-    let mut last_cron_minute: i64 = -1;
 
     while !shutdown.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -346,69 +345,6 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
         }
 
         let now_unix = workbench_proto::now_unix_secs();
-        let cur_minute = now_unix.div_euclid(60);
-
-        // 1. Evaluate centralized Cron & one-shot `once` triggers (routing to Workflow OR Bot).
-        let cfg_path = default_workflows_config_path();
-        if let Ok(mut cfg) = load_workflows_config(&cfg_path) {
-            let mut cfg_dirty = false;
-            if cur_minute != last_cron_minute {
-                last_cron_minute = cur_minute;
-                let minute_ts = cur_minute * 60;
-                for (name, entry) in &cfg.workflows {
-                    if !entry.enabled {
-                        continue;
-                    }
-                    let Some(ref cron_str) = entry.schedule else {
-                        continue;
-                    };
-                    if let Ok(expr) = anix_workflow::config::CronExpr::parse(cron_str)
-                        && expr.matches_unix_utc(minute_ts)
-                    {
-                        let dedup = format!("cron:{name}:{cur_minute}");
-                        let _ = dispatch_trigger_entry(
-                            &store,
-                            name,
-                            entry,
-                            "cron",
-                            BTreeMap::new(),
-                            None,
-                            None,
-                            Some(&dedup),
-                            entry.max_policy.clone(),
-                        );
-                    }
-                }
-            }
-            for (name, entry) in &mut cfg.workflows {
-                if !entry.enabled || entry.fired_at_unix.is_some() {
-                    continue;
-                }
-                let Some(due) = entry.fire_at_unix else {
-                    continue;
-                };
-                if now_unix >= due {
-                    let dedup = format!("once:{name}:{due}");
-                    let _ = dispatch_trigger_entry(
-                        &store,
-                        name,
-                        entry,
-                        "once",
-                        BTreeMap::new(),
-                        None,
-                        None,
-                        Some(&dedup),
-                        entry.max_policy.clone(),
-                    );
-                    entry.fired_at_unix = Some(now_unix);
-                    entry.enabled = false;
-                    cfg_dirty = true;
-                }
-            }
-            if cfg_dirty {
-                let _ = save_workflows_config(&cfg_path, &cfg);
-            }
-        }
 
         let runs = store.list_runs();
         let active_names: HashSet<String> = runs
@@ -1265,109 +1201,6 @@ pub(super) async fn api_toggle_workflow_trigger(
         "enabled": req.enabled,
     }))
     .into_response()
-}
-
-/// Fire any enabled `store` triggers configured in `~/.config/anix/workflows.toml` whose
-/// `(namespace, key_prefix, include_deletes)` filter matches one or more newly persisted
-/// `PeerStore` records.
-///
-/// Loop & storm guards:
-/// - Skips triggers belonging to `source_workflow` unless `allow_self_trigger == true`.
-/// - Uses a deterministic versioned dedup key (`ns + key + updated_at_ms + origin + deleted`)
-///   so repeated anti-entropy syncs of the same LWW record never re-fire.
-/// - Respects each trigger's `ConcurrencyPolicy` (`skip` / `queue` / `replace`) and `max_policy`.
-pub(super) fn trigger_store_workflows_for_records(
-    records: &[workbench_core::peer_store::StoreRecord],
-    source: &str,
-    source_workflow: Option<&str>,
-) {
-    if records.is_empty() {
-        return;
-    }
-    let cfg_path = default_workflows_config_path();
-    let Ok(cfg) = load_workflows_config(&cfg_path) else {
-        return;
-    };
-    let has_any = cfg
-        .workflows
-        .values()
-        .any(|e| e.enabled && e.store.is_some());
-    if !has_any {
-        return;
-    }
-
-    let run_store = RunStore::open_default();
-    for (wf_name, entry) in &cfg.workflows {
-        if !entry.enabled {
-            continue;
-        }
-        let Some(ref store_spec) = entry.store else {
-            continue;
-        };
-        if !store_spec.allow_self_trigger
-            && source_workflow.is_some_and(|src| src.eq_ignore_ascii_case(wf_name))
-        {
-            continue;
-        }
-        let mut matched: Vec<&workbench_core::peer_store::StoreRecord> = records
-            .iter()
-            .filter(|r| store_spec.matches(&r.ns, &r.key, r.deleted))
-            .collect();
-        if matched.is_empty() {
-            continue;
-        }
-        matched.sort_by(|a, b| {
-            a.ts_ms
-                .cmp(&b.ts_ms)
-                .then_with(|| a.key.cmp(&b.key))
-                .then_with(|| a.origin_node.cmp(&b.origin_node))
-        });
-
-        let mut dedup_sig = format!("store:{wf_name}");
-        for r in &matched {
-            dedup_sig.push('|');
-            dedup_sig.push_str(&r.ns);
-            dedup_sig.push(':');
-            dedup_sig.push_str(&r.key);
-            dedup_sig.push('@');
-            dedup_sig.push_str(&r.ts_ms.to_string());
-            dedup_sig.push('#');
-            dedup_sig.push_str(&r.origin_node);
-            if r.deleted {
-                dedup_sig.push_str("!del");
-            }
-        }
-        let dedup_key = format!(
-            "store:{wf_name}:{}",
-            anix_workflow::sha256_hex(dedup_sig.as_bytes())
-        );
-        let primary = matched[matched.len() - 1];
-
-        let payload = serde_json::json!({
-            "trigger": "store",
-            "workflow": wf_name,
-            "source": source,
-            "namespace": primary.ns,
-            "key": primary.key,
-            "origin_node": primary.origin_node,
-            "ts_ms": primary.ts_ms,
-            "deleted": primary.deleted,
-            "value": primary.value,
-            "records": matched,
-        });
-        let raw_bytes = serde_json::to_vec_pretty(&payload).ok();
-        let _ = dispatch_trigger_entry(
-            &run_store,
-            wf_name,
-            entry,
-            "store",
-            BTreeMap::new(),
-            raw_bytes,
-            Some(primary.origin_node.clone()),
-            Some(&dedup_key),
-            entry.max_policy.clone(),
-        );
-    }
 }
 
 fn format_trigger_redacted(name: &str, e: &WorkflowTriggerEntry) -> serde_json::Value {

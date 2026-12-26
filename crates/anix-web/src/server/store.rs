@@ -213,7 +213,7 @@ pub(super) async fn sync_peer_store_with_peers(
                                 merged_checksum = outcome.checksum;
                                 if !applied_records.is_empty() {
                                     tokio::task::spawn_blocking(move || {
-                                        super::workflows::trigger_store_workflows_for_records(
+                                        super::triggers::trigger_store_events_for_records(
                                             &applied_records,
                                             "peer_sync",
                                             None,
@@ -438,7 +438,7 @@ pub(super) async fn api_store_put_record(
             }
             let trig_rec = rec.clone();
             tokio::task::spawn_blocking(move || {
-                super::workflows::trigger_store_workflows_for_records(
+                super::triggers::trigger_store_events_for_records(
                     &[trig_rec],
                     "local_put",
                     source_wf.as_deref(),
@@ -487,7 +487,7 @@ pub(super) async fn api_store_delete_record(
             }
             let trig_rec = rec.clone();
             tokio::task::spawn_blocking(move || {
-                super::workflows::trigger_store_workflows_for_records(
+                super::triggers::trigger_store_events_for_records(
                     &[trig_rec],
                     "local_delete",
                     source_wf.as_deref(),
@@ -602,7 +602,7 @@ pub(super) async fn api_store_peer_merge(
         Ok(Ok((outcome, applied_records))) => {
             if !applied_records.is_empty() {
                 tokio::task::spawn_blocking(move || {
-                    super::workflows::trigger_store_workflows_for_records(
+                    super::triggers::trigger_store_events_for_records(
                         &applied_records,
                         "peer_merge",
                         None,

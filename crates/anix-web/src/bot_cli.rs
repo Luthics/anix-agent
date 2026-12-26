@@ -272,6 +272,12 @@ pub enum TriggerAction {
     Enable { name: String },
     /// Disable an existing trigger.
     Disable { name: String },
+    /// Fire an existing trigger immediately via the local daemon.
+    Run {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn try_local_ipc_post(path: &str, body: &serde_json::Value) -> Option<serde_json::Value> {
@@ -1197,6 +1203,32 @@ pub fn run_trigger(args: TriggerCliArgs) -> ExitCode {
                 if enable { "Enabled" } else { "Disabled" }
             );
             ExitCode::SUCCESS
+        }
+        TriggerAction::Run { name, json } => {
+            if let Err(err) = ensure_local_human_admin_cli() {
+                eprintln!("anix-agent trigger run: {err}");
+                return ExitCode::FAILURE;
+            }
+            let clean = name.trim();
+            if let Some(resp) = try_local_ipc_post(
+                &format!("/api/triggers/{clean}/run"),
+                &serde_json::json!({}),
+            ) {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!(
+                        "Triggered `{clean}` (target={}, status={}).",
+                        resp["target_kind"].as_str().unwrap_or("unknown"),
+                        resp["status"].as_str().unwrap_or("ok")
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "anix-agent trigger run: local anix-agent daemon is not reachable on host.web.sock"
+            );
+            ExitCode::FAILURE
         }
     }
 }

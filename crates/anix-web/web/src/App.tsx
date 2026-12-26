@@ -4,6 +4,7 @@ import { ApprovalBanner } from './components/ApprovalBanner';
 import { AuthTokenModal } from './components/AuthTokenModal';
 import { BotsView } from './components/BotsView';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { SchedulesView } from './components/SchedulesView';
 import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
 import { Header, type InspectorTab } from './components/Header';
@@ -106,10 +107,12 @@ export function App() {
   const isMobile = useIsMobile(768);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'chat' | 'bots' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage'>(() =>
+  const [activeView, setActiveView] = useState<'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage'>(() =>
     initialRoute.view === 'bots'
       ? 'bots'
-      : initialRoute.view === 'hive'
+      : initialRoute.view === 'schedules'
+        ? 'schedules'
+        : initialRoute.view === 'hive'
       ? 'hive'
       : initialRoute.view === 'plugin'
         ? 'plugin'
@@ -125,6 +128,9 @@ export function App() {
     initialRoute.view === 'bots' ? initialRoute.botId : null,
   );
   const [botNodeId, setBotNodeId] = useState<string | null>(null);
+  const [scheduleNodeId, setScheduleNodeId] = useState<string | null>(() =>
+    initialRoute.view === 'schedules' ? initialRoute.scheduleNodeId : null,
+  );
   const [activePluginId, setActivePluginId] = useState<string | null>(() =>
     initialRoute.view === 'plugin' ? initialRoute.pluginId : null,
   );
@@ -673,7 +679,11 @@ export function App() {
         ? selectedBotId
           ? `Bot · ${selectedBotId}`
           : 'Bots'
-        : activeView === 'hive'
+        : activeView === 'schedules'
+          ? scheduleNodeId
+            ? `Schedules · ${scheduleNodeId}`
+            : 'Schedules'
+          : activeView === 'hive'
         ? selectedHiveNodeId
           ? `Hive · ${selectedHiveNodeId}`
           : 'Hive'
@@ -716,6 +726,7 @@ export function App() {
     unreadNotifications,
     activeView,
     selectedBotId,
+    scheduleNodeId,
     selectedHiveNodeId,
     activePluginId,
     installedPlugins,
@@ -751,7 +762,7 @@ export function App() {
     }
   }, [clusterEvents.pluginsRev, refreshPlugins, refreshThemes]);
 
-  const handleChangeView = useCallback((view: 'chat' | 'bots' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
+  const handleChangeView = useCallback((view: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
     setActiveView(view);
     setSettingsModalOpen(false);
   }, []);
@@ -843,7 +854,9 @@ export function App() {
     const targetPath =
       activeView === 'bots'
         ? formatAppRoute({ view: 'bots', botId: selectedBotId })
-        : activeView === 'hive'
+        : activeView === 'schedules'
+          ? formatAppRoute({ view: 'schedules', scheduleNodeId })
+          : activeView === 'hive'
         ? formatAppRoute({ view: 'hive', selectedHiveNodeId })
         : activeView === 'plugin' && activePluginId
           ? formatAppRoute({
@@ -890,7 +903,7 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [activeView, selectedBotId, selectedHiveNodeId, activePluginId, activePluginMenuId, activePluginSubpath, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [activeView, selectedBotId, scheduleNodeId, selectedHiveNodeId, activePluginId, activePluginMenuId, activePluginSubpath, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
@@ -910,6 +923,11 @@ export function App() {
       if (route.view === 'bots') {
         setActiveView('bots');
         setSelectedBotId(route.botId);
+        return;
+      }
+      if (route.view === 'schedules') {
+        setActiveView('schedules');
+        setScheduleNodeId(route.scheduleNodeId);
         return;
       }
       if (route.view === 'hive') {
@@ -1985,6 +2003,24 @@ export function App() {
             selectedBotId={selectedBotId}
             onSelectBotId={setSelectedBotId}
             onOpenSession={handleOpenAgentSession}
+            onToast={pushToast}
+          />
+        </main>
+      ) : activeView === 'schedules' ? (
+        <main className="anix-center">
+          <SchedulesView
+            isMobile={isMobile}
+            onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+            gateways={hiveMesh.gateways}
+            localGatewayId={localGatewayId}
+            selectedNodeId={scheduleNodeId}
+            onSelectNodeId={setScheduleNodeId}
+            onOpenBot={(botId) => {
+              setBotNodeId(scheduleNodeId);
+              setSelectedBotId(botId);
+              handleChangeView('bots');
+            }}
+            onOpenWorkflows={() => handleChangeView('workflows')}
             onToast={pushToast}
           />
         </main>

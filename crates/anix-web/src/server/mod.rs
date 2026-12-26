@@ -582,6 +582,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/triggers", get(api_list_triggers))
         .route("/api/triggers/toggle", post(api_toggle_trigger))
         .route("/api/triggers/{name}", put(api_put_trigger).delete(api_delete_trigger))
+        .route("/api/triggers/{name}/run", post(api_run_trigger_now))
         .route("/api/hooks/{slug}", post(api_unified_webhook).layer(DefaultBodyLimit::max(1024 * 1024)))
         .route("/api/diff", get(api_diff))
         .route("/api/files", get(api_files))
@@ -757,5 +758,6 @@ use workflows::*;
 pub use bots::run_bot_supervisor_loop;
 pub use config::run_cluster_config_autosync_loop;
 pub use store::run_peer_store_autosync_loop;
+pub use triggers::run_trigger_scheduler_loop;
 pub use wakeup::{run_delegated_parent_wakeup_loop, run_remote_subagent_pull_loop};
 pub use workflows::{handle_hive_workflow_trigger, run_workflow_supervisor_loop};

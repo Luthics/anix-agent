@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   Bot,
+  CalendarClock,
   Cpu,
   FileDiff,
   GitBranch,
@@ -55,7 +56,7 @@ export type PaletteScope = 'all' | 'attention' | 'sessions' | 'nodes' | 'actions
 interface CommandPaletteModalProps {
   open: boolean;
   onClose: () => void;
-  activeView: 'chat' | 'bots' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
+  activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
   installedPlugins?: InstalledPluginDto[];
   sidebarPinnedNavIds?: string[] | null;
   hostDefaultPinnedNav?: string[] | null;
@@ -74,7 +75,7 @@ interface CommandPaletteModalProps {
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
   onSwitchNode: (nodeId: string | null) => void;
   onFocusNodeInHive: (nodeId: string) => void;
-  onChangeView: (view: 'chat' | 'bots' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
+  onChangeView: (view: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
   onOpenNewSession: () => void;
   onOpenExternalImport: () => void;
   onOpenSpawnModal: () => void;
@@ -516,6 +517,21 @@ export function CommandPaletteModal({
           icon: activeView === 'bots' ? <MessageSquare size={15} /> : <Bot size={15} />,
           searchText: 'bots always on autonomous daemon schedule cron webhook a2a agent card memory',
           onSelect: () => runAndClose(() => onChangeView(activeView === 'bots' ? 'chat' : 'bots')),
+        },
+        {
+          id: 'act:schedules',
+          title: activeView === 'schedules' ? t('cmdk.act_chat') : t('cmdk.act_schedules'),
+          subtitle: activeView === 'schedules' ? t('cmdk.act_chat_sub') : t('cmdk.act_schedules_sub'),
+          shortcut:
+            activeView === 'schedules'
+              ? 'Ctrl+1'
+              : formatCtrlDigitShortcut(
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:schedules', hostDefaultPinnedNav),
+                ),
+          icon: activeView === 'schedules' ? <MessageSquare size={15} /> : <CalendarClock size={15} />,
+          searchText: 'schedules triggers cron timer once webhook store automation scheduler',
+          onSelect: () =>
+            runAndClose(() => onChangeView(activeView === 'schedules' ? 'chat' : 'schedules')),
         },
         {
           id: 'act:toggle-view',

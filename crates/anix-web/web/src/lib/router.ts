@@ -4,6 +4,10 @@ export type AppRoute =
       botId: string | null;
     }
   | {
+      view: 'schedules';
+      scheduleNodeId: string | null;
+    }
+  | {
       view: 'hive';
       selectedHiveNodeId: string | null;
     }
@@ -73,6 +77,13 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
     return {
       view: 'bots',
       botId: segs[1] || null,
+    };
+  }
+
+  if (segs[0] === 'schedules' || segs[0] === 'triggers') {
+    return {
+      view: 'schedules',
+      scheduleNodeId: segs[1] || null,
     };
   }
 
@@ -151,6 +162,11 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
 export function formatAppRoute(route: AppRoute): string {
   if (route.view === 'bots') {
     return route.botId ? `/bots/${encodeURIComponent(route.botId)}` : '/bots';
+  }
+  if (route.view === 'schedules') {
+    return route.scheduleNodeId
+      ? `/schedules/${encodeURIComponent(route.scheduleNodeId)}`
+      : '/schedules';
   }
   if (route.view === 'hive') {
     return route.selectedHiveNodeId

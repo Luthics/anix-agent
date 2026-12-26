@@ -31,7 +31,7 @@ export interface AttentionContextInput {
   enabled: boolean;
   authRequired: boolean;
   isMobile: boolean;
-  view: 'chat' | 'bots' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage' | 'iot';
+  view: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage' | 'iot';
   nodeId: string | null;
   sessionId: string | null;
   sessionTitle: string | null;
