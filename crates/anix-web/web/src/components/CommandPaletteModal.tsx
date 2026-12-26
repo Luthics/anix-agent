@@ -15,7 +15,6 @@ import {
   Network,
   PanelLeft,
   RefreshCw,
-  Rocket,
   Server,
   Settings,
   ShieldCheck,
@@ -497,14 +496,6 @@ export function CommandPaletteModal({
           icon: <Sparkles size={15} />,
           searchText: 'import external session antigravity desktop claude codex resume',
           onSelect: () => runAndClose(onOpenExternalImport),
-        },
-        {
-          id: 'act:fleet-upgrade',
-          title: t('cmdk.act_fleet'),
-          subtitle: t('cmdk.act_fleet_sub'),
-          icon: <Rocket size={15} />,
-          searchText: 'fleet upgrade push release version matrix cluster config sync update',
-          onSelect: () => runAndClose(() => onOpenSettings(activeNodeId, 'cluster')),
         },
         {
           id: 'act:toggle-view',

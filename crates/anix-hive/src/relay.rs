@@ -39,8 +39,6 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use uuid::Uuid;
 
-mod hitl;
-
 use crate::maildir;
 use crate::mesh_http::{
     MeshSharedState, WakeSignal, append_internal_token_query, connect_local_workbench,
@@ -1006,7 +1004,6 @@ pub struct RelayClientHandle {
     /// Pins each peer to its active connected Relay slot (`peer_id -> slot.relay_url`) so
     /// monotonic PQ E2E sequence numbers stay strictly ordered on a single WebSocket.
     pinned_peer_slots: Arc<Mutex<HashMap<String, String>>>,
-    pending_hitl: Arc<hitl::Pending>,
     pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>>,
     client_ws_streams: Arc<Mutex<ClientWsStreamMap>>,
     server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
@@ -1796,7 +1793,6 @@ pub fn start_relay_pool_pq(
         e2e_cache: Arc::new(RelaySessionCache::new()),
         peer_send_locks: Arc::new(Mutex::new(HashMap::new())),
         pinned_peer_slots: Arc::new(Mutex::new(HashMap::new())),
-        pending_hitl: Arc::default(),
         pending_http: Arc::new(Mutex::new(HashMap::new())),
         client_ws_streams: Arc::new(Mutex::new(HashMap::new())),
         server_ws_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -2001,7 +1997,7 @@ fn spawn_relay_slot_worker(
                                             }
                                             RelayFrame::SealedReply { from_node, sealed, .. } => {
                                                 let Some(ref pq) = handle.pq_config else { continue };
-                                                let (plain, caller) = match handle.e2e_cache.open_from(
+                                                let (plain, _caller) = match handle.e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
@@ -2023,9 +2019,6 @@ fn spawn_relay_slot_worker(
                                                     }
                                                 };
                                                 if let Ok(envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) {
-                                                    if handle.pending_hitl.dispatch(&caller, &envelope) {
-                                                        continue;
-                                                    }
                                                     let _ = maildir::deliver_maildir(&handle.ctx.reply_inbox_dir, &envelope);
                                                     handle.ctx.wakeup.notify();
                                                 }

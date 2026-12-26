@@ -123,26 +123,19 @@ pub(super) async fn api_hive_reconcile(
     let cfg_path = req
         .config_path
         .unwrap_or_else(anix_hive::resolve_default_config_path);
-    let cfg = match anix_hive::HiveStackConfig::load(&cfg_path) {
-        Ok(c) => c,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": err })),
-            )
-                .into_response();
-        }
-    };
-    let live_topo = hive.mesh_shared.topology_snapshot();
-    let plan = anix_hive::compute_deployment_plan(&cfg.deployments, &live_topo.peers);
+    if let Err(err) = anix_hive::HiveStackConfig::load(&cfg_path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
     if let Some(ref tx) = hive.reconcile_tx {
         let _ = tx.send(Some(cfg_path.clone()));
     }
     Json(serde_json::json!({
         "ok": true,
         "config": cfg_path.display().to_string(),
-        "deployments": cfg.deployments.len(),
-        "plan": plan,
     }))
     .into_response()
 }

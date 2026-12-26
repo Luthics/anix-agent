@@ -23,15 +23,9 @@ import type {
   MentionsListResponseDto,
   NodeUsageStatsDto,
   PluginsListResponseDto,
-  RuntimeTasksSnapshotDto,
   SessionListItem,
   SessionSnapshot,
   SessionTasksResponseDto,
-  StoreMutateResponseDto,
-  StoreNamespacesResponseDto,
-  StorePolicyResponseDto,
-  StoreRecordsResponseDto,
-  StoreSyncResponseDto,
   TimelineHistoryPage,
   TimelineItem,
   UploadedMediaDto,
@@ -1269,95 +1263,6 @@ export function pingHiveNode(nodeId: string): Promise<HiveNodePingResponseDto> {
   );
 }
 
-// ─────────────────────────────── Fleet Version Matrix & Push Upgrade APIs ───────────────────────────────
-
-export interface FleetMatrixNodeDto {
-  node_id: string;
-  is_local: boolean;
-  online: boolean;
-  fleet_supported: boolean;
-  scheme: string;
-  version?: string | null;
-  target?: string | null;
-  os: string;
-  arch: string;
-  install_prefix?: string | null;
-  config_applied_rev?: number | null;
-  cluster_baseline_rev?: number | null;
-  applied_from_node?: string | null;
-  auto_sync_anix: boolean;
-  auto_sync_providers: boolean;
-  auto_sync_agent: boolean;
-  pinned_count: number;
-  uptime_ms?: number | null;
-  error?: string | null;
-}
-
-export interface FleetMatrixResponseDto {
-  ok: boolean;
-  local_node_id: string;
-  cluster_baseline_rev: number;
-  latest_tag?: string | null;
-  cached_tags: string[];
-  nodes: FleetMatrixNodeDto[];
-  error?: string;
-}
-
-export interface FleetLatestResponseDto {
-  ok: boolean;
-  latest_tag?: string | null;
-  current_version: string;
-  cached_tags: string[];
-  error?: string | null;
-}
-
-export interface FleetPushUpgradeRequestDto {
-  tag?: string | null;
-  nodes: string[];
-  restart_daemon?: boolean;
-  restart_web?: boolean;
-}
-
-export interface FleetPushNodeResultDto {
-  node_id: string;
-  target?: string | null;
-  prev_version?: string | null;
-  ok: boolean;
-  installed_path?: string | null;
-  bytes_pushed: number;
-  duration_ms: number;
-  restart_scheduled: boolean;
-  error?: string | null;
-}
-
-export interface FleetPushUpgradeResponseDto {
-  ok: boolean;
-  tag: string;
-  results: FleetPushNodeResultDto[];
-  error?: string;
-}
-
-export function fetchFleetMatrix(refreshLatest = false): Promise<FleetMatrixResponseDto> {
-  const qs = refreshLatest ? '?refresh_latest=true' : '';
-  return requestJson<FleetMatrixResponseDto>(`/api/fleet/matrix${qs}`);
-}
-
-export function fetchFleetLatest(refresh = false): Promise<FleetLatestResponseDto> {
-  const qs = refresh ? '?refresh=true' : '';
-  return requestJson<FleetLatestResponseDto>(`/api/fleet/latest${qs}`);
-}
-
-export function pushFleetUpgrade(
-  req: FleetPushUpgradeRequestDto,
-): Promise<FleetPushUpgradeResponseDto> {
-  return requestJson<FleetPushUpgradeResponseDto>('/api/fleet/push-upgrade', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(req),
-    timeoutMs: 180_000,
-  });
-}
-
 export function fetchNodeUsageStats(
   nodeId: string | null,
   options?: { rangeDays?: number; includeExternal?: boolean },
@@ -1619,81 +1524,6 @@ export function gcWorkflowRuns(
   });
 }
 
-function encodeStoreKeyPath(key: string): string {
-  return key
-    .split('/')
-    .map((seg) => encodeURIComponent(seg))
-    .join('/');
-}
-
-export function fetchStoreNamespaces(): Promise<StoreNamespacesResponseDto> {
-  return requestJson<StoreNamespacesResponseDto>('/api/store/namespaces', {
-    timeoutMs: 8_000,
-  });
-}
-
-export function updateStorePolicy(payload: {
-  sync_namespaces?: string[];
-  ns?: string;
-  enabled?: boolean;
-}): Promise<StorePolicyResponseDto> {
-  return requestJson<StorePolicyResponseDto>('/api/store/policy', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    timeoutMs: 10_000,
-  });
-}
-
-export function syncStoreNow(ns?: string): Promise<StoreSyncResponseDto> {
-  return requestJson<StoreSyncResponseDto>('/api/store/sync', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(ns ? { ns } : {}),
-    timeoutMs: 20_000,
-  });
-}
-
-export function fetchStoreRecords(
-  ns: string,
-  opts: { prefix?: string; include_deleted?: boolean } = {},
-): Promise<StoreRecordsResponseDto> {
-  const params = new URLSearchParams();
-  if (opts.prefix) params.set('prefix', opts.prefix);
-  if (opts.include_deleted) params.set('include_deleted', '1');
-  const qs = params.toString();
-  return requestJson<StoreRecordsResponseDto>(
-    `/api/store/ns/${encodeURIComponent(ns)}${qs ? `?${qs}` : ''}`,
-    { timeoutMs: 10_000 },
-  );
-}
-
-export function putStoreRecord(
-  ns: string,
-  key: string,
-  value: unknown,
-): Promise<StoreMutateResponseDto> {
-  return requestJson<StoreMutateResponseDto>(
-    `/api/store/ns/${encodeURIComponent(ns)}/${encodeStoreKeyPath(key)}`,
-    {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ value }),
-      timeoutMs: 10_000,
-    },
-  );
-}
-
-export function deleteStoreRecord(ns: string, key: string): Promise<StoreMutateResponseDto> {
-  return requestJson<StoreMutateResponseDto>(
-    `/api/store/ns/${encodeURIComponent(ns)}/${encodeStoreKeyPath(key)}`,
-    {
-      method: 'DELETE',
-      timeoutMs: 10_000,
-    },
-  );
-}
-
 export function fetchInstalledPlugins(): Promise<PluginsListResponseDto> {
   return requestJson<PluginsListResponseDto>('/api/plugins', {
     timeoutMs: 8_000,
@@ -1739,14 +1569,6 @@ export function cancelSessionTask(
       timeoutMs: 8_000,
     },
   );
-}
-
-export function fetchRuntimeTasks(
-  nodeId: string | null = activeApiNodeId,
-): Promise<RuntimeTasksSnapshotDto> {
-  return requestJson<RuntimeTasksSnapshotDto>(`${nodePrefix(nodeId)}/api/runtime/tasks`, {
-    timeoutMs: 8_000,
-  });
 }
 
 export function fetchClusterTasks(): Promise<ClusterTasksResponseDto> {

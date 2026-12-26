@@ -246,7 +246,6 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/config/anix", Method::PUT, false),
     ("/api/config/providers", Method::PUT, false),
     ("/api/config/providers/test", Method::POST, false),
-    ("/api/config/providers/sync", Method::POST, false),
     ("/api/config/agent", Method::PUT, false),
     ("/api/config/agents/{name}", Method::DELETE, true),
     ("/api/config/sync-policy", Method::PUT, false),
@@ -257,12 +256,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/config/cluster/promote", Method::POST, false),
     ("/api/config/cluster/apply", Method::POST, false),
     ("/api/config/hive", Method::PUT, false),
-    ("/api/fleet/info", Method::GET, true),
-    ("/api/fleet/latest", Method::GET, true),
-    ("/api/fleet/matrix", Method::GET, true),
-    ("/api/fleet/upgrade/chunk", Method::POST, false),
-    ("/api/fleet/upgrade/apply", Method::POST, false),
-    ("/api/fleet/push-upgrade", Method::POST, false),
+    ("/api/acp/install", Method::POST, false),
     ("/api/external-sessions", Method::GET, true),
     ("/api/usage/stats", Method::GET, true),
     ("/api/attention/pulse", Method::POST, true),
@@ -877,57 +871,6 @@ async fn file_api_serves_text_dir_binary_and_blocks_inline_svg_html_xss() {
         .await
         .unwrap();
     assert_eq!(nul_resp.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn fleet_upgrade_endpoints_reject_traversal_and_invalid_digests() {
-    let harness = IsolatedHarness::new();
-    let app = build_router(harness.state(false, true));
-
-    // Path traversal filename rejected cleanly.
-    let bad_chunk = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/fleet/upgrade/chunk")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "upload_id": "up-1234",
-                        "filename": "../evil.tar.gz",
-                        "offset": 0,
-                        "total_bytes": 16,
-                        "data_b64": "AAAA"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bad_chunk.status(), StatusCode::BAD_REQUEST);
-
-    // Invalid SHA-256 digest rejected on apply.
-    let bad_apply = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/fleet/upgrade/apply")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "upload_id": "up-1234",
-                        "filename": "anix-agent-v0.0.19-linux.tar.gz",
-                        "sha256": "not-a-valid-sha256"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bad_apply.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

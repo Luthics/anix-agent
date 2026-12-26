@@ -34,17 +34,15 @@ use workbench_core::cluster_config::{
     save_node_sync_state, update_anix_compact_config, write_models_toml_validated,
 };
 use workbench_core::node_config::{
-    AgentPrefsUpdateRequest, AnixDefaultsView, HiveNodeConfigUpdateRequest, NodeConfigSnapshot,
+    AgentPrefsUpdateRequest, HiveNodeConfigUpdateRequest, NodeConfigSnapshot,
     ProvidersUpdateRequest, append_config_audit, read_anix_config_view, read_hive_node_config,
-    read_provider_for_daemon_sync, read_recent_config_audit, update_anix_config,
-    update_hive_node_config,
+    read_recent_config_audit, update_anix_config, update_hive_node_config,
 };
 use workbench_proto::{
     ClientCommand, CreateSessionRequest, HostInfo, ServerEvent, SnapshotOptions,
 };
 
 use crate::engine::WorkbenchEngine;
-use crate::fleet;
 
 const HOST_CACHE_TTL: Duration = Duration::from_secs(3);
 
@@ -405,10 +403,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/config/providers/test",
             post(api_config_test_providers),
         )
-        .route(
-            "/api/config/providers/sync",
-            post(api_config_sync_providers),
-        )
         .route("/api/config/agent", put(api_config_update_agent))
         .route(
             "/api/config/agents/{name}",
@@ -434,15 +428,6 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/config/cluster/apply", post(api_config_cluster_apply))
         .route("/api/config/hive", put(api_config_update_hive))
-        .route("/api/fleet/info", get(api_fleet_info))
-        .route("/api/fleet/latest", get(api_fleet_latest))
-        .route("/api/fleet/matrix", get(api_fleet_matrix))
-        .route(
-            "/api/fleet/upgrade/chunk",
-            post(api_fleet_upgrade_chunk).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
-        )
-        .route("/api/fleet/upgrade/apply", post(api_fleet_upgrade_apply))
-        .route("/api/fleet/push-upgrade", post(api_fleet_push_upgrade))
         .route("/api/external-sessions", get(api_external_sessions))
         .route("/api/usage/stats", get(api_usage_stats))
         .route(
@@ -692,7 +677,6 @@ mod auth;
 mod cluster_events;
 mod config;
 mod files_ws;
-mod fleet_api;
 mod hive;
 mod light_node;
 mod locales;
@@ -714,7 +698,6 @@ pub use cluster_events::ClusterEventHub;
 use cluster_events::*;
 use config::*;
 use files_ws::*;
-use fleet_api::*;
 use hive::*;
 use light_node::*;
 use locales::*;
@@ -731,6 +714,4 @@ use workflows::*;
 pub use config::run_cluster_config_autosync_loop;
 pub use store::run_peer_store_autosync_loop;
 pub use wakeup::{run_delegated_parent_wakeup_loop, run_remote_subagent_pull_loop};
-pub use workflows::{
-    handle_hive_workflow_trigger, install_workflow_hitl_resolver, run_workflow_supervisor_loop,
-};
+pub use workflows::{handle_hive_workflow_trigger, run_workflow_supervisor_loop};

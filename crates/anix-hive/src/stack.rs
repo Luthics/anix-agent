@@ -16,7 +16,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::DaemonConfig;
-use crate::reconciler::DeploymentSpec;
 use crate::spawner::SpawnerConfig;
 
 #[cfg(unix)]
@@ -121,9 +120,6 @@ pub struct HiveStackConfig {
     pub verbose: bool,
     #[serde(default)]
     pub spawner: SpawnerSection,
-    /// Declarative local agent deployments reconciled by `anix-agent daemon` (supports Scale-to-Zero).
-    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "deployment")]
-    pub deployments: Vec<DeploymentSpec>,
 }
 
 /// Optional in-process Agent Spawner Peer section (`[spawner]`).
@@ -349,14 +345,6 @@ verbose = false
 [spawner]
 enabled = true
 max_agents = 8
-
-# Optional declarative deployments (`anix-agent hive plan` / `anix-agent hive apply`).
-# [[deployment]]
-# name = "reviewer"
-# backend = "anix" # or "acp:claude" / "acp:codex" / "exec"
-# agent = "review"
-# capabilities = ["code.review"]
-# min_replicas = 0 # 0 = Scale-to-Zero, >= 1 = resident
 "#
     )
 }

@@ -1,10 +1,5 @@
 //! `anix-web` — Unified Layer 3 WebUI + optional embedded Layer 4 Hive Mesh Axum server.
 
-pub(crate) mod fleet;
-pub use fleet::{
-    compute_file_sha256, detect_current_target, extract_tag_from_redirect_url, extract_tar_gz,
-    github_token, parse_sha256sums, resolve_install_prefix, resolve_latest_github_tag,
-};
 pub mod proxy;
 pub mod server;
 pub mod service;
@@ -23,7 +18,7 @@ use std::thread;
 use std::time::Duration;
 
 use anix_hive::{
-    DaemonConfig, HiveGateway, HiveReconciler, HiveStackConfig, NetworkReloadConfig, SpawnerConfig,
+    DaemonConfig, HiveGateway, HiveStackConfig, NetworkReloadConfig, SpawnerConfig,
     resolve_default_config_path,
 };
 use clap::{Args, Subcommand};
@@ -2222,42 +2217,34 @@ fn start_embedded_daemon_hive(
         None
     };
 
-    let (daemon_cfg, initial_deployments, node_labels, hive_state_root) =
-        if let Some(ref cfg) = loaded_cfg {
-            (
-                cfg.to_daemon_config(),
-                cfg.deployments.clone(),
-                cfg.labels.clone(),
-                cfg.resolved_state_dir(),
-            )
-        } else {
-            let hive_root = state_dir.join("hive");
-            let inbox_dir = hive_root.join("inbox");
-            let node_id = std::env::var("HOSTNAME")
-                .or_else(|_| std::env::var("COMPUTERNAME"))
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::process::Command::new("hostname")
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                })
-                .map(|s| s.split('.').next().unwrap_or(&s).to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "local-hive".to_owned());
-            (
-                DaemonConfig {
-                    node_id,
-                    inbox_dir,
-                    ..Default::default()
-                },
-                Vec::new(),
-                Default::default(),
-                hive_root,
-            )
-        };
+    let (daemon_cfg, hive_state_root) = if let Some(ref cfg) = loaded_cfg {
+        (cfg.to_daemon_config(), cfg.resolved_state_dir())
+    } else {
+        let hive_root = state_dir.join("hive");
+        let inbox_dir = hive_root.join("inbox");
+        let node_id = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            })
+            .map(|s| s.split('.').next().unwrap_or(&s).to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local-hive".to_owned());
+        (
+            DaemonConfig {
+                node_id,
+                inbox_dir,
+                ..Default::default()
+            },
+            hive_root,
+        )
+    };
 
     let gateway_inbox = daemon_cfg.inbox_dir.clone();
     let gw_node_id = daemon_cfg.node_id.clone();
@@ -2299,20 +2286,12 @@ fn start_embedded_daemon_hive(
     let stop_gw = Arc::clone(shutdown);
     threads.push(thread::spawn(move || gw.run_until(stop_gw)));
 
-    // Declarative Reconciler + Live Network Hot-Reload loop (`[[deployment]]` Scale-to-Zero +
-    // self-healing + `hive apply` / `hive join` / `hive invite` zero-downtime hot-reload).
+    // Live Network / Labels / ACL Hot-Reload loop (`hive deploy apply` / `hive join` / Settings).
     let (reconcile_tx, reconcile_rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
-    let rec_mesh = Arc::clone(&mesh_shared);
     let reload_mesh = Arc::clone(&mesh_shared);
-    let rec_inbox = gateway_inbox.clone();
-    let rec_anix = Some(engine.anix_bin());
     let stop_rec = Arc::clone(shutdown);
     threads.push(thread::spawn(move || {
-        let mut reconciler =
-            HiveReconciler::new(rec_mesh, hive_state_root, rec_inbox, node_labels, rec_anix);
         let mut active_cfg_path = default_cfg_path;
-        let mut desired = initial_deployments;
-        reconciler.reconcile(&desired);
         while !stop_rec.load(Ordering::Acquire) {
             match reconcile_rx.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(maybe_path) => {
@@ -2337,15 +2316,12 @@ fn start_embedded_daemon_hive(
                             identity_dir: cfg.identity_dir.clone(),
                             acl_rules: cfg.acl.clone(),
                         });
-                        desired = cfg.deployments;
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            reconciler.reconcile(&desired);
         }
-        reconciler.shutdown();
     }));
 
     Some((
@@ -2524,25 +2500,6 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             eprintln!("  web:    {}", web_sock_run.display());
         }
         if let Some(ref hs) = daemon_hive_for_web {
-            if let (Ok(device), Some(path)) = (
-                std::env::var("ANIX_HITL_DEVICE"),
-                std::env::var_os("ANIX_HITL_STORE"),
-            ) {
-                let mesh = Arc::clone(&hs.mesh_shared);
-                if let Some(pq) = mesh.pq_config() {
-                    match workbench_host::HitlApprovalBridge::open(
-                        Arc::clone(&pq.verifier),
-                        mesh.node_id.clone(),
-                        120,
-                        path.into(),
-                    ) {
-                        Ok(bridge) => {
-                            Arc::new(bridge).start_delivery(web_engine.clone(), mesh, device);
-                        }
-                        Err(err) => eprintln!("  warn: remote approvals disabled ({err})"),
-                    }
-                }
-            }
             let topo = hs.mesh_shared.topology_snapshot();
             eprintln!(
                 "  hive:   node={} inbox={}{}",
@@ -2559,7 +2516,6 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         eprintln!("  press Ctrl+C to stop");
 
         if let Some((listener, internal_token)) = bound_internal {
-            crate::server::install_workflow_hitl_resolver(&web_engine);
             web_engine.set_host_web_sock(web_sock_run.clone());
             if let Some(ref hs) = daemon_hive_for_web {
                 hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());

@@ -359,16 +359,6 @@ mod light_node_tests {
         .expect("download=1 must parse");
         assert_eq!(q3.0.download, Some(true));
 
-        let q4: Query<FleetLatestQuery> =
-            Query::try_from_uri(&"/api/fleet/latest?refresh=1".parse::<Uri>().unwrap())
-                .expect("refresh=1 must parse");
-        assert_eq!(q4.0.refresh, Some(true));
-
-        let q5: Query<FleetMatrixQuery> =
-            Query::try_from_uri(&"/api/fleet/matrix?refresh_latest=1".parse::<Uri>().unwrap())
-                .expect("refresh_latest=1 must parse");
-        assert_eq!(q5.0.refresh_latest, Some(true));
-
         let q6: Query<NodeDescribeQuery> = Query::try_from_uri(
             &"/api/hive/nodes/n1/describe?force=1"
                 .parse::<Uri>()

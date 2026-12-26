@@ -8,7 +8,6 @@ mod mesh_client;
 pub mod mesh_http;
 pub mod net;
 pub mod notifications;
-pub mod reconciler;
 pub mod registry;
 pub mod relay;
 pub mod spawner;
@@ -32,10 +31,6 @@ pub use mesh_http::{
     TopologyPeerView, TopologySnapshot, WakeSignal, build_mesh_router, is_hop_by_hop_header,
 };
 pub use notifications::{NotificationRecord, NotificationStore, NotifyPayload};
-pub use reconciler::{
-    DeploymentPlanAction, DeploymentSpec, HiveReconciler, PlanChangeKind, RestartPolicy,
-    compute_deployment_plan,
-};
 pub use relay::{
     RelayClientHandle, RelayEndpointStatus, RelayFrame, RelayHttpResponse, RelayHub, RelayPeerInfo,
     RelaySelfInfo, RelayWsClientStream, build_relay_router, run_relay_server,

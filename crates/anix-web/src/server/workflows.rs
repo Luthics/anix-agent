@@ -38,7 +38,7 @@ use axum::response::{IntoResponse, Response};
 use hive_auth::VerifiedCaller;
 use serde::Deserialize;
 use workbench_proto::{
-    ApprovalDecision, ApprovalPolicy, ApprovalSummary, PlanStep, PlanStepStatus, PromptOrigin,
+    ApprovalPolicy, ApprovalSummary, PlanStep, PlanStepStatus, PromptOrigin,
     ServerEvent, SubagentEvent,
 };
 
@@ -117,52 +117,6 @@ fn sanitize_hitl_field(raw: &str) -> String {
         .filter(|c| *c != '\r')
         .take(512)
         .collect()
-}
-
-/// Register the daemon P-256 HITL callback for `wf:<run_id>:<step_id>:<epoch>` approvals.
-/// Invoked strictly by `HitlApprovalBridge::verify_and_consume` (never by unsigned WebUI/WS callers).
-pub fn install_workflow_hitl_resolver(engine: &WorkbenchEngine) {
-    engine.set_hitl_workflow_resolver(|session_id, approval_id, decision| {
-        let Some(run_id) = session_id.strip_prefix("wf:") else {
-            return Err("not a workflow HITL session".to_owned());
-        };
-        let parts: Vec<&str> = approval_id.splitn(4, ':').collect();
-        if parts.len() != 4 || parts[0] != "wf" || parts[1] != run_id {
-            return Err(format!("malformed workflow HITL approval_id `{approval_id}`"));
-        }
-        let expected_step = parts[2];
-        let expected_epoch: u64 = parts[3]
-            .parse()
-            .map_err(|_| format!("invalid workflow HITL epoch in `{approval_id}`"))?;
-
-        let answer_val = match decision {
-            ApprovalDecision::AllowOnce => "allow",
-            ApprovalDecision::Deny { .. } => "deny",
-            _ => {
-                return Err(
-                    "workflow HITL approvals only permit AllowOnce or Deny (Edit/AllowAlways rejected)"
-                        .to_owned(),
-                );
-            }
-        };
-
-        let store = RunStore::open_default();
-        let meta = store.load_meta(run_id)?;
-        let Some(ref waiting) = meta.waiting_ask else {
-            return Err(format!("workflow `{run_id}` is no longer waiting on an ask"));
-        };
-        if waiting.step_id != expected_step || waiting.epoch != expected_epoch {
-            return Err(format!(
-                "stale workflow HITL receipt for `{approval_id}` (current={}:{})",
-                waiting.step_id, waiting.epoch
-            ));
-        }
-
-        answer_waiting_ask_checked(&store, run_id, answer_val, AnswerCallerKind::SignedHitl)?;
-        let refreshed = store.load_meta(run_id)?;
-        let _ = spawn_detached_run_process(&store, &refreshed, false);
-        Ok(())
-    });
 }
 
 #[derive(Debug, Deserialize)]

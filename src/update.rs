@@ -1,11 +1,14 @@
 //! Self-updater for `anix-agent` (Layer 3–4 unified workbench) and the underlying `anix` runtime
 //! (Layers 1–2) via GitHub Releases with mandatory SHA-256 verification and atomic binary replacement.
 
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const DEFAULT_AGENT_REPO: &str = "Luthics/anix-agent";
 const DEFAULT_ANIX_REPO: &str = "Luthics/anix";
@@ -181,13 +184,24 @@ fn post_update_service_check(prefix: &Path, target_tag: &str) {
 }
 
 pub fn detect_target() -> Result<&'static str, String> {
-    match anix_web::detect_current_target() {
-        "unknown" => Err(format!(
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok("x86_64-unknown-linux-musl")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Ok("aarch64-unknown-linux-musl")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Ok("aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Ok("x86_64-apple-darwin")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Ok("x86_64-pc-windows-msvc")
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        Ok("aarch64-pc-windows-msvc")
+    } else {
+        Err(format!(
             "unsupported platform: {}-{}",
             std::env::consts::OS,
             std::env::consts::ARCH
-        )),
-        target => Ok(target),
+        ))
     }
 }
 
@@ -195,7 +209,24 @@ fn resolve_prefix(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    anix_web::resolve_install_prefix()
+    if let Ok(env_prefix) = std::env::var("ANIX_PREFIX") {
+        let trimmed = env_prefix.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let canon = workbench_core::platform::canonicalize_display(&exe);
+        if let Some(bin_dir) = canon.parent()
+            && bin_dir.file_name().and_then(|n| n.to_str()) == Some("bin")
+            && let Some(prefix) = bin_dir.parent()
+        {
+            return Ok(prefix.to_path_buf());
+        }
+    }
+    let home = workbench_proto::discover_home_dir()
+        .ok_or_else(|| "home directory is not set".to_owned())?;
+    Ok(home.join(".local"))
 }
 
 fn resolve_config_dir() -> Result<PathBuf, String> {
@@ -279,12 +310,89 @@ fn detect_installed_anix_version(prefix: &Path) -> Option<String> {
     parse_anix_version_output(&text)
 }
 
+fn github_token() -> Option<String> {
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
-    anix_web::extract_tag_from_redirect_url(url)
+    let trimmed = url.trim().trim_end_matches('/');
+    let last = trimmed.rsplit('/').next()?;
+    if last.starts_with('v') && last.len() > 1 {
+        Some(last.to_owned())
+    } else {
+        None
+    }
 }
 
 fn resolve_latest_tag(repo: &str) -> Result<String, String> {
-    anix_web::resolve_latest_github_tag(repo, true)
+    let url = format!("https://github.com/{repo}/releases/latest");
+    // 1. Fast public redirect lookup (avoids GitHub REST API rate limits).
+    if let Ok(out) = Command::new("curl")
+        .args([
+            "-fsSIL",
+            "--max-time",
+            "12",
+            "-o",
+            workbench_core::platform::null_device(),
+            "-w",
+            "%{url_effective}",
+            &url,
+        ])
+        .output()
+        && out.status.success()
+        && let Some(tag) = extract_tag_from_redirect_url(&String::from_utf8_lossy(&out.stdout))
+    {
+        return Ok(normalize_tag(&tag));
+    }
+
+    // 2. Private repo / token fallback via GitHub REST API.
+    if let Some(tok) = github_token() {
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        if let Ok(out) = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "12",
+                "-H",
+                &format!("Authorization: Bearer {tok}"),
+                "-H",
+                "Accept: application/vnd.github+json",
+                &api_url,
+            ])
+            .output()
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+            && let Some(tag) = val.get("tag_name").and_then(Value::as_str)
+            && tag.starts_with('v')
+        {
+            return Ok(normalize_tag(tag));
+        }
+    }
+
+    // 3. Authenticated `gh` CLI fallback.
+    if let Ok(out) = Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{repo}/releases/latest"),
+            "--jq",
+            ".tag_name",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let tag_raw = String::from_utf8_lossy(&out.stdout);
+        if !tag_raw.trim().is_empty() {
+            return Ok(normalize_tag(tag_raw.trim()));
+        }
+    }
+
+    Err(format!(
+        "failed to resolve latest release tag for `{repo}` (ensure network/curl works, or log in with `gh auth login` / set GITHUB_TOKEN)"
+    ))
 }
 
 fn curl_download(url: &str, dest: &Path) -> bool {
@@ -340,7 +448,7 @@ fn download_release_assets(
     }
 
     // 3. GitHub REST API token fallback.
-    if let Some(tok) = anix_web::github_token() {
+    if let Some(tok) = github_token() {
         let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
         let out = Command::new("curl")
             .args([
@@ -395,7 +503,43 @@ fn download_release_assets(
 }
 
 pub fn parse_sha256sums(sums_text: &str, filename: &str) -> Option<String> {
-    anix_web::parse_sha256sums(sums_text, filename)
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let clean = name.trim_start_matches('*').trim_start_matches("./");
+        if clean == filename {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 pub fn verify_sha256(archive_path: &Path, sums_path: &Path) -> Result<(), String> {
@@ -407,7 +551,7 @@ pub fn verify_sha256(archive_path: &Path, sums_path: &Path) -> Result<(), String
         .map_err(|e| format!("failed to read {}: {e}", sums_path.display()))?;
     let expected = parse_sha256sums(&sums_text, filename)
         .ok_or_else(|| format!("checksum entry for `{filename}` not found in SHA256SUMS.txt"))?;
-    let actual = anix_web::compute_file_sha256(archive_path)?;
+    let actual = compute_file_sha256(archive_path)?;
 
     if actual != expected {
         return Err(format!(
@@ -418,7 +562,23 @@ pub fn verify_sha256(archive_path: &Path, sums_path: &Path) -> Result<(), String
 }
 
 fn extract_tar_gz(archive: &Path, dest_dir: &Path) -> Result<(), String> {
-    anix_web::extract_tar_gz(archive, dest_dir)
+    let out = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest_dir)
+        .output()
+        .map_err(|e| format!("failed invoking `tar`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("tar extraction failed for {}", archive.display())
+        } else {
+            format!("tar extraction failed: {detail}")
+        });
+    }
+    Ok(())
 }
 
 /// Atomically installs an executable file via a sibling temp file + `rename` so replacing

@@ -5,7 +5,6 @@ use hive_wire::{
     device::{NodeCapabilityAction, NodeDescribeSchema, ToolInvokeRequest, ToolInvokeResponse},
     egress::{EgressChatRequest, EgressChatResponse, EgressStreamChunk},
     enrollment::{EnrollPlaintext, EnrolledBundle, EnrollmentTicket},
-    hitl::{HitlApprovalChallenge, HitlDecision, HitlPairingRegistration, HitlSignedReceipt},
     relay::{RelayFrame, RelayPeerInfo, RelayTunnelPayload},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -182,44 +181,4 @@ fn egress_incremental_turns_owner_and_coalesced_deltas() {
     golden::<EgressStreamChunk>(
         r#"{"session_id":"s","owner_node":"a","delta":"","done":true,"error":"cancelled"}"#,
     );
-}
-
-#[test]
-fn hitl_v1_closed_decision_set_and_transcript_vector() {
-    let nonce = [0x31; 32];
-    let digest = [0x32; 32];
-    let challenge = schema::<HitlApprovalChallenge>(json!({
-        "cluster_fp":"c","host_node_id":"雪","approval_id":"a\u{0}b",
-        "raw_payload":"echo","challenge_nonce":nonce,"raw_payload_sha256":digest,
-        "expires_at":0x01020304
-    }));
-    let expected = b"anix-hitl-v1\0\0\0\0\0\0\0\0\x01c\0\0\0\0\0\0\0\x03\xe9\x9b\xaa\0\0\0\0\0\0\0\x03a\0b1111111111111111111111111111111122222222222222222222222222222222\x01\0\0\0\0\x01\x02\x03\x04";
-    assert_eq!(
-        challenge.signing_transcript(HitlDecision::AllowOnce),
-        expected
-    );
-    let mut deny = *expected;
-    deny[expected.len() - 9] = 0;
-    assert_eq!(challenge.signing_transcript(HitlDecision::Deny), deny);
-    golden::<HitlPairingRegistration>(r#"{"public_key_sec1":[4,1,2]}"#);
-    for decision in ["allow_once", "deny"] {
-        let mut receipt = json!({"approval_id":"a","challenge_nonce":nonce,"raw_payload_sha256":digest,
-            "decision":decision,"signer_key_id":digest,"signature_der":[48,2]});
-        schema::<HitlSignedReceipt>(receipt.clone());
-        receipt["always"] = json!(true);
-        assert!(serde_json::from_value::<HitlSignedReceipt>(receipt).is_err());
-    }
-    for invalid in [
-        "allow",
-        "*",
-        "allow_always_session",
-        "allow_always_persistent",
-        "edit",
-        "abort",
-    ] {
-        assert!(serde_json::from_value::<HitlDecision>(json!(invalid)).is_err());
-    }
-    let mut malformed = to_value(&challenge).expect("json");
-    malformed["challenge_nonce"] = json!([0, 1]);
-    assert!(serde_json::from_value::<HitlApprovalChallenge>(malformed).is_err());
 }

@@ -139,9 +139,6 @@ impl Action {
             || clean.starts_with("api/config/")
             || clean == "api/acp/install"
             || (clean.starts_with("api/locales/") && !method.eq_ignore_ascii_case("GET"))
-            || clean == "api/fleet/upgrade"
-            || clean.starts_with("api/fleet/upgrade/")
-            || clean == "api/fleet/push-upgrade"
         {
             return Self::ConfigAdmin;
         }
@@ -584,20 +581,8 @@ mod tests {
             Action::ConfigAdmin
         );
         assert_eq!(
-            Action::for_workbench_http("POST", "/api/fleet/upgrade/chunk"),
+            Action::for_workbench_http("POST", "/api/acp/install"),
             Action::ConfigAdmin
-        );
-        assert_eq!(
-            Action::for_workbench_http("POST", "api/fleet/upgrade/apply"),
-            Action::ConfigAdmin
-        );
-        assert_eq!(
-            Action::for_workbench_http("POST", "/api/fleet/push-upgrade"),
-            Action::ConfigAdmin
-        );
-        assert_eq!(
-            Action::for_workbench_http("GET", "/api/fleet/info"),
-            Action::WorkbenchRead
         );
         let engine = AclEngine::new(vec![AclRule {
             src: vec!["*".into()],
@@ -729,13 +714,13 @@ mod tests {
             Action::for_workbench_http("POST", "api/auth/approve"),
             Action::InternalAdmin
         );
-        // Node config & fleet upgrades require ConfigAdmin / Admin.
+        // Node config & ACP installs require ConfigAdmin / Admin.
         assert_eq!(
             Action::for_workbench_http("POST", "api/config/providers"),
             Action::ConfigAdmin
         );
         assert_eq!(
-            Action::for_workbench_http("POST", "api/fleet/upgrade/apply"),
+            Action::for_workbench_http("POST", "api/acp/install"),
             Action::ConfigAdmin
         );
         // Read-only session/file queries map to WorkbenchRead; mutations map to WorkbenchWrite.

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::maildir::MultiDirWatcher;
 use crate::{
     HiveRouter, HiveStackConfig, LogicalTarget, MaildirEnvelope, MaildirHeaders, RouterConfig,
-    RoutingMeta, TopologySnapshot, compute_deployment_plan, install_shutdown_handler, maildir,
+    RoutingMeta, TopologySnapshot, install_shutdown_handler, maildir,
     mesh_http, net, registry, resolve_default_config_path, run_relay_server_with_options,
     starter_config_toml,
     user_config_path,
@@ -278,16 +278,7 @@ pub enum HiveDeployAction {
         #[arg(long)]
         force: bool,
     },
-    /// Terraform-style dry-run diff comparing `hive.toml` `[[deployment]]` specs against live peers.
-    Plan {
-        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
-        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
-        config: Option<PathBuf>,
-        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
-        #[arg(long, env = "ANIX_AGENT_SOCKET")]
-        socket: Option<PathBuf>,
-    },
-    /// Apply `hive.toml` immediately to the running `anix-agent daemon` (reconciles deployments).
+    /// Reload `hive.toml` network, label, and ACL settings into the running `anix-agent daemon`.
     Apply {
         /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
@@ -613,7 +604,6 @@ pub fn run(command: HiveCommand) -> ExitCode {
                 println!("wrote starter config to {}", path.display());
                 ExitCode::SUCCESS
             }
-            HiveDeployAction::Plan { config, socket } => run_plan(config, socket),
             HiveDeployAction::Apply { config, socket } => run_apply(config, socket),
             HiveDeployAction::Register {
                 id,
@@ -2562,37 +2552,6 @@ fn run_dlq(action: DlqAction, socket: Option<PathBuf>) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
-}
-
-fn run_plan(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
-    let cfg_path = config.unwrap_or_else(resolve_default_config_path);
-    let cfg = match HiveStackConfig::load(&cfg_path) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("anix-agent hive plan: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let live_peers = match fetch_live_topology(socket) {
-        Ok(topo) => topo.peers,
-        Err(err) => {
-            eprintln!("  note: daemon offline ({err}); planning against empty live state");
-            Vec::new()
-        }
-    };
-    let actions = compute_deployment_plan(&cfg.deployments, &live_peers);
-    if actions.is_empty() {
-        println!(
-            "◈ hive plan ({}): no `[[deployment]]` entries declared",
-            cfg_path.display()
-        );
-        return ExitCode::SUCCESS;
-    }
-    println!("◈ hive plan ({})", cfg_path.display());
-    for act in &actions {
-        println!("  {} {:<20} {}", act.kind.symbol(), act.name, act.detail);
-    }
-    ExitCode::SUCCESS
 }
 
 fn run_apply(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
