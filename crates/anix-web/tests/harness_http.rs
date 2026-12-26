@@ -189,6 +189,7 @@ fn materialize_route(pattern: &str) -> String {
         .replace("{*rest}", "api/sessions")
         .replace("{id}", "test-id")
         .replace("{timer_id}", "ev_test")
+        .replace("{req_id}", "req_test")
         .replace("{item_id}", "1")
         .replace("{step_id}", "s1#1")
         .replace("{name}", "main")
@@ -338,6 +339,10 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/bots/{id}/timers", Method::GET, true),
     ("/api/bots/{id}/timers/{timer_id}", Method::DELETE, true),
     ("/api/bots/{id}/outbox", Method::POST, false),
+    ("/api/bot-requests", Method::GET, true),
+    ("/api/bots/{id}/requests", Method::GET, true),
+    ("/api/bots/{id}/requests", Method::POST, false),
+    ("/api/bots/{id}/requests/{req_id}/respond", Method::POST, false),
     ("/api/triggers", Method::GET, true),
     ("/api/triggers/toggle", Method::POST, false),
     ("/api/triggers/{name}", Method::PUT, false),
@@ -3566,6 +3571,162 @@ async fn bots_and_unified_triggers_http_lifecycle() {
             .unwrap();
     assert_eq!(outbox_json["notification"]["level"], "interrupt");
     assert_eq!(outbox_json["notification"]["bot_id"], "ops-watch");
+
+    // 6b. Async Non-Blocking BotRequest (`ask` dedup + `propose` human_only guard + CAS idempotency + wakeup).
+    let ask_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/ops-watch/requests")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "ask",
+                        "title": "Select region",
+                        "prompt": "Deploy canary to which region?",
+                        "choices": ["us-east", "ap-tokyo"],
+                        "dedup_key": "canary-region"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask_resp.status(), StatusCode::CREATED);
+    let ask_json: Value =
+        serde_json::from_slice(&ask_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ask_json["status"], "sent_to_user");
+    assert_eq!(ask_json["mode"], "async");
+    let ask_id = ask_json["request_id"].as_str().unwrap().to_owned();
+
+    // Dedup returns 200 OK with same request_id.
+    let ask_dup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/ops-watch/requests")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "ask",
+                        "title": "Select region",
+                        "dedup_key": "canary-region"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask_dup.status(), StatusCode::OK);
+    let ask_dup_json: Value =
+        serde_json::from_slice(&ask_dup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ask_dup_json["deduplicated"], true);
+    assert_eq!(ask_dup_json["request_id"], ask_id);
+
+    // Propose a command; agent caller MUST be blocked (`403`), human approve runs once & wakes bot, second call returns `409 Conflict`.
+    let prop_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/ops-watch/requests")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "propose",
+                        "title": "Run canary check",
+                        "prompt": "Confirm running echo",
+                        "cmd": "echo propose-ok"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop_json: Value =
+        serde_json::from_slice(&prop_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let prop_id = prop_json["request_id"].as_str().unwrap().to_owned();
+
+    // Global `/api/bot-requests` lists both pending requests.
+    let all_reqs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/bot-requests")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_reqs.status(), StatusCode::OK);
+    let all_reqs_json: Value =
+        serde_json::from_slice(&all_reqs.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(all_reqs_json["requests"].as_array().unwrap().len(), 2);
+
+    // Agent caller attempting self-approval is rejected with 403 Forbidden.
+    let agent_self = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/bots/ops-watch/requests/{prop_id}/respond"))
+                .header("x-anix-agent-caller", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"decision":"approve"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_self.status(), StatusCode::FORBIDDEN);
+
+    // Human approves -> executes `echo propose-ok`, returns exit_code=0, wakes bot.
+    let approve_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/bots/ops-watch/requests/{prop_id}/respond"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"decision":"approve"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    let approve_json: Value =
+        serde_json::from_slice(&approve_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(approve_json["request"]["status"], "resolved");
+    assert_eq!(approve_json["request"]["resolution"]["exit_code"], 0);
+    assert!(
+        approve_json["request"]["resolution"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("propose-ok")
+    );
+    assert_eq!(approve_json["woken"], true);
+
+    // Duplicate click returns 409 Conflict (CAS idempotency).
+    let dup_approve = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/bots/ops-watch/requests/{prop_id}/respond"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"decision":"approve"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_approve.status(), StatusCode::CONFLICT);
 
     // 7. Delete Bot cleans up attached triggers automatically.
     let del_resp = app

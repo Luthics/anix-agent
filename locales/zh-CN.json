@@ -810,6 +810,7 @@
     "notify.level_interrupt": "强提醒",
     "notify.level_ambient": "普通",
     "notify.level_digest": "摘要",
+    "notify.open_request": "前往处理",
 
     "bots.title": "常驻 Bot",
     "bots.subtitle": "声明式按需冷唤醒智能体，复用 Anix 会话、统一触发总线与持久记忆。",
@@ -822,6 +823,7 @@
     "bots.state_disabled": "已停用",
     "bots.meta_triggers": "{count} 个触发器",
     "bots.meta_timers": "{count} 个定时",
+    "bots.meta_requests": "{count} 条待确认",
     "bots.meta_inbox": "{count} 条待处理",
     "bots.last_wake": "上次唤醒 {time}",
     "bots.open_session": "打开会话",
@@ -839,6 +841,7 @@
     "bots.wake_btn": "立即唤醒",
     "bots.schedule_btn": "定时唤醒",
     "bots.tab_overview": "概览与 A2A",
+    "bots.tab_requests": "待办请求",
     "bots.tab_triggers": "触发器",
     "bots.tab_timers": "自定时",
     "bots.tab_memory": "记忆",
@@ -881,6 +884,15 @@
     "bots.toast_memory_saved": "已保存 MEMORY.md",
     "bots.toast_trigger_saved": "已保存触发器「{name}」",
     "bots.toast_card_copied": "已复制 A2A AgentCard JSON",
-    "bots.toast_secret_copied": "已复制 Webhook 密钥"
+    "bots.toast_secret_copied": "已复制 Webhook 密钥",
+    "bots.req_kind_ask": "异步提问",
+    "bots.req_kind_propose": "人工确认",
+    "bots.req_answer_ph": "输入回复内容…",
+    "bots.req_note_ph": "可选备注或拒绝理由…",
+    "bots.req_approve": "批准并执行",
+    "bots.req_reject": "拒绝",
+    "bots.req_send_answer": "发送回复",
+    "bots.no_requests": "暂无异步人工请求记录。",
+    "bots.toast_request_resolved": "已提交决策并唤醒 Bot"
   }
 }

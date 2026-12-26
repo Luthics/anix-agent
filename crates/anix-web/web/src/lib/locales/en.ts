@@ -853,6 +853,7 @@ export const EN_MESSAGES = {
   'notify.level_interrupt': 'Interrupt',
   'notify.level_ambient': 'Ambient',
   'notify.level_digest': 'Digest',
+  'notify.open_request': 'Open Request',
 
   // Always-On Bots view
   'bots.title': 'Always-On Bots',
@@ -866,6 +867,7 @@ export const EN_MESSAGES = {
   'bots.state_disabled': 'Disabled',
   'bots.meta_triggers': '{count} trigger(s)',
   'bots.meta_timers': '{count} timer(s)',
+  'bots.meta_requests': '{count} waiting',
   'bots.meta_inbox': '{count} queued',
   'bots.last_wake': 'Last wake {time}',
   'bots.open_session': 'Open Session',
@@ -883,6 +885,7 @@ export const EN_MESSAGES = {
   'bots.wake_btn': 'Wake Now',
   'bots.schedule_btn': 'Schedule',
   'bots.tab_overview': 'Overview & A2A',
+  'bots.tab_requests': 'Requests',
   'bots.tab_triggers': 'Triggers',
   'bots.tab_timers': 'Timers',
   'bots.tab_memory': 'Memory',
@@ -926,6 +929,15 @@ export const EN_MESSAGES = {
   'bots.toast_trigger_saved': 'Saved trigger "{name}"',
   'bots.toast_card_copied': 'Copied A2A AgentCard JSON',
   'bots.toast_secret_copied': 'Copied webhook secret',
+  'bots.req_kind_ask': 'Question',
+  'bots.req_kind_propose': 'Human Confirm',
+  'bots.req_answer_ph': 'Type your reply…',
+  'bots.req_note_ph': 'Optional note or reason…',
+  'bots.req_approve': 'Approve & Run',
+  'bots.req_reject': 'Reject',
+  'bots.req_send_answer': 'Send Reply',
+  'bots.no_requests': 'No async human requests yet.',
+  'bots.toast_request_resolved': 'Decision sent back to bot',
 } as const;
 
 export type MsgKey = keyof typeof EN_MESSAGES;

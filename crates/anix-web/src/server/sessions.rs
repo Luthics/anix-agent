@@ -543,6 +543,7 @@ pub(super) async fn api_send_session_message(
                 severity: "info".to_owned(),
                 level: "ambient".to_owned(),
                 bot_id: None,
+                request_id: None,
             };
             let rec = anix_hive::notifications::NotificationRecord::from_caller(
                 &hive_auth::VerifiedCaller::LocalAdmin,

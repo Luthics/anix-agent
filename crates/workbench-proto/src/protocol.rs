@@ -1031,6 +1031,10 @@ pub struct HostInfo {
     pub acp_models: BTreeMap<String, Vec<ModelOptionInfo>>,
     #[serde(default)]
     pub custom_commands: Vec<CustomSlashCommandDto>,
+    /// Optional host-level default pinned sidebar nav IDs (`None` = built-in smart default;
+    /// `Some([...])` pins only listed IDs by default and folds remaining core/plugin views into "More").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_pinned_nav: Option<Vec<String>>,
 }
 
 /// Request payload for `POST /api/sessions` (create a new native or ACP session).

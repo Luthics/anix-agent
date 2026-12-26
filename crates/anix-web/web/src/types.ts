@@ -465,6 +465,7 @@ export interface HostInfo {
   configured_providers: string[];
   acp_models?: Record<string, ModelOptionInfo[]>;
   custom_commands?: CustomSlashCommandDto[];
+  default_pinned_nav?: string[] | null;
 }
 
 export interface CreateSessionRequest {
@@ -1623,12 +1624,53 @@ export interface UnifiedTriggerDto {
   max_policy?: string | null;
 }
 
+export type BotRequestKind = 'ask' | 'propose';
+
+export type BotRequestStatus =
+  | 'pending'
+  | 'executing'
+  | 'resolved'
+  | 'rejected'
+  | 'expired'
+  | 'cancelled';
+
+export interface BotRequestActionDto {
+  cmd: string;
+  cwd?: string | null;
+}
+
+export interface BotRequestResolutionDto {
+  decision: string;
+  answer?: string | null;
+  resolved_by: string;
+  resolved_at_unix: number;
+  exit_code?: number | null;
+  output?: string | null;
+}
+
+export interface BotRequestDto {
+  id: string;
+  bot_id: string;
+  kind: BotRequestKind;
+  status: BotRequestStatus;
+  human_only: boolean;
+  title: string;
+  prompt: string;
+  choices?: string[];
+  action?: BotRequestActionDto | null;
+  created_at_unix: number;
+  expires_at_unix?: number | null;
+  dedup_key?: string | null;
+  resolution?: BotRequestResolutionDto | null;
+}
+
 export interface BotListItemDto {
   bot: BotSpecDto;
   state: BotRuntimeState;
   worker_alive: boolean;
   busy: boolean;
   pending_inbox: number;
+  pending_requests?: number;
   scheduled_timers: number;
   trigger_count: number;
   memory_bytes: number;
@@ -1637,6 +1679,7 @@ export interface BotListItemDto {
 export interface BotDetailDto extends BotListItemDto {
   memory: string;
   timers: BotEnvelopeDto[];
+  requests?: BotRequestDto[];
   triggers: UnifiedTriggerDto[];
   agent_card: Record<string, unknown>;
 }

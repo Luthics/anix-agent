@@ -16,6 +16,27 @@ use crate::session::ensure_dir_0700;
 use crate::statusbar_presets::{DEFAULT_STATUS_BAR, resolve_preset};
 use workbench_proto::ApprovalPolicy;
 
+/// Optional host-level environment variable overriding default pinned sidebar nav items
+/// (comma-separated nav IDs such as `plugin:eidren:im,plugin:eidren:tickets`, or `none` / empty
+/// to fold all core views into "More" by default while keeping them accessible anytime).
+pub const ENV_WEB_DEFAULT_PINNED_NAV: &str = "ANIX_WEB_DEFAULT_PINNED_NAV";
+
+/// Parse a comma-separated list of sidebar nav IDs (`none` or empty string yields an empty list).
+pub fn parse_default_pinned_nav_csv(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if !item.is_empty() && !out.iter().any(|existing| existing == item) {
+            out.push(item.to_owned());
+        }
+    }
+    out
+}
+
 /// Behavior after an inline `! <cmd>` direct shell command completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,6 +114,21 @@ pub struct AgentConfig {
     pub worktree_cleanup_hours: u32,
     /// DIY status bar template rendered dynamically with `{var}` placeholders (see `/statusbar vars`).
     pub status_bar: String,
+    /// Optional host-level default pinned WebUI sidebar nav IDs (unlisted views remain available
+    /// under "More", Command Palette, and direct URLs; user browser customization still overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_pinned_nav: Option<Vec<String>>,
+}
+
+impl AgentConfig {
+    /// Resolve effective host default pinned nav IDs (`$ANIX_WEB_DEFAULT_PINNED_NAV` overrides
+    /// `config.json`'s `default_pinned_nav`; `None` preserves Anix built-in smart defaults).
+    pub fn resolve_default_pinned_nav(&self) -> Option<Vec<String>> {
+        if let Ok(raw) = std::env::var(ENV_WEB_DEFAULT_PINNED_NAV) {
+            return Some(parse_default_pinned_nav_csv(&raw));
+        }
+        self.default_pinned_nav.clone()
+    }
 }
 
 /// Machine-maintained incidental Layer 3 state stored at `$XDG_STATE_HOME/anix-agent/state.json`.
@@ -123,6 +159,7 @@ impl Default for AgentConfig {
             retention_days: 30,
             worktree_cleanup_hours: 24,
             status_bar: DEFAULT_STATUS_BAR.to_owned(),
+            default_pinned_nav: None,
         }
     }
 }

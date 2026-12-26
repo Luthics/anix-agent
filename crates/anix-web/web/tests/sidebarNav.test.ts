@@ -237,5 +237,31 @@ describe('sidebarNav unified registry & customization', () => {
       pluginId: 'eidren',
       menuId: 'im',
     });
+
+    // Host-level default_pinned_nav folds unlisted core views cleanly into More while keeping them openable.
+    const hostOverride = ['plugin:eidren:im', 'plugin:eidren:tickets', 'plugin:eidren:materials'];
+    const hostedResolved = resolveSidebarNav([eidren, mkPlugin('board')], null, hostOverride);
+    expect(hostedResolved.isCustomized).toBe(false);
+    expect(hostedResolved.pinned.map((i) => i.id)).toEqual(hostOverride);
+    expect(hostedResolved.overflow.map((i) => i.id)).toEqual([
+      'core:bots',
+      'core:hive',
+      'core:tasks',
+      'core:workflows',
+      'core:usage',
+      'plugin:board',
+    ]);
+    expect(resolveCtrlDigitTarget([eidren], null, 2, hostOverride)).toMatchObject({
+      id: 'plugin:eidren:im',
+    });
+
+    // User toggling a pin materializes from hostOverride and keeps user's choice.
+    const userPinned = togglePinSidebarNav([eidren], null, 'core:bots', hostOverride);
+    expect(userPinned).toEqual([...hostOverride, 'core:bots']);
+
+    // Empty host default folds everything into More by default.
+    const emptyHost = resolveSidebarNav([eidren], null, []);
+    expect(emptyHost.pinned).toEqual([]);
+    expect(emptyHost.overflow.map((i) => i.id)).toContain('core:bots');
   });
 });

@@ -66,6 +66,16 @@ pub struct WebCliArgs {
     /// Internal service-launcher mode: load runtime options from `<state_dir>/web-service.json`.
     #[arg(long = "service", hide = true)]
     pub service: bool,
+
+    /// Override default pinned WebUI sidebar nav IDs (comma-separated, e.g. `plugin:eidren:im,core:workflows`, or `none`).
+    /// Unlisted core views stay accessible inside "More", Command Palette, and direct URLs.
+    #[arg(
+        long = "default-pinned-nav",
+        env = "ANIX_WEB_DEFAULT_PINNED_NAV",
+        value_name = "IDS",
+        global = true
+    )]
+    pub default_pinned_nav: Option<String>,
 }
 
 /// Lifecycle subcommands for `anix-agent web`.
@@ -138,6 +148,15 @@ pub struct DaemonCliArgs {
     #[arg(long = "service", hide = true)]
     pub service: bool,
 
+    /// Override default pinned WebUI sidebar nav IDs (comma-separated, or `none` to fold all into "More").
+    #[arg(
+        long = "default-pinned-nav",
+        env = "ANIX_WEB_DEFAULT_PINNED_NAV",
+        value_name = "IDS",
+        global = true
+    )]
+    pub default_pinned_nav: Option<String>,
+
     /// Explicit `config.toml` forwarded to `anix --config`.
     #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
@@ -186,6 +205,12 @@ pub enum DaemonAction {
 }
 
 pub fn run(args: WebCliArgs) -> ExitCode {
+    if let Some(ref pinned) = args.default_pinned_nav {
+        // SAFETY: invoked at single-threaded CLI entrypoint before spawning worker threads.
+        unsafe {
+            std::env::set_var(workbench_core::config::ENV_WEB_DEFAULT_PINNED_NAV, pinned);
+        }
+    }
     if let Some(ref action) = args.action {
         return run_web_action(action, &args);
     }
@@ -2149,11 +2174,15 @@ async fn run_web_proxy(
     let listener = tokio::net::TcpListener::bind(spec.bind).await?;
     let local_addr = listener.local_addr()?;
 
+    let default_pinned_nav = std::env::var(workbench_core::config::ENV_WEB_DEFAULT_PINNED_NAV)
+        .ok()
+        .map(|raw| workbench_core::config::parse_default_pinned_nav_csv(&raw));
     let app = build_proxy_router(ProxyState {
         web_sock: web_sock.to_path_buf(),
         auth_required,
         web_auth,
         dev_ui_dir: spec.dev_ui.clone(),
+        default_pinned_nav,
     });
 
     print_web_banner(local_addr, auth_required, host_sock, spec.dev_ui.as_deref());
@@ -2388,6 +2417,12 @@ async fn shutdown_signal() {
 /// Run a headless host daemon: owns every worker and serves both the local TUI attach socket
 /// (`host.sock`) and the companion internal HTTP/WS socket (`host.web.sock`) for `anix-agent web`.
 pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
+    if let Some(ref pinned) = args.default_pinned_nav {
+        // SAFETY: invoked at single-threaded CLI entrypoint before starting engine threads.
+        unsafe {
+            std::env::set_var(workbench_core::config::ENV_WEB_DEFAULT_PINNED_NAV, pinned);
+        }
+    }
     let path = args
         .socket
         .clone()

@@ -570,6 +570,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}/timers", get(api_list_bot_timers))
         .route("/api/bots/{id}/timers/{timer_id}", delete(api_cancel_bot_timer))
         .route("/api/bots/{id}/outbox", post(api_bot_outbox))
+        .route("/api/bot-requests", get(api_list_all_bot_requests))
+        .route(
+            "/api/bots/{id}/requests",
+            get(api_list_bot_requests).post(api_create_bot_request),
+        )
+        .route(
+            "/api/bots/{id}/requests/{req_id}/respond",
+            post(api_respond_bot_request),
+        )
         .route("/api/triggers", get(api_list_triggers))
         .route("/api/triggers/toggle", post(api_toggle_trigger))
         .route("/api/triggers/{name}", put(api_put_trigger).delete(api_delete_trigger))

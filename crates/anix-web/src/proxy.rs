@@ -37,6 +37,8 @@ pub struct ProxyState {
     pub auth_required: bool,
     pub web_auth: Arc<WebAuthManager>,
     pub dev_ui_dir: Option<PathBuf>,
+    /// Optional host-level override for default pinned sidebar nav IDs (merged into `/api/host`).
+    pub default_pinned_nav: Option<Vec<String>>,
 }
 
 /// Bind an internal HTTP/WS listener for attached `anix-agent web` proxies.
@@ -426,6 +428,8 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
         return (StatusCode::BAD_REQUEST, "invalid request uri").into_response();
     };
 
+    let is_host_override =
+        state.default_pinned_nav.is_some() && parts.uri.path() == "/api/host";
     let mut out_req = hyper::Request::builder()
         .method(parts.method)
         .uri(upstream_uri);
@@ -433,6 +437,9 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
     if let Some(hdrs) = out_req.headers_mut() {
         for (name, val) in &parts.headers {
             let lower = name.as_str().to_ascii_lowercase();
+            if is_host_override && name == header::ACCEPT_ENCODING {
+                continue;
+            }
             if !is_hop_by_hop(name)
                 && name != header::HOST
                 && name != header::AUTHORIZATION
@@ -476,6 +483,28 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
 
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
     resp_parts.headers.retain(|name, _| !is_hop_by_hop(name));
+    if is_host_override
+        && resp_parts.status.is_success()
+        && let Some(ref pinned) = state.default_pinned_nav
+    {
+        if let Ok(bytes) = axum::body::to_bytes(Body::new(resp_body), 2 * 1024 * 1024).await {
+            if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(obj) = json.as_object_mut()
+            {
+                obj.insert(
+                    "default_pinned_nav".to_owned(),
+                    serde_json::json!(pinned),
+                );
+                if let Ok(patched) = serde_json::to_vec(&json) {
+                    resp_parts.headers.remove(header::CONTENT_LENGTH);
+                    resp_parts.headers.remove(header::CONTENT_ENCODING);
+                    return Response::from_parts(resp_parts, Body::from(patched));
+                }
+            }
+            return Response::from_parts(resp_parts, Body::from(bytes));
+        }
+        return (StatusCode::BAD_GATEWAY, "failed reading host response").into_response();
+    }
     Response::from_parts(resp_parts, Body::new(resp_body))
 }
 
@@ -529,6 +558,7 @@ mod tests {
             auth_required: false,
             web_auth: Arc::new(WebAuthManager::open(None)),
             dev_ui_dir: None,
+            default_pinned_nav: None,
         });
         let proxy_task = tokio::spawn(async move {
             let _ = axum::serve(proxy_listener, proxy_app).await;
@@ -664,6 +694,7 @@ mod tests {
             auth_required: true,
             web_auth: proxy_auth,
             dev_ui_dir: None,
+            default_pinned_nav: None,
         });
         let proxy_task = tokio::spawn(async move {
             let _ = axum::serve(proxy_listener, proxy_app).await;

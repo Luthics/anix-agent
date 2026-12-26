@@ -55,6 +55,7 @@ fn build_canonical_wire_fixture() -> Value {
             description: "Review git diff".to_owned(),
             source: "skill".to_owned(),
         }],
+        default_pinned_nav: None,
     };
 
     let sessions = vec![

@@ -30,6 +30,7 @@ interface NotificationInboxModalProps {
   onAck: (id: string) => void;
   onDelete: (id: string) => void;
   onHandToAgent: (rec: NotificationRecordDto) => void;
+  onOpenBot?: (botId: string) => void;
 }
 
 function formatTime(ms: number): string {
@@ -49,6 +50,7 @@ export function NotificationInboxModal({
   onAck,
   onDelete,
   onHandToAgent,
+  onOpenBot,
 }: NotificationInboxModalProps) {
   const { t } = useI18n();
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
@@ -296,7 +298,21 @@ export function NotificationInboxModal({
                     </pre>
                   )}
 
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' }}>
+                    {rec.bot_id && rec.request_id && onOpenBot && (
+                      <button
+                        type="button"
+                        className="anix-btn primary"
+                        onClick={() => {
+                          onOpenBot(rec.bot_id!);
+                          onClose();
+                        }}
+                        style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      >
+                        <Bot size={12} />
+                        {t('notify.open_request')}
+                      </button>
+                    )}
                     {!rec.read && (
                       <button
                         type="button"

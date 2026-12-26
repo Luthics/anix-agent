@@ -1801,6 +1801,7 @@ impl WorkbenchEngine {
             acp_available,
             open_sessions,
             active_session_id,
+            default_pinned_nav,
         ) = {
             let guard = self.lock_inner();
             let acp_models = guard
@@ -1850,6 +1851,7 @@ impl WorkbenchEngine {
                     .map(str::to_owned)
                     .collect(),
                 guard.host.active_session_id().to_owned(),
+                guard.host.agent_config.resolve_default_pinned_nav(),
             )
         };
         let (git_branch, git_dirty) = detect_git_status(&cwd);
@@ -1878,6 +1880,7 @@ impl WorkbenchEngine {
             configured_providers,
             acp_models,
             custom_commands,
+            default_pinned_nav,
         }
     }
 

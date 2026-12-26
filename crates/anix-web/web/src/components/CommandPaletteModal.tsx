@@ -58,6 +58,7 @@ interface CommandPaletteModalProps {
   activeView: 'chat' | 'bots' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
   installedPlugins?: InstalledPluginDto[];
   sidebarPinnedNavIds?: string[] | null;
+  hostDefaultPinnedNav?: string[] | null;
   onSelectPlugin?: (pluginId: string, menuId?: string | null) => void;
   activeNodeId: string | null;
   activeSessionId: string | null;
@@ -154,6 +155,7 @@ export function CommandPaletteModal({
   activeView,
   installedPlugins = [],
   sidebarPinnedNavIds = null,
+  hostDefaultPinnedNav = null,
   onSelectPlugin,
   activeNodeId,
   activeSessionId,
@@ -509,7 +511,7 @@ export function CommandPaletteModal({
             activeView === 'bots'
               ? 'Ctrl+1'
               : formatCtrlDigitShortcut(
-                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:bots'),
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:bots', hostDefaultPinnedNav),
                 ),
           icon: activeView === 'bots' ? <MessageSquare size={15} /> : <Bot size={15} />,
           searchText: 'bots always on autonomous daemon schedule cron webhook a2a agent card memory',
@@ -523,7 +525,7 @@ export function CommandPaletteModal({
             activeView === 'hive'
               ? 'Ctrl+1'
               : formatCtrlDigitShortcut(
-                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:hive'),
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:hive', hostDefaultPinnedNav),
                 ),
           icon: activeView === 'hive' ? <MessageSquare size={15} /> : <Network size={15} />,
           searchText: 'hive topology canvas mesh map chat view switch',
@@ -538,7 +540,7 @@ export function CommandPaletteModal({
             activeView === 'workflows'
               ? 'Ctrl+1'
               : formatCtrlDigitShortcut(
-                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:workflows'),
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:workflows', hostDefaultPinnedNav),
                 ),
           icon: activeView === 'workflows' ? <MessageSquare size={15} /> : <Workflow size={15} />,
           searchText: 'workflow pipeline cron webhook trigger durable approval gate step',
@@ -553,7 +555,7 @@ export function CommandPaletteModal({
             activeView === 'tasks'
               ? 'Ctrl+1'
               : formatCtrlDigitShortcut(
-                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:tasks'),
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:tasks', hostDefaultPinnedNav),
                 ),
           icon: activeView === 'tasks' ? <MessageSquare size={15} /> : <Activity size={15} />,
           searchText: 'tasks background process pid kill stalled subprocess subagent runtime cluster',
@@ -569,7 +571,7 @@ export function CommandPaletteModal({
               item.description ||
               (item.menu ? item.plugin.name : t('cmdk.act_plugin_sub', { id: item.pluginId })),
             shortcut: formatCtrlDigitShortcut(
-              getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, item.id),
+              getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, item.id, hostDefaultPinnedNav),
             ),
             icon: renderPluginIcon(item.icon, 15),
             searchText: `plugin ${item.pluginId} ${item.menuId ?? ''} ${item.label} ${item.plugin.name} ${item.description} ${item.plugin.namespaces.join(' ')}`,
@@ -583,7 +585,7 @@ export function CommandPaletteModal({
             activeView === 'usage'
               ? 'Ctrl+1'
               : formatCtrlDigitShortcut(
-                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:usage'),
+                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:usage', hostDefaultPinnedNav),
                 ),
           icon: activeView === 'usage' ? <MessageSquare size={15} /> : <BarChart3 size={15} />,
           searchText: 'token usage analytics cost stats heatmap dashboard spend cluster hive',

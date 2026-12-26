@@ -255,9 +255,10 @@ export function Sidebar({
   const scopeMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const hostDefaultPinnedNav = host?.default_pinned_nav ?? null;
   const resolvedNav = useMemo(
-    () => resolveSidebarNav(installedPlugins, displayPrefs.sidebarPinnedNavIds),
-    [installedPlugins, displayPrefs.sidebarPinnedNavIds],
+    () => resolveSidebarNav(installedPlugins, displayPrefs.sidebarPinnedNavIds, hostDefaultPinnedNav),
+    [installedPlugins, displayPrefs.sidebarPinnedNavIds, hostDefaultPinnedNav],
   );
 
   const describeNavItem = (item: SidebarNavItem, iconSize: number) => {
@@ -371,7 +372,7 @@ export function Sidebar({
   const handleTogglePinNav = (id: string) => {
     if (!onChangeSidebarPinnedNavIds) return;
     onChangeSidebarPinnedNavIds(
-      togglePinSidebarNav(installedPlugins, displayPrefs.sidebarPinnedNavIds, id),
+      togglePinSidebarNav(installedPlugins, displayPrefs.sidebarPinnedNavIds, id, hostDefaultPinnedNav),
     );
   };
 
@@ -384,6 +385,7 @@ export function Sidebar({
         draggingNavId,
         targetId,
         position,
+        hostDefaultPinnedNav,
       ),
     );
     setDraggingNavId(null);

@@ -18,8 +18,8 @@ use anix_workflow::config::{
 use anix_workflow::spec::resolve_workflow_target;
 use clap::{Args, Subcommand};
 use workbench_core::bots::{
-    BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotSessionMode, BotSpec, BotStore,
-    validate_bot_id,
+    BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotRequest, BotRequestAction,
+    BotRequestKind, BotSessionMode, BotSpec, BotStore, validate_bot_id,
 };
 use workbench_proto::{
     ApprovalPolicy, default_host_socket_path, host_web_socket_path, local_http_ipc_json,
@@ -140,6 +140,66 @@ pub enum BotAction {
         #[arg(long)]
         severity: Option<String>,
         message: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a non-blocking asynchronous question to the human (returns immediately without blocking sleep).
+    Ask {
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Optional quick-pick answer choices (repeatable: `--choice A --choice B`).
+        #[arg(long = "choice")]
+        choices: Vec<String>,
+        /// Optional auto-expiry duration (e.g. `30m`, `6h`, `1d`).
+        #[arg(long)]
+        timeout: Option<String>,
+        #[arg(long = "dedup-key")]
+        dedup_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Propose a human-only action asynchronously (returns immediately; executed once approved).
+    Propose {
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Optional shell command executed idempotently by the daemon upon human approval.
+        #[arg(long)]
+        cmd: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        timeout: Option<String>,
+        #[arg(long = "dedup-key")]
+        dedup_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List asynchronous human requests for a bot (defaults to pending only).
+    Requests {
+        id: String,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a pending asynchronous request (local human admin only; wakes the bot with the decision).
+    Respond {
+        id: String,
+        req_id: String,
+        #[arg(long, conflicts_with_all = ["reject", "cancel"])]
+        approve: bool,
+        #[arg(long, conflicts_with_all = ["approve", "cancel"])]
+        reject: bool,
+        #[arg(long, conflicts_with_all = ["approve", "reject"])]
+        cancel: bool,
+        #[arg(long)]
+        answer: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -625,6 +685,229 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             }
             eprintln!(
                 "anix-agent bot notify: local anix-agent daemon is not reachable on host.web.sock"
+            );
+            ExitCode::FAILURE
+        }
+        BotAction::Ask {
+            id,
+            title,
+            prompt,
+            choices,
+            timeout,
+            dedup_key,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot ask: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let timeout_secs = match timeout {
+                Some(ref raw) => match parse_duration_secs(raw) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        eprintln!("anix-agent bot ask: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let body = serde_json::json!({
+                "kind": "ask",
+                "title": title,
+                "prompt": prompt,
+                "choices": choices,
+                "timeout_secs": timeout_secs,
+                "dedup_key": dedup_key,
+                "human_only": true,
+            });
+            if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/requests"), &body)
+            {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!(
+                        "{{\"ok\":true,\"status\":\"sent_to_user\",\"mode\":\"async\",\"request_id\":\"{}\"}}",
+                        resp["request_id"].as_str().unwrap_or("")
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            let mut req = BotRequest::new(clean_id, BotRequestKind::Ask, title, prompt);
+            req.choices = choices;
+            req.dedup_key = dedup_key;
+            if let Some(secs) = timeout_secs {
+                req.expires_at_unix = Some(now_unix_secs().saturating_add(secs as i64));
+            }
+            match store.create_request(req) {
+                Ok((saved, created)) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "status": "sent_to_user",
+                            "mode": "async",
+                            "request_id": saved.id,
+                            "deduplicated": !created,
+                        })
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot ask: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BotAction::Propose {
+            id,
+            title,
+            prompt,
+            cmd,
+            cwd,
+            timeout,
+            dedup_key,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot propose: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let timeout_secs = match timeout {
+                Some(ref raw) => match parse_duration_secs(raw) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        eprintln!("anix-agent bot propose: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let body = serde_json::json!({
+                "kind": "propose",
+                "title": title,
+                "prompt": prompt,
+                "cmd": cmd,
+                "cwd": cwd.as_ref().map(|p| p.display().to_string()),
+                "timeout_secs": timeout_secs,
+                "dedup_key": dedup_key,
+                "human_only": true,
+            });
+            if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/requests"), &body)
+            {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!(
+                        "{{\"ok\":true,\"status\":\"sent_to_user\",\"mode\":\"async\",\"request_id\":\"{}\"}}",
+                        resp["request_id"].as_str().unwrap_or("")
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            let mut req = BotRequest::new(clean_id, BotRequestKind::Propose, title, prompt);
+            if let Some(cmd_str) = cmd.filter(|s| !s.trim().is_empty()) {
+                req.action = Some(BotRequestAction { cmd: cmd_str, cwd });
+            }
+            req.dedup_key = dedup_key;
+            if let Some(secs) = timeout_secs {
+                req.expires_at_unix = Some(now_unix_secs().saturating_add(secs as i64));
+            }
+            match store.create_request(req) {
+                Ok((saved, created)) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "status": "sent_to_user",
+                            "mode": "async",
+                            "request_id": saved.id,
+                            "deduplicated": !created,
+                        })
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot propose: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BotAction::Requests { id, all, json } => {
+            let list = store.list_requests(&id, !all);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "requests": list }))
+                        .unwrap_or_default()
+                );
+            } else if list.is_empty() {
+                println!("No {}requests for bot `{id}`.", if all { "" } else { "pending " });
+            } else {
+                for r in list {
+                    println!(
+                        "{}  [{:<7}] {:<9} {}",
+                        r.id,
+                        r.kind.as_str(),
+                        r.status.as_str(),
+                        r.title
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        BotAction::Respond {
+            id,
+            req_id,
+            approve,
+            reject,
+            cancel,
+            answer,
+            json,
+        } => {
+            if let Err(err) = ensure_local_human_admin_cli() {
+                eprintln!("anix-agent bot respond: {err}");
+                return ExitCode::FAILURE;
+            }
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot respond: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let decision = if reject {
+                "reject"
+            } else if cancel {
+                "cancel"
+            } else if approve {
+                "approve"
+            } else {
+                "answer"
+            };
+            let body = serde_json::json!({
+                "decision": decision,
+                "answer": answer,
+                "resolved_by": "human:cli",
+            });
+            if let Some(resp) = try_local_ipc_post(
+                &format!("/api/bots/{clean_id}/requests/{req_id}/respond"),
+                &body,
+            ) {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!("Resolved request `{req_id}` ({decision}) for bot `{clean_id}`.");
+                }
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "anix-agent bot respond: local anix-agent daemon is not reachable on host.web.sock"
             );
             ExitCode::FAILURE
         }

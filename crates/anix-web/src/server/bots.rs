@@ -2,8 +2,9 @@
 //! A2A `AgentCard` Export, Pluggable Filter Hook Slots, and Attention-Graded Outbox.
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use anix_hive::notifications::{NotificationRecord, NotifyPayload, normalize_outbox_level};
@@ -17,7 +18,8 @@ use axum::response::{IntoResponse, Response};
 use hive_auth::VerifiedCaller;
 use serde::Deserialize;
 use workbench_core::bots::{
-    BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotSessionMode,
+    BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotRequest,
+    BotRequestAction, BotRequestKind, BotRequestResolution, BotRequestStatus, BotSessionMode,
     BotSkillSpec, BotSpec, BotStore, format_bot_event_prompt, validate_bot_id,
 };
 use workbench_host::engine::PromptSubmission;
@@ -33,6 +35,72 @@ use super::{AppState, TokenQuery, check_auth, json_err};
 pub(super) fn bot_supervisor_notify() -> &'static tokio::sync::Notify {
     static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
     NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Process-local lock serializing CAS transitions on `BotRequest` files so concurrent clicks
+/// can never execute a `Propose` action twice.
+fn bot_request_cas_lock() -> &'static StdMutex<()> {
+    static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+fn push_bot_notification(state: &AppState, payload: NotifyPayload) -> NotificationRecord {
+    let rec = NotificationRecord::from_caller(&VerifiedCaller::LocalAdmin, payload);
+    if let Some(ref hs) = state.hive {
+        let saved = hs.mesh_shared.notifications().push(rec);
+        if let Ok(ev) = serde_json::to_string(&serde_json::json!({
+            "event": "notification",
+            "notification": saved,
+        })) {
+            hs.mesh_shared.broadcast_sse_json(ev);
+        }
+        saved
+    } else {
+        rec
+    }
+}
+
+fn run_proposed_command_sync(cmd: &str, cwd: Option<&std::path::Path>) -> (i32, String) {
+    #[cfg(unix)]
+    let mut proc_cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    #[cfg(windows)]
+    let mut proc_cmd = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmd);
+        c
+    };
+    if let Some(dir) = cwd
+        && dir.is_dir()
+    {
+        proc_cmd.current_dir(dir);
+    }
+    match proc_cmd.output() {
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(-1);
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            const MAX_OUT_BYTES: usize = 16 * 1024;
+            if combined.len() > MAX_OUT_BYTES {
+                let mut end = MAX_OUT_BYTES;
+                while end > 0 && !combined.is_char_boundary(end) {
+                    end -= 1;
+                }
+                combined.truncate(end);
+                combined.push_str("\n...[output truncated]");
+            }
+            (code, combined)
+        }
+        Err(err) => (-1, format!("failed executing command: {err}")),
+    }
 }
 
 /// Reserved pluggable inbound filter hook slot (MVP: pass-through when `inbound_filters` is empty;
@@ -67,6 +135,7 @@ fn compute_bot_runtime_state(
         "sleeping"
     };
     let pending_inbox = bot_store.pending_inbox_count(&bot.id);
+    let pending_requests = bot_store.pending_request_count(&bot.id);
     let scheduled_timers = bot_store.list_timers(&bot.id).len();
     let trigger_count = triggers_cfg
         .workflows
@@ -83,6 +152,7 @@ fn compute_bot_runtime_state(
         "worker_alive": alive,
         "busy": busy,
         "pending_inbox": pending_inbox,
+        "pending_requests": pending_requests,
         "scheduled_timers": scheduled_timers,
         "trigger_count": trigger_count,
         "memory_bytes": memory_bytes,
@@ -162,6 +232,32 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
         let bots = store.list();
         for mut bot in bots {
             let _ = store.promote_due_timers(&bot.id, now);
+            let expired_reqs = {
+                let _cas = bot_request_cas_lock().lock().ok();
+                store.expire_due_requests(&bot.id, now)
+            };
+            for expired in expired_reqs {
+                let mut env = BotEnvelope::new(
+                    bot.id.clone(),
+                    BotEventKind::RequestReply,
+                    BotEventTrust::System,
+                    "system:request_timeout",
+                    format!(
+                        "Request `{}` ({}) expired without a human reply. Proceed with your safe default or close out cleanly.",
+                        expired.id, expired.title
+                    ),
+                );
+                env.in_reply_to = Some(expired.id.clone());
+                env.dedup_key = Some(format!("req-expired:{}", expired.id));
+                env.payload = Some(serde_json::json!({
+                    "request_id": expired.id,
+                    "kind": expired.kind.as_str(),
+                    "title": expired.title,
+                    "decision": "expired",
+                    "answer": null,
+                }));
+                let _ = store.enqueue_event(&env);
+            }
 
             if bot.enabled && store.pending_inbox_count(&bot.id) > 0 {
                 let busy = bot
@@ -462,6 +558,7 @@ pub(super) async fn api_get_bot(
         .map(|(name, e)| format_unified_trigger_redacted(name, e))
         .collect();
     let timers = store.list_timers(&bot.id);
+    let requests = store.list_requests(&bot.id, false);
     let memory = store.read_memory(&bot.id);
     let node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
     let agent_card = bot.to_a2a_agent_card(None, node_id);
@@ -469,6 +566,7 @@ pub(super) async fn api_get_bot(
     if let Some(obj) = summary.as_object_mut() {
         obj.insert("memory".to_owned(), serde_json::json!(memory));
         obj.insert("timers".to_owned(), serde_json::json!(timers));
+        obj.insert("requests".to_owned(), serde_json::json!(requests));
         obj.insert("triggers".to_owned(), serde_json::json!(triggers));
         obj.insert("agent_card".to_owned(), agent_card);
     }
@@ -865,25 +963,14 @@ pub(super) async fn api_bot_outbox(
         severity,
         level,
         bot_id: Some(bot.id.clone()),
+        request_id: None,
     };
     let payload = match apply_outbound_filters(&bot, raw_payload) {
         Ok(p) => p,
         Err(reason) => return json_err(StatusCode::FORBIDDEN, reason),
     };
 
-    let rec = NotificationRecord::from_caller(&VerifiedCaller::LocalAdmin, payload);
-    let stored = if let Some(ref hs) = state.hive {
-        let saved = hs.mesh_shared.notifications().push(rec);
-        if let Ok(ev) = serde_json::to_string(&serde_json::json!({
-            "event": "notification",
-            "notification": saved,
-        })) {
-            hs.mesh_shared.broadcast_sse_json(ev);
-        }
-        saved
-    } else {
-        rec
-    };
+    let stored = push_bot_notification(&state, payload);
 
     (
         StatusCode::CREATED,
@@ -894,4 +981,383 @@ pub(super) async fn api_bot_outbox(
         })),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ListBotRequestsQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default, deserialize_with = "super::deserialize_opt_bool_lenient")]
+    pending_only: Option<bool>,
+}
+
+/// List asynchronous requests across all bots on this node (`GET /api/bot-requests`).
+pub(super) async fn api_list_all_bot_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListBotRequestsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let pending_only = q.pending_only.unwrap_or(true);
+    let store = BotStore::open_default();
+    let mut all = Vec::new();
+    for bot in store.list() {
+        all.extend(store.list_requests(&bot.id, pending_only));
+    }
+    all.sort_by(|a, b| {
+        b.created_at_unix
+            .cmp(&a.created_at_unix)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Json(serde_json::json!({ "requests": all })).into_response()
+}
+
+/// List asynchronous requests for a single bot (`GET /api/bots/{id}/requests`).
+pub(super) async fn api_list_bot_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<ListBotRequestsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) => b,
+        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+    };
+    let pending_only = q.pending_only.unwrap_or(false);
+    Json(serde_json::json!({
+        "bot_id": bot.id,
+        "requests": store.list_requests(&bot.id, pending_only),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateBotRequestBody {
+    #[serde(default)]
+    kind: Option<String>,
+    title: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    choices: Vec<String>,
+    #[serde(default)]
+    cmd: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    dedup_key: Option<String>,
+    #[serde(default)]
+    human_only: Option<bool>,
+}
+
+/// Create a non-blocking asynchronous `ask` or `propose` ticket (`POST /api/bots/{id}/requests`).
+/// Returns immediately with `status: "sent_to_user"` without blocking the worker or idle sleep.
+pub(super) async fn api_create_bot_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<CreateBotRequestBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) => b,
+        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+    };
+    let title = body.title.trim();
+    if title.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "title must not be empty");
+    }
+    let kind = match body
+        .kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("ask") => BotRequestKind::Ask,
+        Some("propose") => BotRequestKind::Propose,
+        Some(other) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request kind `{other}` (expected `ask` or `propose`)"),
+            );
+        }
+    };
+
+    let mut req = BotRequest::new(bot.id.clone(), kind, title, body.prompt.trim());
+    req.human_only = body.human_only.unwrap_or(true);
+    req.choices = body
+        .choices
+        .into_iter()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if let Some(cmd) = body.cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req.action = Some(BotRequestAction {
+            cmd: cmd.to_owned(),
+            cwd: body
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        });
+    }
+    if let Some(secs) = body.timeout_secs
+        && secs > 0
+    {
+        req.expires_at_unix = Some(now_unix_secs().saturating_add(secs as i64));
+    }
+    req.dedup_key = body
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let (saved, created) = {
+        let _cas = bot_request_cas_lock().lock().ok();
+        match store.create_request(req) {
+            Ok(pair) => pair,
+            Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+        }
+    };
+
+    if created {
+        let mut notif_body = if saved.prompt.is_empty() {
+            saved.title.clone()
+        } else {
+            saved.prompt.clone()
+        };
+        if let Some(ref act) = saved.action {
+            notif_body.push_str(&format!("\n\nProposed command: `{}`", act.cmd));
+        }
+        if !saved.choices.is_empty() {
+            notif_body.push_str(&format!("\nChoices: {}", saved.choices.join(" | ")));
+        }
+        let raw_payload = NotifyPayload {
+            title: format!("[{}] {}", bot.name, saved.title),
+            body: notif_body,
+            severity: if saved.kind == BotRequestKind::Propose {
+                "warn".to_owned()
+            } else {
+                "info".to_owned()
+            },
+            level: "interrupt".to_owned(),
+            bot_id: Some(bot.id.clone()),
+            request_id: Some(saved.id.clone()),
+        };
+        if let Ok(filtered) = apply_outbound_filters(&bot, raw_payload) {
+            let _ = push_bot_notification(&state, filtered);
+        }
+    }
+
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "ok": true,
+            "status": "sent_to_user",
+            "mode": "async",
+            "request_id": saved.id,
+            "deduplicated": !created,
+            "request": saved,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct RespondBotRequestBody {
+    /// `"answer"` (default for `ask`), `"approve"`, `"reject"`, or `"cancel"`.
+    #[serde(default)]
+    decision: Option<String>,
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    resolved_by: Option<String>,
+}
+
+/// Resolve a pending asynchronous [`BotRequest`] with CAS idempotency (`POST /api/bots/{id}/requests/{req_id}/respond`).
+/// Enforces `human_only` (agent callers cannot self-approve), optionally executes a proposed
+/// command once on approval, and delivers a `RequestReply` wakeup envelope into `inbox/new/`.
+pub(super) async fn api_respond_bot_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((raw_id, raw_req_id)): Path<(String, String)>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<RespondBotRequestBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) => b,
+        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+    };
+    let existing = match store.load_request(&bot.id, &raw_req_id) {
+        Ok(r) => r,
+        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+    };
+    if existing.human_only && headers.contains_key("x-anix-agent-caller") {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "this bot request is `human_only` and may not be resolved by an agent caller",
+        );
+    }
+
+    let raw_decision = body
+        .decision
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match existing.kind {
+            BotRequestKind::Ask => "answer".to_owned(),
+            BotRequestKind::Propose => "approve".to_owned(),
+        });
+    let (norm_decision, final_status) = match raw_decision.as_str() {
+        "answer" | "answered" => ("answered", BotRequestStatus::Resolved),
+        "approve" | "approved" | "allow" => ("approved", BotRequestStatus::Resolved),
+        "reject" | "rejected" | "deny" => ("rejected", BotRequestStatus::Rejected),
+        "cancel" | "cancelled" => ("cancelled", BotRequestStatus::Cancelled),
+        other => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid decision `{other}` (expected answer|approve|reject|cancel)"),
+            );
+        }
+    };
+
+    let should_exec = norm_decision == "approved"
+        && existing.kind == BotRequestKind::Propose
+        && existing
+            .action
+            .as_ref()
+            .is_some_and(|a| !a.cmd.trim().is_empty());
+    let claim_status = if should_exec {
+        BotRequestStatus::Executing
+    } else {
+        final_status
+    };
+
+    let mut claimed = {
+        let _cas = bot_request_cas_lock().lock().ok();
+        match store.claim_pending_request(&bot.id, &raw_req_id, claim_status) {
+            Ok(r) => r,
+            Err(err) => return json_err(StatusCode::CONFLICT, err),
+        }
+    };
+
+    let mut exit_code = None;
+    let mut output = None;
+    if should_exec
+        && let Some(ref act) = claimed.action
+    {
+        let cmd_str = act.cmd.clone();
+        let cwd_opt = act.cwd.clone().or_else(|| bot.binding.cwd.clone());
+        match tokio::task::spawn_blocking(move || {
+            run_proposed_command_sync(&cmd_str, cwd_opt.as_deref())
+        })
+        .await
+        {
+            Ok((code, out)) => {
+                exit_code = Some(code);
+                output = Some(out);
+            }
+            Err(err) => {
+                exit_code = Some(-1);
+                output = Some(format!("command runner panicked: {err}"));
+            }
+        }
+    }
+
+    let resolved_by = body
+        .resolved_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human:webui")
+        .to_owned();
+    let answer = body
+        .answer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    claimed.status = final_status;
+    claimed.resolution = Some(BotRequestResolution {
+        decision: norm_decision.to_owned(),
+        answer: answer.clone(),
+        resolved_by: resolved_by.clone(),
+        resolved_at_unix: now_unix_secs(),
+        exit_code,
+        output: output.clone(),
+    });
+    if let Err(err) = store.save_request(&claimed) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+
+    if let Some(ref hs) = state.hive {
+        let _ = hs.mesh_shared.notifications().ack_by_request_id(&claimed.id);
+    }
+
+    // Deliver the human's decision back to the bot's Maildir inbox to cold-wake or steer it.
+    let mut summary = format!(
+        "Human resolved request `{}` ({}): decision = `{norm_decision}`.",
+        claimed.id, claimed.title
+    );
+    if let Some(ref ans) = answer {
+        summary.push_str(&format!("\nAnswer: {ans}"));
+    }
+    if let Some(code) = exit_code {
+        summary.push_str(&format!("\nExecuted command exit_code={code}."));
+    }
+    let mut env = BotEnvelope::new(
+        bot.id.clone(),
+        BotEventKind::RequestReply,
+        BotEventTrust::Owner,
+        resolved_by,
+        summary,
+    );
+    env.in_reply_to = Some(claimed.id.clone());
+    env.dedup_key = Some(format!("req-reply:{}", claimed.id));
+    env.payload = Some(serde_json::json!({
+        "request_id": claimed.id,
+        "kind": claimed.kind.as_str(),
+        "title": claimed.title,
+        "decision": norm_decision,
+        "answer": answer,
+        "exit_code": exit_code,
+        "output": output,
+    }));
+    let woken = store.enqueue_event(&env).unwrap_or(false);
+    if woken {
+        bot_supervisor_notify().notify_one();
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "request": claimed,
+        "wake_event_id": env.id,
+        "woken": woken,
+    }))
+    .into_response()
 }

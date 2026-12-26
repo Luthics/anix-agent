@@ -299,6 +299,7 @@ fn notify_waiting_session_approval(state: &AppState, meta: &RunMeta, ws: &Waitin
             severity: "warning".to_owned(),
             level: "interrupt".to_owned(),
             bot_id: None,
+            request_id: None,
         },
     );
     let stored = hs.mesh_shared.notifications().push(rec);
@@ -567,6 +568,7 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
                                 severity: "warning".to_owned(),
                                 level: "interrupt".to_owned(),
                                 bot_id: None,
+                                request_id: None,
                             },
                         );
                         let stored = hs.mesh_shared.notifications().push(rec);

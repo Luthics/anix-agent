@@ -52,6 +52,9 @@ pub struct NotifyPayload {
     /// Optional originating Always-On Bot ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
+    /// Optional originating asynchronous [`BotRequest`] ID for interactive human resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 impl NotifyPayload {
@@ -89,6 +92,7 @@ impl NotifyPayload {
             severity: "info".into(),
             level: default_outbox_level(),
             bot_id: None,
+            request_id: None,
         }
     }
 }
@@ -113,6 +117,9 @@ pub struct NotificationRecord {
     /// Optional originating Always-On Bot ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
+    /// Optional originating asynchronous [`BotRequest`] ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub title: String,
     pub body: String,
     pub read: bool,
@@ -162,6 +169,12 @@ impl NotificationRecord {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let request_id = payload
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Self {
             id: format!("ntf_{}", &Uuid::new_v4().simple().to_string()[..16]),
             created_at_ms: now_unix_ms(),
@@ -172,6 +185,7 @@ impl NotificationRecord {
             severity,
             level,
             bot_id,
+            request_id,
             title: payload.title,
             body: payload.body,
             read: false,
@@ -316,6 +330,27 @@ impl NotificationStore {
         count
     }
 
+    /// Mark any unread notification associated with `request_id` as read.
+    pub fn ack_by_request_id(&self, request_id: &str) -> usize {
+        let Ok(mut guard) = self.inner.write() else {
+            return 0;
+        };
+        self.reload_locked(&mut guard);
+        let mut count = 0usize;
+        for rec in &mut guard.records {
+            if !rec.read && rec.request_id.as_deref() == Some(request_id) {
+                rec.read = true;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.persist_locked(&mut guard);
+            drop(guard);
+            self.bump_rev();
+        }
+        count
+    }
+
     /// Delete one notification ID (or `"all"`). Returns count removed.
     pub fn delete(&self, target: &str) -> usize {
         let Ok(mut guard) = self.inner.write() else {
@@ -389,6 +424,7 @@ mod tests {
                 severity: "ERROR".into(),
                 level: "interrupt".into(),
                 bot_id: Some("ops-watchdog".into()),
+                request_id: Some("req_1234".into()),
             },
         );
         assert_eq!(rec.from_node, "feishu-bot");
@@ -396,6 +432,7 @@ mod tests {
         assert_eq!(rec.severity, "error");
         assert_eq!(rec.level, "interrupt");
         assert_eq!(rec.bot_id.as_deref(), Some("ops-watchdog"));
+        assert_eq!(rec.request_id.as_deref(), Some("req_1234"));
         assert!(!rec.read);
     }
 

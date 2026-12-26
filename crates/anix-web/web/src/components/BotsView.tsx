@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bot,
+  Check,
   Clock,
   Copy,
   ExternalLink,
   FileText,
+  HelpCircle,
   KeyRound,
   Menu,
   Play,
@@ -13,6 +15,7 @@ import {
   RefreshCw,
   Save,
   Server,
+  ShieldAlert,
   Sparkles,
   Trash2,
   Webhook,
@@ -26,6 +29,7 @@ import {
   deleteTrigger,
   fetchBotDetail,
   fetchBots,
+  respondBotRequest,
   toggleTrigger,
   updateBot,
   updateBotMemory,
@@ -38,6 +42,7 @@ import { useI18n } from '../lib/i18n';
 import type {
   BotDetailDto,
   BotListItemDto,
+  BotRequestDto,
   BotRuntimeState,
   GlobalMeshNode,
 } from '../types';
@@ -55,7 +60,7 @@ interface BotsViewProps {
   onToast: (text: string, tone?: 'info' | 'error' | 'success') => void;
 }
 
-type BotDetailTab = 'overview' | 'triggers' | 'timers' | 'memory';
+type BotDetailTab = 'overview' | 'requests' | 'triggers' | 'timers' | 'memory';
 
 function stateBadgeStyle(state: BotRuntimeState): { bg: string; fg: string } {
   switch (state) {
@@ -110,6 +115,10 @@ export function BotsView({
   const [wakePrompt, setWakePrompt] = useState('');
   const [wakeDelaySecs, setWakeDelaySecs] = useState(0);
   const [waking, setWaking] = useState(false);
+
+  // Pending BotRequest answer drafts
+  const [reqAnswers, setReqAnswers] = useState<Record<string, string>>({});
+  const [respondingReqId, setRespondingReqId] = useState<string | null>(null);
 
   // Overview edit form
   const [editName, setEditName] = useState('');
@@ -382,6 +391,45 @@ export function BotsView({
     }
   };
 
+  const handleRespondRequest = async (
+    req: BotRequestDto,
+    decision: 'answer' | 'approve' | 'reject' | 'cancel',
+    overrideAnswer?: string,
+  ) => {
+    if (!detail) return;
+    const answerText = (overrideAnswer ?? reqAnswers[req.id] ?? '').trim();
+    setRespondingReqId(req.id);
+    try {
+      await respondBotRequest(
+        detail.bot.id,
+        req.id,
+        {
+          decision,
+          answer: answerText || undefined,
+          resolved_by: 'human:webui',
+        },
+        effectiveNodeId,
+      );
+      setReqAnswers((prev) => {
+        const next = { ...prev };
+        delete next[req.id];
+        return next;
+      });
+      onToast(t('bots.toast_request_resolved'), 'success');
+      await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setRespondingReqId(null);
+    }
+  };
+
+  const botRequests = useMemo(() => detail?.requests ?? [], [detail?.requests]);
+  const pendingRequests = useMemo(
+    () => botRequests.filter((r) => r.status === 'pending'),
+    [botRequests],
+  );
+
   const agentCardText = useMemo(
     () => (detail?.agent_card ? JSON.stringify(detail.agent_card, null, 2) : ''),
     [detail?.agent_card],
@@ -583,6 +631,11 @@ export function BotsView({
                     {item.scheduled_timers > 0 && (
                       <span>· {t('bots.meta_timers', { count: item.scheduled_timers })}</span>
                     )}
+                    {(item.pending_requests ?? 0) > 0 && (
+                      <span style={{ color: '#f59e0b', fontWeight: 600 }}>
+                        · {t('bots.meta_requests', { count: item.pending_requests ?? 0 })}
+                      </span>
+                    )}
                     {item.pending_inbox > 0 && (
                       <span style={{ color: 'var(--anix-alias-accent-primary)' }}>
                         · {t('bots.meta_inbox', { count: item.pending_inbox })}
@@ -732,11 +785,164 @@ export function BotsView({
                 </button>
               </div>
 
+              {/* Pinned pending async human requests banner */}
+              {pendingRequests.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {pendingRequests.map((req) => {
+                    const busy = respondingReqId === req.id;
+                    const isPropose = req.kind === 'propose';
+                    return (
+                      <div
+                        key={req.id}
+                        style={{
+                          padding: '12px 14px',
+                          borderRadius: 10,
+                          border: isPropose
+                            ? '1px solid rgba(245, 158, 11, 0.5)'
+                            : '1px solid var(--anix-alias-accent-primary)',
+                          background: isPropose
+                            ? 'rgba(245, 158, 11, 0.08)'
+                            : 'var(--anix-alias-bg-secondary)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
+                            {isPropose ? <ShieldAlert size={14} color="#d97706" /> : <HelpCircle size={14} />}
+                            <span>{req.title}</span>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                padding: '1px 6px',
+                                borderRadius: 999,
+                                background: 'var(--anix-alias-bg-tertiary)',
+                                fontWeight: 500,
+                              }}
+                            >
+                              {isPropose ? t('bots.req_kind_propose') : t('bots.req_kind_ask')}
+                            </span>
+                          </div>
+                          <code style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
+                            {req.id}
+                          </code>
+                        </div>
+                        {req.prompt && (
+                          <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)', whiteSpace: 'pre-wrap' }}>
+                            {req.prompt}
+                          </div>
+                        )}
+                        {req.action?.cmd && (
+                          <pre
+                            style={{
+                              margin: 0,
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              background: 'var(--anix-alias-bg-primary)',
+                              border: '1px solid var(--anix-alias-border-primary)',
+                              fontFamily: 'var(--anix-font-family-code)',
+                              fontSize: 12,
+                              overflowX: 'auto',
+                            }}
+                          >
+                            {req.action.cmd}
+                          </pre>
+                        )}
+                        {req.choices && req.choices.length > 0 && (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {req.choices.map((ch) => (
+                              <button
+                                key={ch}
+                                type="button"
+                                className="anix-btn"
+                                disabled={busy}
+                                style={{ fontSize: 12 }}
+                                onClick={() => void handleRespondRequest(req, 'answer', ch)}
+                              >
+                                {ch}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <input
+                            type="text"
+                            className="anix-input"
+                            style={{ flex: '1 1 200px', fontSize: 12.5 }}
+                            placeholder={isPropose ? t('bots.req_note_ph') : t('bots.req_answer_ph')}
+                            value={reqAnswers[req.id] ?? ''}
+                            onChange={(e) =>
+                              setReqAnswers((prev) => ({ ...prev, [req.id]: e.target.value }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !isPropose && (reqAnswers[req.id] ?? '').trim()) {
+                                e.preventDefault();
+                                void handleRespondRequest(req, 'answer');
+                              }
+                            }}
+                          />
+                          {isPropose ? (
+                            <>
+                              <button
+                                type="button"
+                                className="anix-btn primary"
+                                disabled={busy}
+                                onClick={() => void handleRespondRequest(req, 'approve')}
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}
+                              >
+                                <Check size={13} />
+                                {t('bots.req_approve')}
+                              </button>
+                              <button
+                                type="button"
+                                className="anix-btn"
+                                disabled={busy}
+                                onClick={() => void handleRespondRequest(req, 'reject')}
+                                style={{ fontSize: 12 }}
+                              >
+                                {t('bots.req_reject')}
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="anix-btn primary"
+                                disabled={busy || !(reqAnswers[req.id] ?? '').trim()}
+                                onClick={() => void handleRespondRequest(req, 'answer')}
+                                style={{ fontSize: 12 }}
+                              >
+                                {t('bots.req_send_answer')}
+                              </button>
+                              <button
+                                type="button"
+                                className="anix-btn"
+                                disabled={busy}
+                                onClick={() => void handleRespondRequest(req, 'cancel')}
+                                style={{ fontSize: 12 }}
+                              >
+                                {t('common.cancel')}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               {/* Tabs */}
-              <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--anix-alias-border-primary)', paddingBottom: 8 }}>
+              <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--anix-alias-border-primary)', paddingBottom: 8, flexWrap: 'wrap' }}>
                 {(
                   [
                     { id: 'overview', label: t('bots.tab_overview'), icon: <Sparkles size={13} /> },
+                    {
+                      id: 'requests',
+                      label: `${t('bots.tab_requests')} (${pendingRequests.length}/${botRequests.length})`,
+                      icon: <HelpCircle size={13} />,
+                    },
                     {
                       id: 'triggers',
                       label: `${t('bots.tab_triggers')} (${detail.triggers.length})`,
@@ -896,7 +1102,74 @@ export function BotsView({
                 </div>
               )}
 
-              {/* Tab 2: Unified Triggers */}
+              {/* Tab 2: Async Requests History */}
+              {detailTab === 'requests' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {botRequests.length === 0 ? (
+                    <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-tertiary)', padding: '14px 4px' }}>
+                      {t('bots.no_requests')}
+                    </div>
+                  ) : (
+                    botRequests.map((req) => (
+                      <div
+                        key={req.id}
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--anix-alias-border-primary)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <strong style={{ fontSize: 13 }}>{req.title}</strong>
+                            <code style={{ fontSize: 11, padding: '1px 6px', borderRadius: 6, background: 'var(--anix-alias-bg-tertiary)' }}>
+                              {req.kind} · {req.status}
+                            </code>
+                          </div>
+                          <span style={{ fontSize: 11, color: 'var(--anix-alias-label-tertiary)' }}>
+                            {fmtUnix(req.created_at_unix)}
+                          </span>
+                        </div>
+                        {req.prompt && (
+                          <div style={{ fontSize: 12, color: 'var(--anix-alias-label-secondary)', whiteSpace: 'pre-wrap' }}>
+                            {req.prompt}
+                          </div>
+                        )}
+                        {req.resolution && (
+                          <div style={{ fontSize: 12, color: 'var(--anix-alias-label-secondary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <div>
+                              <strong>{req.resolution.decision}</strong>
+                              {req.resolution.answer ? `: ${req.resolution.answer}` : ''}
+                              {req.resolution.exit_code != null ? ` (exit=${req.resolution.exit_code})` : ''}
+                            </div>
+                            {req.resolution.output && (
+                              <pre
+                                style={{
+                                  margin: 0,
+                                  padding: 8,
+                                  borderRadius: 6,
+                                  background: 'var(--anix-alias-bg-secondary)',
+                                  fontFamily: 'var(--anix-font-family-code)',
+                                  fontSize: 11.5,
+                                  maxHeight: 160,
+                                  overflow: 'auto',
+                                }}
+                              >
+                                {req.resolution.output}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {/* Tab 3: Unified Triggers */}
               {detailTab === 'triggers' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

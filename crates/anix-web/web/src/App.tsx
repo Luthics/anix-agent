@@ -1176,6 +1176,7 @@ export function App() {
             installedPlugins,
             displayPrefs.sidebarPinnedNavIds,
             digit,
+            host?.default_pinned_nav ?? null,
           );
           if (target) {
             e.preventDefault();
@@ -1226,6 +1227,7 @@ export function App() {
     commandPaletteOpen,
     displayPrefs.showDevControls,
     displayPrefs.sidebarPinnedNavIds,
+    host?.default_pinned_nav,
     handleChangeView,
     handleSelectPlugin,
     inboxModalOpen,
@@ -2466,6 +2468,7 @@ export function App() {
         activeView={activeView}
         installedPlugins={installedPlugins}
         sidebarPinnedNavIds={displayPrefs.sidebarPinnedNavIds}
+        hostDefaultPinnedNav={host?.default_pinned_nav ?? null}
         onSelectPlugin={handleSelectPlugin}
         activeNodeId={activeNodeId}
         activeSessionId={snapshot?.session_id ?? null}
@@ -2535,6 +2538,10 @@ export function App() {
         notifications={notifications}
         hasActiveSession={snapshot !== null}
         onClose={() => setInboxModalOpen(false)}
+        onOpenBot={(botId) => {
+          setSelectedBotId(botId);
+          handleChangeView('bots');
+        }}
         onAck={(id) => {
           void ackHiveNotification(id)
             .then(() => refreshNotifications())

@@ -27,7 +27,7 @@ pub const ANIX_PLATFORM_CTX_PROMPT: &str = r#"You are running inside the Anix Wo
 - Peer-Equal Synced Store (offline-first LWW JSON store synced peer-to-peer over Hive): `anix-agent store namespaces|list|get|put|delete|policy|sync`.
 - POSIX Plugins: directory-based extensions discovered via `anix-agent plugin ls|info <id>` and invoked via `anix-agent plugin run <id> [args...]`.
 - Durable Workflows: `anix-agent wf ls|run|status|resume`.
-- Always-On Bots & Triggers: `anix-agent bot ls|info|wake|schedule|timers|notify` and `anix-agent trigger ls|add|rm|enable|disable`."#;
+- Always-On Bots & Triggers: `anix-agent bot ls|info|wake|schedule|timers|ask|propose|requests|notify` and `anix-agent trigger ls|add|rm|enable|disable`."#;
 
 const CTX_OPEN_PREFIX: &str = "<anix-ctx";
 const CTX_CLOSE_TAG: &str = "</anix-ctx>";

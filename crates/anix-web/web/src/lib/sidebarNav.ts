@@ -110,7 +110,11 @@ export function buildSidebarNavRegistry(
 /** Compute the default pinned IDs when the user has not customized their sidebar yet. */
 export function computeDefaultPinnedNavIds(
   installedPlugins: readonly InstalledPluginDto[],
+  hostDefaultPinnedNav?: readonly string[] | null,
 ): string[] {
+  if (Array.isArray(hostDefaultPinnedNav)) {
+    return sanitizeSidebarPinnedNavIds(hostDefaultPinnedNav) ?? [];
+  }
   const pluginItems = buildSidebarNavRegistry(installedPlugins).filter(
     (item): item is Extract<SidebarNavItem, { kind: 'plugin' }> => item.kind === 'plugin',
   );
@@ -128,6 +132,7 @@ export function computeDefaultPinnedNavIds(
 export function resolveSidebarNav(
   installedPlugins: readonly InstalledPluginDto[],
   savedPinnedIds: readonly string[] | null,
+  hostDefaultPinnedNav?: readonly string[] | null,
 ): ResolvedSidebarNav {
   const catalog = buildSidebarNavRegistry(installedPlugins);
   const byId = new Map<string, SidebarNavItem>();
@@ -137,7 +142,9 @@ export function resolveSidebarNav(
 
   const isCustomized = savedPinnedIds !== null;
   const targetIds =
-    savedPinnedIds !== null ? savedPinnedIds : computeDefaultPinnedNavIds(installedPlugins);
+    savedPinnedIds !== null
+      ? savedPinnedIds
+      : computeDefaultPinnedNavIds(installedPlugins, hostDefaultPinnedNav);
 
   const pinned: SidebarNavItem[] = [];
   const pinnedSet = new Set<string>();
@@ -161,11 +168,12 @@ export function togglePinSidebarNav(
   installedPlugins: readonly InstalledPluginDto[],
   savedPinnedIds: readonly string[] | null,
   targetId: string,
+  hostDefaultPinnedNav?: readonly string[] | null,
 ): string[] {
   const base =
     savedPinnedIds !== null
       ? [...savedPinnedIds]
-      : computeDefaultPinnedNavIds(installedPlugins);
+      : computeDefaultPinnedNavIds(installedPlugins, hostDefaultPinnedNav);
   if (base.includes(targetId)) {
     return base.filter((id) => id !== targetId);
   }
@@ -179,11 +187,12 @@ export function reorderPinnedSidebarNav(
   dragId: string,
   targetId: string,
   position: 'before' | 'after',
+  hostDefaultPinnedNav?: readonly string[] | null,
 ): string[] {
   const base =
     savedPinnedIds !== null
       ? [...savedPinnedIds]
-      : computeDefaultPinnedNavIds(installedPlugins);
+      : computeDefaultPinnedNavIds(installedPlugins, hostDefaultPinnedNav);
   if (dragId === targetId || !base.includes(dragId) || !base.includes(targetId)) {
     return base;
   }
@@ -206,10 +215,11 @@ export function resolveCtrlDigitTarget(
   installedPlugins: readonly InstalledPluginDto[],
   savedPinnedIds: readonly string[] | null,
   digit: number,
+  hostDefaultPinnedNav?: readonly string[] | null,
 ): NavShortcutTarget | null {
   if (!Number.isInteger(digit) || digit < 1 || digit > 9) return null;
   if (digit === 1) return { kind: 'chat' };
-  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds);
+  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds, hostDefaultPinnedNav);
   return resolved.pinned[digit - 2] ?? null;
 }
 
@@ -218,9 +228,10 @@ export function getCtrlDigitForNavId(
   installedPlugins: readonly InstalledPluginDto[],
   savedPinnedIds: readonly string[] | null,
   navId: 'chat' | string,
+  hostDefaultPinnedNav?: readonly string[] | null,
 ): number | null {
   if (navId === 'chat') return 1;
-  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds);
+  const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds, hostDefaultPinnedNav);
   const idx = resolved.pinned.findIndex((item) => item.id === navId);
   return idx >= 0 && idx < 8 ? idx + 2 : null;
 }

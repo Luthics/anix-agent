@@ -141,6 +141,9 @@ impl Action {
                 }
             }
         }
+        if clean.starts_with("api/bots/") && clean.ends_with("/respond") {
+            return Self::HitlResolve;
+        }
         if clean == "api/config"
             || clean.starts_with("api/config/")
             || clean == "api/acp/install"

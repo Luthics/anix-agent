@@ -5,6 +5,7 @@ import type {
   BotDetailDto,
   BotEnvelopeDto,
   BotListItemDto,
+  BotRequestDto,
   CancelSessionTaskRequestDto,
   ClusterTasksResponseDto,
   ColorThemeDto,
@@ -625,6 +626,7 @@ export interface NotificationRecordDto {
   severity: string;
   level?: OutboxLevel | string;
   bot_id?: string | null;
+  request_id?: string | null;
   title: string;
   body: string;
   read: boolean;
@@ -1807,6 +1809,44 @@ export function cancelBotTimer(
   return requestJson(
     `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/timers/${encodeURIComponent(timerId)}`,
     { method: 'DELETE', timeoutMs: 8_000 },
+  );
+}
+
+export function fetchAllBotRequests(
+  pendingOnly = true,
+  nodeId: string | null = null,
+): Promise<{ requests: BotRequestDto[] }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bot-requests?pending_only=${pendingOnly ? 'true' : 'false'}`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function fetchBotRequests(
+  id: string,
+  pendingOnly = false,
+  nodeId: string | null = null,
+): Promise<{ bot_id: string; requests: BotRequestDto[] }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/requests?pending_only=${pendingOnly ? 'true' : 'false'}`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function respondBotRequest(
+  botId: string,
+  reqId: string,
+  req: { decision: 'answer' | 'approve' | 'reject' | 'cancel'; answer?: string; resolved_by?: string },
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; bot_id: string; request: BotRequestDto; woken: boolean }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(botId)}/requests/${encodeURIComponent(reqId)}/respond`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 120_000,
+    },
   );
 }
 
