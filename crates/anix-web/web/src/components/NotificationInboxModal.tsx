@@ -80,7 +80,7 @@ export function NotificationInboxModal({
       className="anix-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Hive Notification Inbox"
+      aria-label={t('notify.inbox_title')}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -90,7 +90,7 @@ export function NotificationInboxModal({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Bell size={16} />
             <span style={{ fontWeight: 600, fontSize: 14.5 }}>
-              Hive Reports &amp; Notifications
+              {t('notify.inbox_title')}
             </span>
             {unreadCount > 0 && (
               <span
@@ -103,7 +103,7 @@ export function NotificationInboxModal({
                   fontWeight: 600,
                 }}
               >
-                {unreadCount} unread
+                {t('notify.unread_badge', { count: unreadCount })}
               </span>
             )}
           </div>
@@ -111,15 +111,14 @@ export function NotificationInboxModal({
             {unreadCount > 0 && (
               <button
                 type="button"
-                className="anix-btn"
+                className="anix-btn sm"
                 onClick={() => onAck('all')}
-                style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
               >
                 <CheckCheck size={13} />
-                Ack all
+                {t('notify.ack_all')}
               </button>
             )}
-            <button type="button" className="anix-icon-btn" onClick={onClose} aria-label="Close">
+            <button type="button" className="anix-icon-btn" onClick={onClose} aria-label={t('common.close')}>
               <X size={15} />
             </button>
           </div>
@@ -143,9 +142,7 @@ export function NotificationInboxModal({
               lineHeight: 1.45,
             }}
           >
-            Passive inbox for <code style={{ fontFamily: 'var(--anix-font-family-code)' }}>cap://notify</code>{' '}
-            reports. Sender identity is cryptographically verified via APQT/1; reports never execute
-            automatically until you explicitly hand one to a dev agent.
+            {t('notify.inbox_desc')}
           </p>
 
           <div className="anix-disp-seg" role="tablist">
@@ -177,7 +174,7 @@ export function NotificationInboxModal({
                 color: 'var(--anix-alias-label-tertiary)',
               }}
             >
-              No notifications yet.
+              {t('notify.empty')}
             </div>
           ) : (
             filtered.map((rec) => {
@@ -272,7 +269,7 @@ export function NotificationInboxModal({
                           }}
                         >
                           <ShieldAlert size={11} />
-                          Untrusted Report
+                          {t('notify.untrusted_report')}
                         </span>
                       )}
                     </div>
@@ -315,35 +312,33 @@ export function NotificationInboxModal({
                     {!rec.read && (
                       <button
                         type="button"
-                        className="anix-btn"
+                        className="anix-btn sm"
                         onClick={() => onAck(rec.id)}
-                        style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
                       >
                         <Check size={12} />
-                        Ack
+                        {t('notify.ack_one')}
                       </button>
                     )}
                     <button
                       type="button"
-                      className="anix-btn primary"
+                      className="anix-btn primary sm"
                       disabled={!hasActiveSession}
                       title={
                         hasActiveSession
-                          ? 'Human-approved: forward this report to your active Dev Agent session'
-                          : 'Open a chat session first to hand off this report'
+                          ? t('notify.hand_to_agent_tip')
+                          : t('notify.hand_to_agent_disabled_tip')
                       }
                       onClick={() => onHandToAgent(rec)}
-                      style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
                     >
                       <Send size={12} />
-                      Hand to Dev Agent
+                      {t('notify.hand_to_agent')}
                     </button>
                     <button
                       type="button"
                       className="anix-icon-btn"
                       onClick={() => onDelete(rec.id)}
-                      title="Delete notification"
-                      aria-label="Delete notification"
+                      title={t('notify.delete_tip')}
+                      aria-label={t('notify.delete_tip')}
                     >
                       <Trash2 size={13} />
                     </button>

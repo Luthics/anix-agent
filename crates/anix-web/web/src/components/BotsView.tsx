@@ -451,6 +451,40 @@ export function BotsView({
     }
   };
 
+  const reqStatusLabel = (status: string): string => {
+    switch (status) {
+      case 'pending':
+        return t('bots.req_status_pending');
+      case 'resolved':
+        return t('bots.req_status_resolved');
+      case 'expired':
+        return t('bots.req_status_expired');
+      case 'cancelled':
+        return t('bots.req_status_cancelled');
+      default:
+        return status;
+    }
+  };
+
+  const reqDecisionLabel = (decision: string): string => {
+    switch (decision) {
+      case 'answered':
+      case 'answer':
+        return t('bots.req_decision_answered');
+      case 'approved':
+      case 'approve':
+        return t('bots.req_decision_approved');
+      case 'rejected':
+      case 'reject':
+        return t('bots.req_decision_rejected');
+      case 'cancelled':
+      case 'cancel':
+        return t('bots.req_decision_cancelled');
+      default:
+        return decision;
+    }
+  };
+
   return (
     <div className="anix-bots-page">
       {/* Top Header */}
@@ -487,7 +521,7 @@ export function BotsView({
               >
                 {onlineGateways.map((g) => (
                   <option key={g.id} value={g.id}>
-                    {g.id === localGatewayId ? `${g.id} (local)` : g.id}
+                    {g.id === localGatewayId ? `${g.id} (${t('common.this_computer')})` : g.id}
                   </option>
                 ))}
               </select>
@@ -933,16 +967,16 @@ export function BotsView({
                             setEditExport(e.target.value as 'private' | 'federated' | 'public')
                           }
                         >
-                          <option value="private">private</option>
-                          <option value="federated">federated</option>
-                          <option value="public">public</option>
+                          <option value="private">{t('bots.export_private')}</option>
+                          <option value="federated">{t('bots.export_federated')}</option>
+                          <option value="public">{t('bots.export_public')}</option>
                         </select>
                       </label>
                       <label className="anix-bots-field">
                         <span className="anix-bots-field-label">{t('bots.field_acp')}</span>
                         <input
                           className="anix-input"
-                          placeholder="codex / claude / agy (empty = native anix)"
+                          placeholder={t('bots.field_acp_ph')}
                           value={editAcpProfile}
                           onChange={(e) => setEditAcpProfile(e.target.value)}
                         />
@@ -956,9 +990,9 @@ export function BotsView({
                             setEditPolicy(e.target.value as 'auto' | 'ask' | 'plan')
                           }
                         >
-                          <option value="auto">auto</option>
-                          <option value="ask">ask</option>
-                          <option value="plan">plan</option>
+                          <option value="auto">{t('bots.policy_auto')}</option>
+                          <option value="ask">{t('bots.policy_ask')}</option>
+                          <option value="plan">{t('bots.policy_plan')}</option>
                         </select>
                       </label>
                       <label className="anix-bots-field">
@@ -1058,7 +1092,10 @@ export function BotsView({
                                     : ''
                               }`}
                             >
-                              {req.kind} · {req.status}
+                              {req.kind === 'propose'
+                                ? t('bots.req_kind_propose')
+                                : t('bots.req_kind_ask')}{' '}
+                              · {reqStatusLabel(req.status)}
                             </code>
                           </div>
                           <span className="anix-bots-card-meta">
@@ -1069,7 +1106,7 @@ export function BotsView({
                         {req.resolution && (
                           <div className="anix-bots-stack" style={{ gap: 6 }}>
                             <div className="anix-bots-card-body">
-                              <strong>{req.resolution.decision}</strong>
+                              <strong>{reqDecisionLabel(req.resolution.decision)}</strong>
                               {req.resolution.answer ? `: ${req.resolution.answer}` : ''}
                               {req.resolution.exit_code != null
                                 ? ` (exit=${req.resolution.exit_code})`
@@ -1418,9 +1455,9 @@ export function BotsView({
                       setNewExport(e.target.value as 'private' | 'federated' | 'public')
                     }
                   >
-                    <option value="private">private</option>
-                    <option value="federated">federated</option>
-                    <option value="public">public</option>
+                    <option value="private">{t('bots.export_private')}</option>
+                    <option value="federated">{t('bots.export_federated')}</option>
+                    <option value="public">{t('bots.export_public')}</option>
                   </select>
                 </label>
               </div>

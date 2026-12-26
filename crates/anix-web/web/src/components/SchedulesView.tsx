@@ -69,10 +69,10 @@ function fmtUnix(unixSecs?: number | null): string {
   }
 }
 
-function fmtCountdown(unixSecs?: number | null): string {
+function fmtCountdown(unixSecs: number | null | undefined, dueLabel: string): string {
   if (!unixSecs) return '';
   const diff = unixSecs - Math.floor(Date.now() / 1000);
-  if (diff <= 0) return 'due';
+  if (diff <= 0) return dueLabel;
   if (diff < 60) return `${diff}s`;
   if (diff < 3600) return `${Math.ceil(diff / 60)}m`;
   if (diff < 86400) {
@@ -333,7 +333,7 @@ export function SchedulesView({
               >
                 {onlineGateways.map((g) => (
                   <option key={g.id} value={g.id}>
-                    {g.id === localGatewayId ? `${g.id} (local)` : g.id}
+                    {g.id === localGatewayId ? `${g.id} (${t('common.this_computer')})` : g.id}
                   </option>
                 ))}
               </select>
@@ -506,7 +506,7 @@ export function SchedulesView({
                                   }}
                                   title={fmtUnix(tr.next_fire_unix)}
                                 >
-                                  {t('schedules.next_in', { time: fmtCountdown(tr.next_fire_unix) })}
+                                  {t('schedules.next_in', { time: fmtCountdown(tr.next_fire_unix, t('schedules.due_now')) })}
                                 </span>
                               )}
                             </div>
@@ -522,7 +522,7 @@ export function SchedulesView({
                               {tr.fire_at_unix && (
                                 <code style={{ fontSize: 11, padding: '2px 7px', borderRadius: 6, background: 'var(--anix-alias-bg-tertiary)' }}>
                                   once: {fmtUnix(tr.fire_at_unix)}
-                                  {tr.fired_at_unix ? ' (fired)' : ''}
+                                  {tr.fired_at_unix ? ` (${t('schedules.fired_tag')})` : ''}
                                 </code>
                               )}
                               {tr.webhook && (
@@ -628,7 +628,7 @@ export function SchedulesView({
                           <Clock size={12} />
                           <strong>{fmtUnix(tm.fire_at_unix)}</strong>
                           <span style={{ fontSize: 11, color: 'var(--anix-alias-accent-primary)' }}>
-                            ({fmtCountdown(tm.fire_at_unix)})
+                            ({fmtCountdown(tm.fire_at_unix, t('schedules.due_now'))})
                           </span>
                           <button
                             type="button"
