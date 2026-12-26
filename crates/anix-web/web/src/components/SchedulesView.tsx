@@ -121,6 +121,7 @@ export function SchedulesView({
   const [rotateSecret, setRotateSecret] = useState(false);
   const [storeNs, setStoreNs] = useState('');
   const [storePrefix, setStorePrefix] = useState('');
+  const [storeDebounceSecs, setStoreDebounceSecs] = useState('');
   const [hiveAllow, setHiveAllow] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -164,6 +165,7 @@ export function SchedulesView({
     setRotateSecret(false);
     setStoreNs('');
     setStorePrefix('');
+    setStoreDebounceSecs('');
     setHiveAllow('');
     setEnabled(true);
     setModalOpen(true);
@@ -188,6 +190,9 @@ export function SchedulesView({
     setRotateSecret(false);
     setStoreNs(tr.store?.namespace ?? '');
     setStorePrefix(tr.store?.key_prefix ?? '');
+    setStoreDebounceSecs(
+      tr.store?.debounce_secs && tr.store.debounce_secs > 0 ? String(tr.store.debounce_secs) : '',
+    );
     setHiveAllow(tr.hive?.allow?.join(', ') ?? '');
     setEnabled(tr.enabled);
     setModalOpen(true);
@@ -210,6 +215,7 @@ export function SchedulesView({
     setSaving(true);
     try {
       const delayVal = Number.parseInt(onceDelaySecs, 10);
+      const debounceVal = Number.parseInt(storeDebounceSecs, 10);
       const res = await upsertTrigger(
         cleanName,
         {
@@ -225,6 +231,8 @@ export function SchedulesView({
           clear_webhook: isEdit && !webhookSlug.trim(),
           store_namespace: storeNs.trim() || null,
           store_key_prefix: storePrefix.trim() || null,
+          store_debounce_secs:
+            Number.isFinite(debounceVal) && debounceVal > 0 ? debounceVal : 0,
           hive_allow: hiveAllow
             .split(',')
             .map((s) => s.trim())
@@ -536,6 +544,7 @@ export function SchedulesView({
                                   <Database size={11} />
                                   store: {tr.store.namespace}
                                   {tr.store.key_prefix ? `:${tr.store.key_prefix}` : ''}
+                                  {tr.store.debounce_secs ? ` · ${tr.store.debounce_secs}s` : ''}
                                 </code>
                               )}
                               {tr.hive && (
@@ -823,7 +832,7 @@ export function SchedulesView({
                 </label>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 110px', gap: 10 }}>
                 <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                   <span>{t('bots.trig_store_ns')}</span>
                   <input
@@ -840,6 +849,18 @@ export function SchedulesView({
                     placeholder="alerts/"
                     value={storePrefix}
                     onChange={(e) => setStorePrefix(e.target.value)}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  <span>{t('bots.trig_store_debounce')}</span>
+                  <input
+                    className="anix-input"
+                    type="number"
+                    min={0}
+                    max={3600}
+                    placeholder="0"
+                    value={storeDebounceSecs}
+                    onChange={(e) => setStoreDebounceSecs(e.target.value)}
                   />
                 </label>
               </div>

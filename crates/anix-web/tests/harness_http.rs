@@ -3783,3 +3783,184 @@ async fn bots_and_unified_triggers_http_lifecycle() {
         restore_env("ANIX_TRIGGERS_CONFIG", prev_trig);
     }
 }
+
+#[tokio::test]
+async fn store_bot_trigger_debounces_burst_writes_and_formats_concise_prompt() {
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let bots_dir = harness.root.join("bots-debounce");
+    let trig_cfg = harness.root.join("triggers-debounce.toml");
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    let prev_trig = std::env::var_os("ANIX_TRIGGERS_CONFIG");
+    unsafe {
+        std::env::set_var("ANIX_BOTS_DIR", &bots_dir);
+        std::env::set_var("ANIX_TRIGGERS_CONFIG", &trig_cfg);
+    }
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. Create target Bot (`materials-curator`).
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "materials-curator",
+                        "name": "Materials Curator",
+                        "description": "Curates uploaded text and transcripts"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+    // 2. Register a debounced PeerStore trigger (`debounce_secs = 1`) for text/personal/inbox/.
+    let trig_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/triggers/materials-inbox")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_kind": "bot",
+                        "bot_id": "materials-curator",
+                        "prompt": "Summarize newly ingested files.",
+                        "enabled": true,
+                        "store_namespace": "materials",
+                        "store_key_prefix": "text/personal/inbox/",
+                        "store_debounce_secs": 1,
+                        "store_max_wait_secs": 4
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trig_resp.status(), StatusCode::OK);
+    let trig_json: Value =
+        serde_json::from_slice(&trig_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(trig_json["trigger"]["store"]["namespace"], "materials");
+    assert_eq!(
+        trig_json["trigger"]["store"]["key_prefix"],
+        "text/personal/inbox/"
+    );
+    assert_eq!(trig_json["trigger"]["store"]["debounce_secs"], 1);
+    assert_eq!(trig_json["trigger"]["store"]["max_wait_secs"], 4);
+
+    // 3. Start the trigger scheduler loop so debounced batches flush after the quiet window.
+    let stop = Arc::new(AtomicBool::new(false));
+    let sched_handle = tokio::spawn(anix_web::server::run_trigger_scheduler_loop(Arc::clone(
+        &stop,
+    )));
+
+    // 4. Blast 5 writes: 4 matching across 3 unique keys (a.md written twice) + 1 non-matching binary.
+    for (key, payload) in [
+        (
+            "text/personal/inbox/a.md",
+            r#"{"value":{"path":"/shared/inbox/a.md","rev":1}}"#,
+        ),
+        (
+            "text/personal/inbox/b.md",
+            r#"{"value":{"path":"/shared/inbox/b.md","rev":1}}"#,
+        ),
+        (
+            "binary/personal/inbox/book.mobi",
+            r#"{"value":{"path":"/shared/inbox/book.mobi"}}"#,
+        ),
+        (
+            "text/personal/inbox/c.md",
+            r#"{"value":{"path":"/shared/inbox/c.md","rev":1}}"#,
+        ),
+        (
+            "text/personal/inbox/a.md",
+            r#"{"value":{"path":"/shared/inbox/a.md","rev":2}}"#,
+        ),
+    ] {
+        let put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/store/ns/materials/{key}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+    }
+
+    let bot_store = workbench_core::bots::BotStore::open(bots_dir.clone());
+    // Immediately after burst, debounce window must still hold (0 envelopes enqueued yet).
+    assert_eq!(
+        bot_store.pending_inbox_count("materials-curator"),
+        0,
+        "debounced store trigger must hold burst writes until quiet window elapses"
+    );
+
+    // 5. Wait for the 1s quiet window to flush once into the Bot Maildir inbox.
+    let mut flushed = None;
+    for _ in 0..35 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Some((_, env)) = bot_store.claim_next_event("materials-curator") {
+            flushed = Some(env);
+            break;
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), sched_handle).await;
+
+    let env = flushed.expect("debounced store batch should flush into Bot inbox");
+    assert_eq!(
+        bot_store.pending_inbox_count("materials-curator"),
+        0,
+        "burst writes must coalesce into exactly ONE wakeup envelope"
+    );
+    let p = env.payload.as_ref().expect("envelope payload present");
+    assert_eq!(p["namespace"], "materials");
+    assert_eq!(p["batch_count"], 3);
+    assert_eq!(p["coalesced_events"], 4);
+    assert_eq!(p["debounced"], true);
+    let recs = p["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 3);
+    // Verify a.md kept rev=2 and binary key was excluded.
+    let a_rec = recs
+        .iter()
+        .find(|r| r["key"] == "text/personal/inbox/a.md")
+        .unwrap();
+    assert_eq!(a_rec["value"]["rev"], 2);
+    assert!(
+        !recs
+            .iter()
+            .any(|r| r["key"].as_str().unwrap_or("").starts_with("binary/"))
+    );
+
+    // Verify concise prompt formatting for Bot consumption.
+    let prompt = workbench_core::bots::format_bot_event_prompt(&env);
+    assert!(prompt.contains("### Store Changes (`materials` · 3 keys, coalesced from 4 writes)"));
+    assert!(prompt.contains("text/personal/inbox/a.md"));
+    assert!(prompt.contains("text/personal/inbox/b.md"));
+    assert!(prompt.contains("text/personal/inbox/c.md"));
+
+    unsafe {
+        restore_env("ANIX_BOTS_DIR", prev_bots);
+        restore_env("ANIX_TRIGGERS_CONFIG", prev_trig);
+    }
+}

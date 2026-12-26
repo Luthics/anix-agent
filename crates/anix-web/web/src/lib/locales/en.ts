@@ -929,6 +929,7 @@ export const EN_MESSAGES = {
   'bots.trig_webhook_slug': 'Webhook Slug (optional)',
   'bots.trig_store_ns': 'Store Namespace',
   'bots.trig_store_prefix': 'Key Prefix',
+  'bots.trig_store_debounce': 'Debounce (s)',
   'bots.trig_prompt': 'Wakeup Prompt',
   'bots.trig_prompt_ph': 'Check status and report only if action is needed.',
   'bots.save_trigger': 'Save Trigger',

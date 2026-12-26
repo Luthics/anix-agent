@@ -227,6 +227,7 @@ export function BotsView({
   const [trigWebhookSlug, setTrigWebhookSlug] = useState('');
   const [trigStoreNs, setTrigStoreNs] = useState('');
   const [trigStorePrefix, setTrigStorePrefix] = useState('');
+  const [trigStoreDebounce, setTrigStoreDebounce] = useState('');
   const [savingTrig, setSavingTrig] = useState(false);
   const [revealedSecret, setRevealedSecret] = useState<{ slug: string; secret: string } | null>(
     null,
@@ -518,6 +519,7 @@ export function BotsView({
     }
     setSavingTrig(true);
     try {
+      const debounceVal = Number.parseInt(trigStoreDebounce, 10);
       const res = await upsertTrigger(
         cleanName,
         {
@@ -529,6 +531,8 @@ export function BotsView({
           webhook_slug: trigWebhookSlug.trim() || null,
           store_namespace: trigStoreNs.trim() || null,
           store_key_prefix: trigStorePrefix.trim() || null,
+          store_debounce_secs:
+            Number.isFinite(debounceVal) && debounceVal > 0 ? debounceVal : 0,
         },
         effectiveNodeId,
       );
@@ -542,6 +546,7 @@ export function BotsView({
       setTrigWebhookSlug('');
       setTrigStoreNs('');
       setTrigStorePrefix('');
+      setTrigStoreDebounce('');
       onToast(t('bots.toast_trigger_saved', { name: cleanName }), 'success');
       await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
     } catch (err) {
@@ -1235,6 +1240,20 @@ export function BotsView({
                         />
                       </label>
                     </div>
+                    {trigStoreNs.trim() && (
+                      <label className="anix-bots-field">
+                        <span className="anix-bots-field-label">{t('bots.trig_store_debounce')}</span>
+                        <input
+                          className="anix-input"
+                          type="number"
+                          min={0}
+                          max={3600}
+                          placeholder="0"
+                          value={trigStoreDebounce}
+                          onChange={(e) => setTrigStoreDebounce(e.target.value)}
+                        />
+                      </label>
+                    )}
                     <label className="anix-bots-field">
                       <span className="anix-bots-field-label">{t('bots.trig_prompt')}</span>
                       <input
@@ -1308,6 +1327,8 @@ export function BotsView({
                         {tr.store && (
                           <code className="anix-bots-code-chip">
                             store: {tr.store.namespace}
+                            {tr.store.key_prefix ? `:${tr.store.key_prefix}` : ''}
+                            {tr.store.debounce_secs ? ` · ${tr.store.debounce_secs}s` : ''}
                           </code>
                         )}
                       </div>

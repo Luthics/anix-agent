@@ -1158,6 +1158,79 @@ pub fn build_bot_wakeup_context(spec: &BotSpec, memory_path: &Path, memory_md: &
     out
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_store_payload_summary(payload: &serde_json::Value) -> Option<String> {
+    let records = payload.get("records")?.as_array()?;
+    if records.is_empty() {
+        return None;
+    }
+    let ns = payload
+        .get("namespace")
+        .and_then(|v| v.as_str())
+        .or_else(|| records.first().and_then(|r| r.get("ns")?.as_str()))
+        .unwrap_or("unknown");
+    let batch_count = records.len();
+    let coalesced = payload
+        .get("coalesced_events")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(batch_count as u64);
+    let debounced = payload
+        .get("debounced")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut out = String::new();
+    if debounced || coalesced > batch_count as u64 {
+        out.push_str(&format!(
+            "\n### Store Changes (`{ns}` · {batch_count} key{}, coalesced from {coalesced} writes)\n",
+            if batch_count == 1 { "" } else { "s" }
+        ));
+    } else {
+        out.push_str(&format!(
+            "\n### Store Changes (`{ns}` · {batch_count} key{})\n",
+            if batch_count == 1 { "" } else { "s" }
+        ));
+    }
+
+    const MAX_ITEM_VALUE_BYTES: usize = 512;
+    let mut rendered = 0usize;
+    for rec in records {
+        let key = rec.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let deleted = rec.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+        let status = if deleted { "deleted" } else { "updated" };
+        let val = rec.get("value").unwrap_or(&serde_json::Value::Null);
+        let val_line = if deleted || val.is_null() {
+            String::new()
+        } else {
+            let compact = serde_json::to_string(val).unwrap_or_default();
+            if compact.len() > MAX_ITEM_VALUE_BYTES {
+                format!(": {}…", truncate_utf8(&compact, MAX_ITEM_VALUE_BYTES))
+            } else {
+                format!(": {compact}")
+            }
+        };
+        let line = format!("- `{key}` ({status}){val_line}\n");
+        if rendered > 0 && out.len() + line.len() > MAX_PAYLOAD_PROMPT_BYTES {
+            let remaining = batch_count.saturating_sub(rendered);
+            out.push_str(&format!("- ... (+{remaining} more records truncated)\n"));
+            break;
+        }
+        out.push_str(&line);
+        rendered += 1;
+    }
+    Some(out)
+}
+
 /// Format a Maildir [`BotEnvelope`] into a clear model-bound wakeup prompt with trust framing.
 pub fn format_bot_event_prompt(env: &BotEnvelope) -> String {
     let header = if env.kind == BotEventKind::RequestReply {
@@ -1188,20 +1261,22 @@ pub fn format_bot_event_prompt(env: &BotEnvelope) -> String {
     if let Some(ref payload) = env.payload
         && !payload.is_null()
     {
-        let raw = serde_json::to_string_pretty(payload).unwrap_or_default();
-        if !raw.is_empty() {
-            out.push_str("\n```json\n");
-            if raw.len() > MAX_PAYLOAD_PROMPT_BYTES {
-                let mut end = MAX_PAYLOAD_PROMPT_BYTES;
-                while end > 0 && !raw.is_char_boundary(end) {
-                    end -= 1;
+        if env.kind == BotEventKind::Store
+            && let Some(summary) = format_store_payload_summary(payload)
+        {
+            out.push_str(&summary);
+        } else {
+            let raw = serde_json::to_string_pretty(payload).unwrap_or_default();
+            if !raw.is_empty() {
+                out.push_str("\n```json\n");
+                if raw.len() > MAX_PAYLOAD_PROMPT_BYTES {
+                    out.push_str(truncate_utf8(&raw, MAX_PAYLOAD_PROMPT_BYTES));
+                    out.push_str("\n... [payload truncated]");
+                } else {
+                    out.push_str(&raw);
                 }
-                out.push_str(&raw[..end]);
-                out.push_str("\n... [payload truncated]");
-            } else {
-                out.push_str(&raw);
+                out.push_str("\n```\n");
             }
-            out.push_str("\n```\n");
         }
     }
     out
@@ -1358,5 +1433,43 @@ mod tests {
         assert_eq!(store.pending_request_count("ops"), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_bot_event_prompt_renders_concise_store_batch_summary() {
+        let mut env = BotEnvelope::new(
+            "curator",
+            BotEventKind::Store,
+            BotEventTrust::System,
+            "trigger:materials-ingest",
+            "Process newly ingested materials.",
+        );
+        env.payload = Some(serde_json::json!({
+            "trigger": "store",
+            "namespace": "materials",
+            "key": "transcript/team/standup.txt",
+            "batch_count": 2,
+            "coalesced_events": 7,
+            "debounced": true,
+            "records": [
+                {
+                    "ns": "materials",
+                    "key": "text/personal/inbox/note.md",
+                    "value": {"path": "/shared/inbox/note.md", "size": 512},
+                    "deleted": false
+                },
+                {
+                    "ns": "materials",
+                    "key": "transcript/team/standup.txt",
+                    "value": null,
+                    "deleted": true
+                }
+            ]
+        }));
+        let rendered = format_bot_event_prompt(&env);
+        assert!(rendered.contains("### Store Changes (`materials` · 2 keys, coalesced from 7 writes)"));
+        assert!(rendered.contains("- `text/personal/inbox/note.md` (updated): {\"path\":\"/shared/inbox/note.md\",\"size\":512}"));
+        assert!(rendered.contains("- `transcript/team/standup.txt` (deleted)"));
+        assert!(!rendered.contains("```json"));
     }
 }

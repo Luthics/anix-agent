@@ -4,18 +4,18 @@
 //! Single source of truth: `~/.config/anix/workflows.toml` (or `triggers.toml` when present),
 //! shared by `GET/PUT/DELETE /api/triggers*`, `POST /api/hooks/{slug}`, and legacy `/api/workflows/*`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anix_workflow::config::{
     ConcurrencyPolicy, CronExpr, HiveTriggerSpec, MissedTriggerPolicy, StoreTriggerSpec,
     TriggerTarget, WebhookTriggerSpec, WorkflowTriggerEntry, default_triggers_config_path,
     generate_webhook_secret, load_workflows_config, save_workflows_config,
-    validate_store_key_prefix, validate_store_namespace, validate_webhook_slug,
-    verify_webhook_auth,
+    validate_store_debounce, validate_store_key_prefix, validate_store_namespace,
+    validate_webhook_slug, verify_webhook_auth,
 };
 use anix_workflow::runner::{TriggerOutcome, trigger_workflow_run};
 use anix_workflow::spec::resolve_workflow_target;
@@ -180,20 +180,278 @@ pub(super) fn dispatch_trigger_entry(
     }
 }
 
+/// Pending debounced PeerStore mutation batch for a single registered trigger.
+#[derive(Debug, Clone)]
+struct PendingStoreBatch {
+    /// Latest record per `(ns, key)` (highest `ts_ms`, latest write wins on ties).
+    by_key: BTreeMap<(String, String), workbench_core::peer_store::StoreRecord>,
+    /// Total raw matching write events absorbed into this coalesced batch.
+    event_count: u64,
+    source: String,
+    first_seen: Instant,
+    last_seen: Instant,
+    debounce_secs: u64,
+    max_wait_secs: u64,
+}
+
+impl PendingStoreBatch {
+    fn deadline(&self) -> Instant {
+        let quiet_due = self.last_seen + Duration::from_secs(self.debounce_secs);
+        let cap_due = self.first_seen + Duration::from_secs(self.max_wait_secs);
+        quiet_due.min(cap_due)
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.deadline()
+    }
+
+    fn absorb(
+        &mut self,
+        records: &[&workbench_core::peer_store::StoreRecord],
+        source: &str,
+        now: Instant,
+        debounce_secs: u64,
+        max_wait_secs: u64,
+    ) {
+        for r in records {
+            let k = (r.ns.clone(), r.key.clone());
+            let should_replace = self
+                .by_key
+                .get(&k)
+                .is_none_or(|prev| r.ts_ms >= prev.ts_ms);
+            if should_replace {
+                self.by_key.insert(k, (*r).clone());
+            }
+            self.event_count = self.event_count.saturating_add(1);
+        }
+        self.source = source.to_owned();
+        self.last_seen = now;
+        self.debounce_secs = debounce_secs;
+        self.max_wait_secs = max_wait_secs;
+    }
+}
+
+fn store_debounce_buffer() -> &'static StdMutex<HashMap<String, PendingStoreBatch>> {
+    static BUF: OnceLock<StdMutex<HashMap<String, PendingStoreBatch>>> = OnceLock::new();
+    BUF.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn store_debounce_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+fn enqueue_store_debounce_batch(
+    trig_name: &str,
+    matched: &[&workbench_core::peer_store::StoreRecord],
+    source: &str,
+    debounce_secs: u64,
+    max_wait_secs: u64,
+    now: Instant,
+) {
+    if let Ok(mut map) = store_debounce_buffer().lock() {
+        map.entry(trig_name.to_owned())
+            .and_modify(|batch| {
+                batch.absorb(matched, source, now, debounce_secs, max_wait_secs);
+            })
+            .or_insert_with(|| {
+                let mut batch = PendingStoreBatch {
+                    by_key: BTreeMap::new(),
+                    event_count: 0,
+                    source: source.to_owned(),
+                    first_seen: now,
+                    last_seen: now,
+                    debounce_secs,
+                    max_wait_secs,
+                };
+                batch.absorb(matched, source, now, debounce_secs, max_wait_secs);
+                batch
+            });
+    }
+    store_debounce_notify().notify_one();
+}
+
+fn next_store_debounce_sleep(now: Instant, default_max: Duration) -> Duration {
+    let Ok(map) = store_debounce_buffer().lock() else {
+        return default_max;
+    };
+    let mut min_wait = default_max;
+    for batch in map.values() {
+        let wait = batch.deadline().saturating_duration_since(now);
+        if wait < min_wait {
+            min_wait = wait;
+        }
+    }
+    min_wait
+}
+
+/// Extract due (or all, when `force_all == true`) debounced batches at `now` and dispatch them
+/// against the live trigger registry. Returns the number of batches dispatched.
+pub(super) fn flush_due_store_debounce_batches_at(now: Instant, force_all: bool) -> usize {
+    let due: Vec<(String, PendingStoreBatch)> = {
+        let Ok(mut map) = store_debounce_buffer().lock() else {
+            return 0;
+        };
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, batch)| force_all || batch.is_due(now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k).map(|b| (k, b)))
+            .collect()
+    };
+    if due.is_empty() {
+        return 0;
+    }
+
+    let cfg_path = default_triggers_config_path();
+    let Ok(cfg) = load_workflows_config(&cfg_path) else {
+        return 0;
+    };
+    let run_store = RunStore::open_default();
+    let mut dispatched = 0usize;
+
+    for (trig_name, batch) in due {
+        let Some(entry) = cfg.workflows.get(&trig_name) else {
+            continue;
+        };
+        if !entry.enabled {
+            continue;
+        }
+        let Some(ref store_spec) = entry.store else {
+            continue;
+        };
+        let matched: Vec<&workbench_core::peer_store::StoreRecord> = batch
+            .by_key
+            .values()
+            .filter(|r| store_spec.matches(&r.ns, &r.key, r.deleted))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        if dispatch_store_trigger_batch(
+            &run_store,
+            &trig_name,
+            entry,
+            matched,
+            &batch.source,
+            batch.event_count,
+            true,
+        ) {
+            dispatched += 1;
+        }
+    }
+    dispatched
+}
+
+fn dispatch_store_trigger_batch(
+    run_store: &RunStore,
+    trig_name: &str,
+    entry: &WorkflowTriggerEntry,
+    mut matched: Vec<&workbench_core::peer_store::StoreRecord>,
+    source: &str,
+    coalesced_events: u64,
+    debounced: bool,
+) -> bool {
+    if matched.is_empty() {
+        return false;
+    }
+    matched.sort_by(|a, b| {
+        a.ts_ms
+            .cmp(&b.ts_ms)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.origin_node.cmp(&b.origin_node))
+    });
+
+    let mut dedup_sig = format!("store:{trig_name}");
+    for r in &matched {
+        dedup_sig.push('|');
+        dedup_sig.push_str(&r.ns);
+        dedup_sig.push(':');
+        dedup_sig.push_str(&r.key);
+        dedup_sig.push('@');
+        dedup_sig.push_str(&r.ts_ms.to_string());
+        dedup_sig.push('#');
+        dedup_sig.push_str(&r.origin_node);
+        if r.deleted {
+            dedup_sig.push_str("!del");
+        }
+    }
+    let dedup_key = format!(
+        "store:{trig_name}:{}",
+        anix_workflow::sha256_hex(dedup_sig.as_bytes())
+    );
+    let primary = matched[matched.len() - 1];
+    let batch_count = matched.len();
+
+    let payload = serde_json::json!({
+        "trigger": "store",
+        "workflow": trig_name,
+        "source": source,
+        "namespace": primary.ns,
+        "key": primary.key,
+        "origin_node": primary.origin_node,
+        "ts_ms": primary.ts_ms,
+        "deleted": primary.deleted,
+        "value": primary.value,
+        "batch_count": batch_count,
+        "coalesced_events": coalesced_events.max(batch_count as u64),
+        "debounced": debounced,
+        "records": matched,
+    });
+    let raw_bytes = serde_json::to_vec_pretty(&payload).ok();
+
+    let mut extra_inputs = BTreeMap::new();
+    extra_inputs.insert("store_namespace".to_owned(), primary.ns.clone());
+    extra_inputs.insert("store_key".to_owned(), primary.key.clone());
+    extra_inputs.insert("store_batch_count".to_owned(), batch_count.to_string());
+    extra_inputs.insert(
+        "store_coalesced_events".to_owned(),
+        coalesced_events.max(batch_count as u64).to_string(),
+    );
+    extra_inputs.insert(
+        "store_debounced".to_owned(),
+        if debounced { "true" } else { "false" }.to_owned(),
+    );
+
+    dispatch_trigger_entry(
+        run_store,
+        trig_name,
+        entry,
+        "store",
+        extra_inputs,
+        raw_bytes,
+        Some(primary.origin_node.clone()),
+        Some(&dedup_key),
+        entry.max_policy.clone(),
+    )
+    .is_ok()
+}
+
 /// Dedicated first-class Trigger Scheduler daemon loop.
 ///
-/// Independently evaluates centralized UTC Cron schedules and one-shot `once` triggers from
-/// `~/.config/anix/triggers.toml` (falling back to legacy `workflows.toml`) and dispatches
-/// cleanly to either a `Bot` or a `Workflow` target.
+/// Independently evaluates centralized UTC Cron schedules, one-shot `once` triggers, and due
+/// debounced PeerStore batches from `~/.config/anix/triggers.toml` (falling back to legacy
+/// `workflows.toml`) and dispatches cleanly to either a `Bot` or a `Workflow` target.
 pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
     let run_store = RunStore::open_default();
     let mut last_cron_minute: i64 = -1;
 
     while !shutdown.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let sleep_dur = next_store_debounce_sleep(Instant::now(), Duration::from_secs(2));
+        if !sleep_dur.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_dur) => {}
+                _ = store_debounce_notify().notified() => {}
+            }
+        }
         if shutdown.load(Ordering::Acquire) {
+            let _ = flush_due_store_debounce_batches_at(Instant::now(), true);
             break;
         }
+
+        let _ = flush_due_store_debounce_batches_at(Instant::now(), false);
 
         let now_unix = workbench_proto::now_unix_secs();
         let cur_minute = now_unix.div_euclid(60);
@@ -264,8 +522,9 @@ pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
     }
 }
 
-/// Fire any enabled `store` triggers configured in the centralized trigger registry whose
-/// `(namespace, key_prefix, include_deletes)` filter matches newly persisted `PeerStore` records.
+/// Fire (or debounce-coalesce) any enabled `store` triggers configured in the centralized trigger
+/// registry whose `(namespace, key_prefix, include_deletes)` filter matches newly persisted
+/// `PeerStore` records.
 pub(super) fn trigger_store_events_for_records(
     records: &[workbench_core::peer_store::StoreRecord],
     source: &str,
@@ -287,6 +546,7 @@ pub(super) fn trigger_store_events_for_records(
     }
 
     let run_store = RunStore::open_default();
+    let now = Instant::now();
     for (trig_name, entry) in &cfg.workflows {
         if !entry.enabled {
             continue;
@@ -299,64 +559,34 @@ pub(super) fn trigger_store_events_for_records(
         {
             continue;
         }
-        let mut matched: Vec<&workbench_core::peer_store::StoreRecord> = records
+        let matched: Vec<&workbench_core::peer_store::StoreRecord> = records
             .iter()
             .filter(|r| store_spec.matches(&r.ns, &r.key, r.deleted))
             .collect();
         if matched.is_empty() {
             continue;
         }
-        matched.sort_by(|a, b| {
-            a.ts_ms
-                .cmp(&b.ts_ms)
-                .then_with(|| a.key.cmp(&b.key))
-                .then_with(|| a.origin_node.cmp(&b.origin_node))
-        });
-
-        let mut dedup_sig = format!("store:{trig_name}");
-        for r in &matched {
-            dedup_sig.push('|');
-            dedup_sig.push_str(&r.ns);
-            dedup_sig.push(':');
-            dedup_sig.push_str(&r.key);
-            dedup_sig.push('@');
-            dedup_sig.push_str(&r.ts_ms.to_string());
-            dedup_sig.push('#');
-            dedup_sig.push_str(&r.origin_node);
-            if r.deleted {
-                dedup_sig.push_str("!del");
-            }
+        if store_spec.debounce_secs > 0 {
+            enqueue_store_debounce_batch(
+                trig_name,
+                &matched,
+                source,
+                store_spec.debounce_secs,
+                store_spec.effective_max_wait_secs(),
+                now,
+            );
+        } else {
+            let raw_count = matched.len() as u64;
+            let _ = dispatch_store_trigger_batch(
+                &run_store,
+                trig_name,
+                entry,
+                matched,
+                source,
+                raw_count,
+                false,
+            );
         }
-        let dedup_key = format!(
-            "store:{trig_name}:{}",
-            anix_workflow::sha256_hex(dedup_sig.as_bytes())
-        );
-        let primary = matched[matched.len() - 1];
-
-        let payload = serde_json::json!({
-            "trigger": "store",
-            "workflow": trig_name,
-            "source": source,
-            "namespace": primary.ns,
-            "key": primary.key,
-            "origin_node": primary.origin_node,
-            "ts_ms": primary.ts_ms,
-            "deleted": primary.deleted,
-            "value": primary.value,
-            "records": matched,
-        });
-        let raw_bytes = serde_json::to_vec_pretty(&payload).ok();
-        let _ = dispatch_trigger_entry(
-            &run_store,
-            trig_name,
-            entry,
-            "store",
-            BTreeMap::new(),
-            raw_bytes,
-            Some(primary.origin_node.clone()),
-            Some(&dedup_key),
-            entry.max_policy.clone(),
-        );
     }
 }
 
@@ -621,6 +851,10 @@ pub(super) struct UpsertTriggerRequest {
     store_include_deletes: bool,
     #[serde(default)]
     store_allow_self: bool,
+    #[serde(default)]
+    store_debounce_secs: u64,
+    #[serde(default)]
+    store_max_wait_secs: u64,
     #[serde(default)]
     max_policy: Option<String>,
 }
@@ -895,11 +1129,18 @@ pub(super) async fn api_put_trigger(
                 },
                 None => None,
             };
+            let (debounce_secs, max_wait_secs) =
+                match validate_store_debounce(req.store_debounce_secs, req.store_max_wait_secs) {
+                    Ok(v) => v,
+                    Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+                };
             Some(StoreTriggerSpec {
                 namespace,
                 key_prefix,
                 include_deletes: req.store_include_deletes,
                 allow_self_trigger: req.store_allow_self,
+                debounce_secs,
+                max_wait_secs,
             })
         }
         None => None,
@@ -1110,5 +1351,61 @@ pub(super) async fn api_unified_webhook(
     ) {
         Ok(outcome) => (outcome.http_status(), Json(outcome.to_json(trig_name))).into_response(),
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::peer_store::StoreRecord;
+
+    fn mk_rec(ns: &str, key: &str, ts_ms: u64, val: serde_json::Value) -> StoreRecord {
+        StoreRecord {
+            ns: ns.to_owned(),
+            key: key.to_owned(),
+            value: val,
+            ts_ms,
+            origin_node: "local-node".to_owned(),
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn pending_store_batch_coalesces_by_key_and_respects_quiet_window_and_max_wait() {
+        let t0 = Instant::now();
+        let r1 = mk_rec("materials", "text/personal/inbox/a.md", 100, serde_json::json!({"v": 1}));
+        let r2 = mk_rec("materials", "text/personal/inbox/b.md", 110, serde_json::json!({"v": 1}));
+        let r3 = mk_rec("materials", "text/personal/inbox/a.md", 120, serde_json::json!({"v": 2}));
+
+        let mut batch = PendingStoreBatch {
+            by_key: BTreeMap::new(),
+            event_count: 0,
+            source: "http:put".into(),
+            first_seen: t0,
+            last_seen: t0,
+            debounce_secs: 5,
+            max_wait_secs: 12,
+        };
+        batch.absorb(&[&r1], "http:put", t0, 5, 12);
+        assert!(!batch.is_due(t0 + Duration::from_secs(4)));
+        assert!(batch.is_due(t0 + Duration::from_secs(5)));
+
+        // Another write at t0+4s slides the quiet window out to t0+9s.
+        batch.absorb(&[&r2], "http:put", t0 + Duration::from_secs(4), 5, 12);
+        assert!(!batch.is_due(t0 + Duration::from_secs(8)));
+        assert!(batch.is_due(t0 + Duration::from_secs(9)));
+
+        // Sustained writes at t0+8s and t0+11s cannot starve past max_wait_secs (t0+12s).
+        batch.absorb(&[&r3], "http:put", t0 + Duration::from_secs(8), 5, 12);
+        assert!(!batch.is_due(t0 + Duration::from_secs(11)));
+        assert!(batch.is_due(t0 + Duration::from_secs(12)));
+
+        // Deduplicated by (ns, key) with latest ts_ms winning, while preserving raw event_count.
+        assert_eq!(batch.by_key.len(), 2);
+        assert_eq!(batch.event_count, 3);
+        assert_eq!(
+            batch.by_key[&("materials".into(), "text/personal/inbox/a.md".into())].value,
+            serde_json::json!({"v": 2})
+        );
     }
 }

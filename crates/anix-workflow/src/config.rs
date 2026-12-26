@@ -105,6 +105,15 @@ pub struct HiveTriggerSpec {
     pub max_policy: Option<String>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Maximum configurable quiet-window debounce for PeerStore triggers (1 hour).
+pub const MAX_STORE_DEBOUNCE_SECS: u64 = 3600;
+/// Maximum configurable ceiling on continuous-write debounce wait (24 hours).
+pub const MAX_STORE_MAX_WAIT_SECS: u64 = 86_400;
+
 /// Event-driven trigger firing whenever matching records change in PeerStore
 /// (local writes, Hive peer pushes, or anti-entropy sync merges).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +130,15 @@ pub struct StoreTriggerSpec {
     /// (default `false` to prevent self-trigger feedback loops).
     #[serde(default)]
     pub allow_self_trigger: bool,
+    /// Quiet-window debounce in seconds (`0` = immediate dispatch). When `> 0`, bursts of
+    /// matching PeerStore writes are coalesced per key (latest record wins) and dispatched once
+    /// writes stay quiet for `debounce_secs`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub debounce_secs: u64,
+    /// Optional hard upper bound in seconds on total debounce delay during sustained bursts
+    /// (prevents starvation). When `0` and `debounce_secs > 0`, defaults to `min(debounce_secs * 4, 3600)`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_wait_secs: u64,
 }
 
 impl StoreTriggerSpec {
@@ -140,6 +158,52 @@ impl StoreTriggerSpec {
         }
         true
     }
+
+    /// Effective hard upper bound on debounce delay in seconds (`0` when debouncing is disabled).
+    pub fn effective_max_wait_secs(&self) -> u64 {
+        if self.debounce_secs == 0 {
+            return 0;
+        }
+        if self.max_wait_secs > 0 {
+            self.max_wait_secs.max(self.debounce_secs)
+        } else {
+            self.debounce_secs
+                .saturating_mul(4)
+                .min(MAX_STORE_DEBOUNCE_SECS)
+                .max(self.debounce_secs)
+        }
+    }
+
+    /// Attach validated debounce & max-wait settings to this trigger spec.
+    pub fn with_debounce(mut self, debounce_secs: u64, max_wait_secs: u64) -> Result<Self, String> {
+        let (d, m) = validate_store_debounce(debounce_secs, max_wait_secs)?;
+        self.debounce_secs = d;
+        self.max_wait_secs = m;
+        Ok(self)
+    }
+}
+
+/// Validate `(debounce_secs, max_wait_secs)` bounds for a PeerStore trigger.
+pub fn validate_store_debounce(debounce_secs: u64, max_wait_secs: u64) -> Result<(u64, u64), String> {
+    if debounce_secs > MAX_STORE_DEBOUNCE_SECS {
+        return Err(format!(
+            "store trigger debounce_secs must be <= {MAX_STORE_DEBOUNCE_SECS}"
+        ));
+    }
+    if max_wait_secs > MAX_STORE_MAX_WAIT_SECS {
+        return Err(format!(
+            "store trigger max_wait_secs must be <= {MAX_STORE_MAX_WAIT_SECS}"
+        ));
+    }
+    if debounce_secs == 0 {
+        return Ok((0, 0));
+    }
+    if max_wait_secs > 0 && max_wait_secs < debounce_secs {
+        return Err(format!(
+            "store trigger max_wait_secs ({max_wait_secs}) must be >= debounce_secs ({debounce_secs})"
+        ));
+    }
+    Ok((debounce_secs, max_wait_secs))
 }
 
 /// Validate a PeerStore namespace identifier (`[a-z0-9][a-z0-9._-]{0,63}`).
@@ -200,6 +264,8 @@ pub fn parse_store_trigger_arg(
         key_prefix,
         include_deletes,
         allow_self_trigger,
+        debounce_secs: 0,
+        max_wait_secs: 0,
     })
 }
 
@@ -767,20 +833,34 @@ mod tests {
 
     #[test]
     fn store_trigger_spec_parses_matches_and_roundtrips_toml() {
-        let s1 = parse_store_trigger_arg("board:msg/gpu/", false, false).unwrap();
+        let s1 = parse_store_trigger_arg("board:msg/gpu/", false, false)
+            .unwrap()
+            .with_debounce(15, 60)
+            .unwrap();
         assert_eq!(s1.namespace, "board");
         assert_eq!(s1.key_prefix.as_deref(), Some("msg/gpu/"));
         assert!(!s1.include_deletes);
         assert!(!s1.allow_self_trigger);
+        assert_eq!(s1.debounce_secs, 15);
+        assert_eq!(s1.max_wait_secs, 60);
+        assert_eq!(s1.effective_max_wait_secs(), 60);
         assert!(s1.matches("board", "msg/gpu/task-1", false));
         assert!(!s1.matches("board", "msg/gpu/task-1", true));
         assert!(!s1.matches("board", "msg/other/task-1", false));
         assert!(!s1.matches("tech_tree", "msg/gpu/task-1", false));
 
-        let s2 = parse_store_trigger_arg("board", true, true).unwrap();
+        let s2 = parse_store_trigger_arg("board", true, true)
+            .unwrap()
+            .with_debounce(10, 0)
+            .unwrap();
         assert_eq!(s2.key_prefix, None);
         assert!(s2.matches("board", "anything", true));
         assert!(s2.allow_self_trigger);
+        assert_eq!(s2.effective_max_wait_secs(), 40);
+
+        assert!(validate_store_debounce(3601, 0).is_err());
+        assert!(validate_store_debounce(20, 10).is_err());
+        assert_eq!(validate_store_debounce(0, 99).unwrap(), (0, 0));
 
         assert!(parse_store_trigger_arg("../escape", false, false).is_err());
         assert!(parse_store_trigger_arg("board:../escape", false, false).is_err());

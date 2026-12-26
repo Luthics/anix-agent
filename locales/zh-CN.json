@@ -885,6 +885,7 @@
     "bots.trig_webhook_slug": "Webhook 路径标识（可选）",
     "bots.trig_store_ns": "Store 命名空间",
     "bots.trig_store_prefix": "键前缀",
+    "bots.trig_store_debounce": "防抖合并 (秒)",
     "bots.trig_prompt": "唤醒提示词",
     "bots.trig_prompt_ph": "检查状态并仅在需要人工处理时汇报。",
     "bots.save_trigger": "保存触发器",

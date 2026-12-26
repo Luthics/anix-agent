@@ -77,6 +77,7 @@ interface TriggerFormState {
   hiveAllow: string;
   storeNamespace: string;
   storeKeyPrefix: string;
+  storeDebounceSecs: string;
   storeIncludeDeletes: boolean;
   storeAllowSelf: boolean;
   maxPolicy: '' | 'plan' | 'ask' | 'auto';
@@ -371,6 +372,7 @@ export function WorkflowsView({
       hiveAllow: '',
       storeNamespace: '',
       storeKeyPrefix: '',
+      storeDebounceSecs: '',
       storeIncludeDeletes: false,
       storeAllowSelf: false,
       maxPolicy: 'ask',
@@ -391,6 +393,8 @@ export function WorkflowsView({
       hiveAllow: tr.hive?.allow?.join(', ') ?? '',
       storeNamespace: tr.store?.namespace ?? '',
       storeKeyPrefix: tr.store?.key_prefix ?? '',
+      storeDebounceSecs:
+        tr.store?.debounce_secs && tr.store.debounce_secs > 0 ? String(tr.store.debounce_secs) : '',
       storeIncludeDeletes: Boolean(tr.store?.include_deletes),
       storeAllowSelf: Boolean(tr.store?.allow_self_trigger),
       maxPolicy: (tr.max_policy as TriggerFormState['maxPolicy']) ?? '',
@@ -421,6 +425,11 @@ export function WorkflowsView({
         hive_allow: hiveAllow,
         store_namespace: triggerForm.storeNamespace.trim() || null,
         store_key_prefix: triggerForm.storeKeyPrefix.trim() || null,
+        store_debounce_secs:
+          Number.isFinite(Number.parseInt(triggerForm.storeDebounceSecs, 10)) &&
+          Number.parseInt(triggerForm.storeDebounceSecs, 10) > 0
+            ? Number.parseInt(triggerForm.storeDebounceSecs, 10)
+            : 0,
         store_include_deletes: triggerForm.storeIncludeDeletes,
         store_allow_self: triggerForm.storeAllowSelf,
         max_policy: triggerForm.maxPolicy || null,
@@ -864,6 +873,21 @@ export function WorkflowsView({
                       placeholder="msg/tasks/"
                       onChange={(e) =>
                         setTriggerForm((f) => (f ? { ...f, storeKeyPrefix: e.target.value } : f))
+                      }
+                    />
+                  </label>
+                  <label className="anix-wf-input-field">
+                    <span>{t('bots.trig_store_debounce')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={3600}
+                      value={triggerForm.storeDebounceSecs}
+                      placeholder="0"
+                      onChange={(e) =>
+                        setTriggerForm((f) =>
+                          f ? { ...f, storeDebounceSecs: e.target.value } : f,
+                        )
                       }
                     />
                   </label>

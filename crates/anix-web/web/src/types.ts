@@ -1000,6 +1000,8 @@ export interface WorkflowTriggerDto {
     key_prefix?: string | null;
     include_deletes?: boolean;
     allow_self_trigger?: boolean;
+    debounce_secs?: number;
+    max_wait_secs?: number;
   } | null;
   max_policy?: string | null;
 }
@@ -1146,6 +1148,8 @@ export interface UpsertWorkflowTriggerRequestDto {
   store_key_prefix?: string | null;
   store_include_deletes?: boolean;
   store_allow_self?: boolean;
+  store_debounce_secs?: number;
+  store_max_wait_secs?: number;
   max_policy?: 'plan' | 'ask' | 'auto' | null;
 }
 
@@ -1621,6 +1625,8 @@ export interface UnifiedTriggerDto {
     key_prefix?: string | null;
     include_deletes: boolean;
     allow_self_trigger: boolean;
+    debounce_secs?: number;
+    max_wait_secs?: number;
   } | null;
   max_policy?: string | null;
 }
@@ -1772,5 +1778,7 @@ export interface UpsertTriggerRequestDto {
   store_key_prefix?: string | null;
   store_include_deletes?: boolean;
   store_allow_self?: boolean;
+  store_debounce_secs?: number;
+  store_max_wait_secs?: number;
   max_policy?: string | null;
 }

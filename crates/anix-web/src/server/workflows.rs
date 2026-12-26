@@ -14,7 +14,8 @@ use anix_workflow::config::{
     ConcurrencyPolicy, HiveTriggerSpec, MissedTriggerPolicy, StoreTriggerSpec, WebhookTriggerSpec,
     WorkflowTriggerEntry, default_workflows_config_path, generate_webhook_secret,
     load_workflows_config, matches_hive_allowlist, save_workflows_config,
-    validate_store_key_prefix, validate_store_namespace, validate_webhook_slug,
+    validate_store_debounce, validate_store_key_prefix, validate_store_namespace,
+    validate_webhook_slug,
 };
 use anix_workflow::proc_tree::is_pid_alive;
 use anix_workflow::runner::spawn_detached_run_process;
@@ -1255,6 +1256,10 @@ pub(super) struct UpsertWorkflowTriggerRequest {
     #[serde(default)]
     store_allow_self: bool,
     #[serde(default)]
+    store_debounce_secs: u64,
+    #[serde(default)]
+    store_max_wait_secs: u64,
+    #[serde(default)]
     max_policy: Option<String>,
 }
 
@@ -1437,11 +1442,18 @@ pub(super) async fn api_put_workflow_trigger(
                 },
                 None => None,
             };
+            let (debounce_secs, max_wait_secs) =
+                match validate_store_debounce(req.store_debounce_secs, req.store_max_wait_secs) {
+                    Ok(v) => v,
+                    Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+                };
             Some(StoreTriggerSpec {
                 namespace,
                 key_prefix,
                 include_deletes: req.store_include_deletes,
                 allow_self_trigger: req.store_allow_self,
+                debounce_secs,
+                max_wait_secs,
             })
         }
         None => None,

@@ -233,6 +233,12 @@ pub enum WfCommand {
         /// Allow writes made by this same workflow (`ANIX_WF_NAME`) to re-trigger `--on-store` (default false).
         #[arg(long = "store-allow-self")]
         store_allow_self: bool,
+        /// Quiet-window debounce in seconds for `--on-store` bursts (0 = immediate dispatch).
+        #[arg(long = "store-debounce", default_value_t = 0)]
+        store_debounce_secs: u64,
+        /// Optional maximum wait ceiling in seconds during sustained `--on-store` bursts.
+        #[arg(long = "store-max-wait", default_value_t = 0)]
+        store_max_wait_secs: u64,
         /// Maximum agent approval policy permitted when triggered (`plan` | `ask` | `auto`).
         #[arg(long = "max-policy")]
         max_policy: Option<String>,
@@ -403,6 +409,8 @@ pub fn run(args: WfCliArgs) -> ExitCode {
             on_store,
             store_include_deletes,
             store_allow_self,
+            store_debounce_secs,
+            store_max_wait_secs,
             max_policy,
             concurrency,
             cwd,
@@ -417,6 +425,8 @@ pub fn run(args: WfCliArgs) -> ExitCode {
             on_store,
             store_include_deletes,
             store_allow_self,
+            store_debounce_secs,
+            store_max_wait_secs,
             max_policy,
             &concurrency,
             cwd,
@@ -827,6 +837,8 @@ fn run_enable(
     on_store: Option<String>,
     store_include_deletes: bool,
     store_allow_self: bool,
+    store_debounce_secs: u64,
+    store_max_wait_secs: u64,
     max_policy: Option<String>,
     concurrency_raw: &str,
     cwd_override: Option<PathBuf>,
@@ -911,7 +923,9 @@ fn run_enable(
 
     let store_spec: Option<StoreTriggerSpec> = match on_store {
         Some(ref raw) => {
-            match parse_store_trigger_arg(raw, store_include_deletes, store_allow_self) {
+            match parse_store_trigger_arg(raw, store_include_deletes, store_allow_self)
+                .and_then(|s| s.with_debounce(store_debounce_secs, store_max_wait_secs))
+            {
                 Ok(spec) => Some(spec),
                 Err(err) => {
                     eprintln!("anix-agent wf enable: {err}");
@@ -991,10 +1005,16 @@ fn run_enable(
                 None => st.namespace.clone(),
             };
             println!(
-                "  store trigger:  {filter} (concurrency={}, include_deletes={}, allow_self={})",
+                "  store trigger:  {filter} (concurrency={}, include_deletes={}, allow_self={}, debounce={}s{})",
                 entry.concurrency.as_str(),
                 st.include_deletes,
-                st.allow_self_trigger
+                st.allow_self_trigger,
+                st.debounce_secs,
+                if st.max_wait_secs > 0 {
+                    format!(", max_wait={}s", st.max_wait_secs)
+                } else {
+                    String::new()
+                }
             );
         }
     }
