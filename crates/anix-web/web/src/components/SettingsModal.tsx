@@ -355,6 +355,66 @@ export function SettingsModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, suppressEscape, onClose]);
 
+  const normNavQ = navQuery.trim().toLowerCase();
+
+  const pinnedNavIdSet = useMemo(() => {
+    const resolved = resolveSidebarNav(
+      installedPlugins,
+      displayPrefs.sidebarPinnedNavIds,
+      hostDefaultPinnedNav,
+    );
+    return new Set<string>(resolved.pinned.map((i) => i.id));
+  }, [installedPlugins, displayPrefs.sidebarPinnedNavIds, hostDefaultPinnedNav]);
+
+  const workspaceModules = useMemo(() => {
+    const items = buildSidebarNavRegistry(installedPlugins).filter(
+      (item): item is Exclude<SidebarNavItem, { kind: 'settings' }> => item.kind !== 'settings',
+    );
+    const coreLabel = (view: CoreNavView): { label: string; icon: React.ReactNode } => {
+      switch (view) {
+        case 'bots':
+          return { label: t('nav.bots'), icon: <Bot size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'schedules':
+          return { label: t('nav.schedules'), icon: <CalendarClock size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'hive':
+          return { label: t('nav.hive'), icon: <Network size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'tasks':
+          return { label: t('nav.tasks'), icon: <Activity size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'workflows':
+          return { label: t('nav.workflows'), icon: <Workflow size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'usage':
+          return { label: t('nav.usage'), icon: <BarChart3 size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+      }
+    };
+    return items
+      .map((item) => {
+        if (item.kind === 'core') {
+          const meta = coreLabel(item.view);
+          return {
+            id: item.id,
+            label: meta.label,
+            icon: meta.icon,
+            searchText: `${item.id} ${meta.label}`.toLowerCase(),
+            open: () => {
+              onClose();
+              onOpenCoreView?.(item.view);
+            },
+          };
+        }
+        return {
+          id: item.id,
+          label: item.label,
+          icon: <span className="anix-settings-nav-ico">{renderPluginIcon(item.icon, 15)}</span>,
+          searchText: `${item.id} ${item.label} ${item.description}`.toLowerCase(),
+          open: () => {
+            onClose();
+            onOpenPlugin?.(item.pluginId, item.menuId);
+          },
+        };
+      })
+      .filter((entry) => !normNavQ || entry.searchText.includes(normNavQ));
+  }, [installedPlugins, normNavQ, onClose, onOpenCoreView, onOpenPlugin, t]);
+
   if (!open) return null;
 
   const targetLabel =
@@ -762,7 +822,6 @@ export function SettingsModal({
   };
   const currentTabMeta = tabMeta[tab];
   const activeNodeDisplay = targetNodeId ?? localNodeId ?? t('common.this_computer');
-  const normNavQ = navQuery.trim().toLowerCase();
   const matchesNav = (id: SettingsTab, label: string) =>
     !normNavQ ||
     label.toLowerCase().includes(normNavQ) ||
@@ -786,15 +845,6 @@ export function SettingsModal({
       setTab(hits[0]);
     }
   };
-
-  const pinnedNavIdSet = useMemo(() => {
-    const resolved = resolveSidebarNav(
-      installedPlugins,
-      displayPrefs.sidebarPinnedNavIds,
-      hostDefaultPinnedNav,
-    );
-    return new Set<string>(resolved.pinned.map((i) => i.id));
-  }, [installedPlugins, displayPrefs.sidebarPinnedNavIds, hostDefaultPinnedNav]);
 
   const handleToggleSidebarPin = (navId: string) => {
     const next = togglePinSidebarNav(
@@ -843,55 +893,6 @@ export function SettingsModal({
       </div>
     );
   };
-
-  const workspaceModules = useMemo(() => {
-    const items = buildSidebarNavRegistry(installedPlugins).filter(
-      (item): item is Exclude<SidebarNavItem, { kind: 'settings' }> => item.kind !== 'settings',
-    );
-    const coreLabel = (view: CoreNavView): { label: string; icon: React.ReactNode } => {
-      switch (view) {
-        case 'bots':
-          return { label: t('nav.bots'), icon: <Bot size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
-        case 'schedules':
-          return { label: t('nav.schedules'), icon: <CalendarClock size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
-        case 'hive':
-          return { label: t('nav.hive'), icon: <Network size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
-        case 'tasks':
-          return { label: t('nav.tasks'), icon: <Activity size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
-        case 'workflows':
-          return { label: t('nav.workflows'), icon: <Workflow size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
-        case 'usage':
-          return { label: t('nav.usage'), icon: <BarChart3 size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
-      }
-    };
-    return items
-      .map((item) => {
-        if (item.kind === 'core') {
-          const meta = coreLabel(item.view);
-          return {
-            id: item.id,
-            label: meta.label,
-            icon: meta.icon,
-            searchText: `${item.id} ${meta.label}`.toLowerCase(),
-            open: () => {
-              onClose();
-              onOpenCoreView?.(item.view);
-            },
-          };
-        }
-        return {
-          id: item.id,
-          label: item.label,
-          icon: <span className="anix-settings-nav-ico">{renderPluginIcon(item.icon, 15)}</span>,
-          searchText: `${item.id} ${item.label} ${item.description}`.toLowerCase(),
-          open: () => {
-            onClose();
-            onOpenPlugin?.(item.pluginId, item.menuId);
-          },
-        };
-      })
-      .filter((entry) => !normNavQ || entry.searchText.includes(normNavQ));
-  }, [installedPlugins, normNavQ, onClose, onOpenCoreView, onOpenPlugin, t]);
 
   const showGeneralGroup = matchesNav('display', t('settings.tab_display'));
   const showNodeGroup =
