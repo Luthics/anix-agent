@@ -1621,13 +1621,16 @@ pub fn build_bot_wakeup_context_with_goals(
            * When woken by a background event (cron, timer, webhook, store, hive, or request_reply), your run is **silent by default** and hidden from the human's main chat view. Do NOT narrate routine no-op checks. Only message the human explicitly when there is something worth sharing:\n\
              `anix-agent bot say {} [--level ambient|interrupt|digest] [--title \"<short>\"] [--goal <goal_id>] \"<concise message>\"`\n\
          - **Persistent Goals (cross-session commitments)**:\n\
-           `anix-agent bot goal {} ls | add \"<title>\" [--desired \"<criteria>\"] [--timer <id>] | update <goal_id> --status active|waiting|blocked|done --note \"<delta>\" | done <goal_id>`\n\
+           `anix-agent bot goal ls {} | add {} \"<title>\" [--desired \"<criteria>\"] [--timer <id>] | update {} <goal_id> --status active|waiting|blocked|done --note \"<delta>\" | done {} <goal_id>`\n\
            (Closing a goal automatically cancels its linked self-timer.)\n\
          - **Persistent Memory File**: `{}` (update directly when durable findings/state change).\n\
          - **Self-Schedule Future Wakeup**: `anix-agent bot schedule {} --in <dur> \"<prompt>\"` (e.g. `15m`, `2h`, `1d`).\n\
          - **Non-Blocking Ask Human**: MCP `request_user_input_async(title, prompt, choices)` or `anix-agent bot ask {} --title \"<short>\" [--choice \"A\"] \"<question>\"`.\n\
          - **Non-Blocking Propose Action** (human-only confirmation before executing): `anix-agent bot propose {} --title \"<short>\" --prompt \"<why>\" [--cmd \"<shell command>\"]`.\n\
            Both `ask` and `propose` return immediately with `{{\"status\":\"sent_to_user\"}}` so you can finish independent work or hibernate cleanly.\n",
+        spec.id,
+        spec.id,
+        spec.id,
         spec.id,
         spec.id,
         memory_path.display(),

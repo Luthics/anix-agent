@@ -3660,6 +3660,10 @@ impl WorkbenchEngine {
             sess.meta.source = Some(format!("bot:{bot_id}"));
             sess.meta.muted_in_sidebar = mute_in_sidebar;
             sess.meta.updated_at = workbench_proto::now_rfc3339();
+            if !sess.persisted {
+                let _ = std::fs::create_dir_all(&sess.session_dir);
+                sess.persisted = true;
+            }
             sess.persist_meta_if_materialized();
             sess.meta.clone()
         };

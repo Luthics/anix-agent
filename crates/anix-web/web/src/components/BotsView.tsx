@@ -362,6 +362,26 @@ export function BotsView({
     [botGoals],
   );
   const botMessages = useMemo(() => detail?.messages ?? [], [detail?.messages]);
+  const timerById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const tm of detail?.timers ?? []) {
+      if (tm.fire_at_unix) map.set(tm.id, tm.fire_at_unix);
+    }
+    return map;
+  }, [detail?.timers]);
+
+  const fmtTimerChip = (timerId: string): string => {
+    const fireAt = timerById.get(timerId);
+    if (!fireAt) return timerId;
+    try {
+      return new Date(fireAt * 1000).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return timerId;
+    }
+  };
 
   const pureProjection = useMemo(
     () => projectBotPureChat(botMessages, liveChatBound ? activeSnapshot : null),
@@ -858,20 +878,24 @@ export function BotsView({
                     <span className="anix-bots-roster-copy">
                       <span className="anix-bots-roster-top">
                         <span className="anix-bots-roster-name">{item.bot.name}</span>
-                        {(item.pending_requests ?? 0) > 0 && (
-                          <span className="anix-bots-roster-pill warn">
-                            {item.pending_requests}
-                          </span>
-                        )}
+                        <span className="anix-bots-roster-badges">
+                          {(item.open_goals_count ?? 0) > 0 && (
+                            <span
+                              className="anix-bots-roster-pill goal"
+                              title={t('bots.roster_goals', { count: item.open_goals_count ?? 0 })}
+                            >
+                              <Target size={9.5} />
+                              <span>{item.open_goals_count}</span>
+                            </span>
+                          )}
+                          {(item.pending_requests ?? 0) > 0 && (
+                            <span className="anix-bots-roster-pill warn">
+                              {item.pending_requests}
+                            </span>
+                          )}
+                        </span>
                       </span>
-                      <span className="anix-bots-roster-slug">
-                        @{item.bot.id}
-                        {(item.open_goals_count ?? 0) > 0 && (
-                          <span className="anix-bots-roster-meta-sep">
-                            · {t('bots.roster_goals', { count: item.open_goals_count ?? 0 })}
-                          </span>
-                        )}
-                      </span>
+                      <span className="anix-bots-roster-slug">@{item.bot.id}</span>
                     </span>
                   </button>
                   <button
@@ -948,12 +972,14 @@ export function BotsView({
               <div className="anix-bots-chat-hdr-actions">
                 <button
                   type="button"
-                  className={`anix-btn subtle sm${goalsOpen ? ' is-active' : ''}`}
+                  data-testid="bot-goals-btn"
+                  aria-expanded={goalsOpen}
+                  className={`anix-btn subtle sm anix-bots-hdr-btn${goalsOpen ? ' is-active' : ''}`}
                   title={t('bots.goals_btn')}
                   onClick={() => setGoalsOpen((v) => !v)}
                 >
                   <Target size={13} />
-                  <span>{t('bots.goals_btn')}</span>
+                  <span className="anix-bots-hdr-btn-lbl">{t('bots.goals_btn')}</span>
                   {openGoals.length > 0 && (
                     <span className="anix-bots-tab-count">{openGoals.length}</span>
                   )}
@@ -961,15 +987,16 @@ export function BotsView({
                 {detail.bot.session_id && (
                   <button
                     type="button"
-                    className={`anix-btn subtle sm anix-bots-inspect-btn${detail.busy ? ' is-busy' : ''}`}
+                    data-testid="bot-underlying-btn"
+                    className={`anix-btn subtle sm anix-bots-hdr-btn anix-bots-inspect-btn${detail.busy ? ' is-busy' : ''}`}
                     title={t('bots.underlying_session_tip')}
                     onClick={() =>
                       onOpenUnderlyingSession(effectiveNodeId, detail.bot.session_id!)
                     }
                   >
                     <Terminal size={12.5} />
-                    <span>{t('bots.underlying_session_btn')}</span>
-                    <ExternalLink size={11} style={{ opacity: 0.65 }} />
+                    <span className="anix-bots-hdr-btn-lbl">{t('bots.underlying_session_btn')}</span>
+                    <ExternalLink size={11} className="anix-bots-hdr-ext" style={{ opacity: 0.65 }} />
                   </button>
                 )}
                 <button
@@ -982,11 +1009,12 @@ export function BotsView({
                 </button>
                 <button
                   type="button"
-                  className={`anix-btn sm${drawerOpen ? ' primary' : ''}`}
+                  data-testid="bot-config-btn"
+                  className={`anix-btn sm anix-bots-hdr-btn${drawerOpen ? ' primary' : ''}`}
                   onClick={() => setDrawerOpen((v) => !v)}
                 >
                   <SlidersHorizontal size={13} />
-                  <span>{t('bots.config_drawer_btn')}</span>
+                  <span className="anix-bots-hdr-btn-lbl">{t('bots.config_drawer_btn')}</span>
                 </button>
               </div>
             </header>
@@ -1016,7 +1044,7 @@ export function BotsView({
                       onClick={() => setShowGoalDesired((v) => !v)}
                       title={t('bots.goals_desired_ph')}
                     >
-                      <Plus size={12} />
+                      <span>{t('bots.goals_desired_btn')}</span>
                     </button>
                     <button
                       type="button"
@@ -1073,9 +1101,12 @@ export function BotsView({
                                 {g.desired_state && <span>{g.desired_state}</span>}
                                 {g.note && <span>{g.note}</span>}
                                 {g.linked_timer_id && (
-                                  <span className="anix-bot-goal-timer">
+                                  <span
+                                    className="anix-bot-goal-timer"
+                                    title={fmtUnix(timerById.get(g.linked_timer_id)) || g.linked_timer_id}
+                                  >
                                     <Clock size={10.5} />
-                                    <span>{g.linked_timer_id}</span>
+                                    <span>{fmtTimerChip(g.linked_timer_id)}</span>
                                   </span>
                                 )}
                               </div>
@@ -1265,7 +1296,7 @@ export function BotsView({
                     />
 
                     {liveChatBound ? (
-                      <div style={{ width: '100%', maxWidth: 740 }}>{liveComposerSlot}</div>
+                      <div className="anix-bots-welcome-composer">{liveComposerSlot}</div>
                     ) : (
                       <div className="anix-bots-wake" style={{ width: '100%', maxWidth: 720 }}>
                         <Sparkles size={15} className="anix-bots-wake-ico" />
@@ -1484,7 +1515,7 @@ export function BotsView({
                   <div className="anix-bots-card-top">
                     <span className="anix-bots-section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <Layers size={13} />
-                      <span>{t('bots.rollover_btn')}</span>
+                      <span>{t('bots.rollover_section_title')}</span>
                     </span>
                     <button
                       type="button"
@@ -1500,11 +1531,24 @@ export function BotsView({
                   <p className="anix-bots-section-sub" style={{ margin: 0, lineHeight: 1.45 }}>
                     {t('bots.rollover_tip')}
                   </p>
-                  {(detail.bot.previous_session_ids?.length ?? 0) > 0 && (
+                  {(detail.bot.session_id || (detail.bot.previous_session_ids?.length ?? 0) > 0) && (
                     <div className="anix-bot-prev-sessions">
                       <span className="anix-bots-field-label">{t('bots.previous_sessions')}</span>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-                        {detail.bot.previous_session_ids!.slice().reverse().map((psid) => (
+                        {detail.bot.session_id && (
+                          <button
+                            type="button"
+                            className="anix-bots-code-chip ok"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() =>
+                              onOpenUnderlyingSession(effectiveNodeId, detail.bot.session_id!)
+                            }
+                          >
+                            <span>{t('bots.current_session')}: {detail.bot.session_id}</span>
+                            <ExternalLink size={10} />
+                          </button>
+                        )}
+                        {(detail.bot.previous_session_ids ?? []).slice().reverse().map((psid) => (
                           <button
                             key={psid}
                             type="button"

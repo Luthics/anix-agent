@@ -297,6 +297,10 @@
     "expires_at": 1799592000,
     "label": "MacBook Chrome",
     "last_used_at": 1797100000,
+    "principal": {
+      "kind": "local_owner"
+    },
+    "provider": "local-pairing",
     "session_id": "ws-01",
     "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
   }

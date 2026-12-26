@@ -3082,6 +3082,14 @@ export function App() {
         onClose={() => setCommandPaletteOpen(false)}
         activeView={activeView}
         installedPlugins={installedPlugins}
+        bots={botsList}
+        onSelectBot={handleSelectBot}
+        canPromoteToBot={Boolean(
+          activeView === 'chat' &&
+            snapshot?.persisted &&
+            !(activeSessionMeta?.source ?? '').startsWith('bot:'),
+        )}
+        onPromoteToBot={() => setPromoteBotOpen(true)}
         sidebarPinnedNavIds={displayPrefs.sidebarPinnedNavIds}
         hostDefaultPinnedNav={host?.default_pinned_nav ?? null}
         onSelectPlugin={handleSelectPlugin}

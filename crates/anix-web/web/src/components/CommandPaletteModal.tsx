@@ -47,7 +47,7 @@ import {
   formatCtrlDigitShortcut,
   getCtrlDigitForNavId,
 } from '../lib/sidebarNav';
-import type { GlobalMeshNode, InstalledPluginDto } from '../types';
+import type { BotListItemDto, GlobalMeshNode, InstalledPluginDto } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
 
@@ -58,6 +58,10 @@ interface CommandPaletteModalProps {
   onClose: () => void;
   activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
   installedPlugins?: InstalledPluginDto[];
+  bots?: BotListItemDto[];
+  onSelectBot?: (botId: string) => void;
+  canPromoteToBot?: boolean;
+  onPromoteToBot?: () => void;
   sidebarPinnedNavIds?: string[] | null;
   hostDefaultPinnedNav?: string[] | null;
   onSelectPlugin?: (pluginId: string, menuId?: string | null) => void;
@@ -155,6 +159,10 @@ export function CommandPaletteModal({
   onClose,
   activeView,
   installedPlugins = [],
+  bots = [],
+  onSelectBot,
+  canPromoteToBot = false,
+  onPromoteToBot,
   sidebarPinnedNavIds = null,
   hostDefaultPinnedNav = null,
   onSelectPlugin,
@@ -518,6 +526,34 @@ export function CommandPaletteModal({
           searchText: 'bots always on autonomous daemon schedule cron webhook a2a agent card memory',
           onSelect: () => runAndClose(() => onChangeView(activeView === 'bots' ? 'chat' : 'bots')),
         },
+        ...(canPromoteToBot && onPromoteToBot
+          ? [
+              {
+                id: 'act:promote-to-bot',
+                title: t('header.promote_to_bot'),
+                subtitle: t('header.promote_to_bot_tip'),
+                icon: <Bot size={15} />,
+                searchText: 'promote convert session bot always on goals memory rollover',
+                onSelect: () => runAndClose(onPromoteToBot),
+              },
+            ]
+          : []),
+        ...(onSelectBot
+          ? bots.map((b) => ({
+              id: `act:bot:${b.bot.id}`,
+              title: b.bot.name,
+              subtitle:
+                b.bot.description ||
+                `@${b.bot.id}${
+                  (b.open_goals_count ?? 0) > 0
+                    ? ` · ${t('bots.roster_goals', { count: b.open_goals_count ?? 0 })}`
+                    : ''
+                }`,
+              icon: <Bot size={15} />,
+              searchText: `bot ${b.bot.id} ${b.bot.name} ${b.bot.description} ${(b.bot.tags ?? []).join(' ')}`.toLowerCase(),
+              onSelect: () => runAndClose(() => onSelectBot(b.bot.id)),
+            }))
+          : []),
         {
           id: 'act:schedules',
           title: activeView === 'schedules' ? t('cmdk.act_chat') : t('cmdk.act_schedules'),
@@ -758,6 +794,10 @@ export function CommandPaletteModal({
     transcriptMode,
     activeView,
     installedPlugins,
+    bots,
+    onSelectBot,
+    canPromoteToBot,
+    onPromoteToBot,
     sidebarPinnedNavIds,
     onSelectPlugin,
     unreadNotifications,

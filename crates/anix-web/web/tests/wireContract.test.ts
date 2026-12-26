@@ -47,6 +47,8 @@ describe('Rust <-> TypeScript wire contract', () => {
     expect(webSession.session_id).toBe('ws-01');
     expect(webSession.last_used_at).toBe(1797100000);
     expect(webSession.user_agent).toContain('Macintosh');
+    expect(webSession.provider).toBe('local-pairing');
+    expect(webSession.principal).toEqual({ kind: 'local_owner' });
   });
 
   test('frontend projectors consume real serialized Rust DTOs cleanly', () => {

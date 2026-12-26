@@ -1,7 +1,22 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { Check, HelpCircle, Send, ShieldAlert, X } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import type { AsyncQuestionDto, BotRequestDto } from '../types';
+
+/** Render lightweight inline `code` spans cleanly without raw backticks. */
+function renderInlineCodeText(text: string) {
+  const parts = text.split(/(`[^`\n]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.length >= 2 && part.startsWith('`') && part.endsWith('`')) {
+      return (
+        <code key={idx} className="anix-async-q-code">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
 
 interface AsyncQuestionsBannerProps {
   questions: AsyncQuestionDto[];
@@ -105,7 +120,7 @@ export function AsyncQuestionsBanner({
                 </button>
               )}
             </div>
-            {q.prompt && <div className="anix-async-q-prompt">{q.prompt}</div>}
+            {q.prompt && <div className="anix-async-q-prompt">{renderInlineCodeText(q.prompt)}</div>}
             {!canApprove ? (
               <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
                 {t('bots.approval_restricted')}
@@ -191,7 +206,9 @@ export function AsyncQuestionsBanner({
                 </button>
               )}
             </div>
-            {req.prompt && <div className="anix-async-q-prompt">{req.prompt}</div>}
+            {req.prompt && (
+              <div className="anix-async-q-prompt">{renderInlineCodeText(req.prompt)}</div>
+            )}
             {req.action?.cmd && <pre className="anix-bots-code-pre">{req.action.cmd}</pre>}
             {!canApprove ? (
               <div style={{ fontSize: 12, color: 'var(--anix-alias-label-tertiary)' }}>
