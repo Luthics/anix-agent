@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
+  BarChart3,
+  Bot,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   Cpu,
@@ -28,11 +32,20 @@ import {
   Sun,
   Trash2,
   Upload,
+  Workflow,
   X,
 } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import { playNotificationChime } from '../lib/notifySound';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
+import { renderPluginIcon } from '../lib/pluginIcon';
+import {
+  buildSidebarNavRegistry,
+  resolveSidebarNav,
+  togglePinSidebarNav,
+  type CoreNavView,
+  type SidebarNavItem,
+} from '../lib/sidebarNav';
 import { LocaleSection } from './LocaleSection';
 import { PluginsSection } from './PluginsSection';
 import { ThemeSection, type ThemeController } from './ThemeSection';
@@ -66,7 +79,7 @@ import {
   type TranscriptMode,
 } from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
-import type { GlobalMeshNode } from '../types';
+import type { GlobalMeshNode, InstalledPluginDto } from '../types';
 
 export type SettingsTab = 'display' | 'plugins' | 'providers' | 'anix' | 'agent' | 'cluster';
 
@@ -77,6 +90,8 @@ interface SettingsModalProps {
   initialTab?: SettingsTab;
   localNodeId: string | null;
   gateways: GlobalMeshNode[];
+  installedPlugins?: InstalledPluginDto[];
+  hostDefaultPinnedNav?: string[] | null;
   displayPrefs: DisplayPrefs;
   onUpdateDisplayPrefs: (patch: Partial<DisplayPrefs>) => void;
   onResetDisplayPrefs: () => void;
@@ -85,6 +100,7 @@ interface SettingsModalProps {
   themeController?: ThemeController;
   onClose: () => void;
   onOpenSecurity?: () => void;
+  onOpenCoreView?: (view: CoreNavView) => void;
   onOpenPlugin?: (pluginId: string, menuId?: string | null) => void;
   onPluginsChanged?: () => void;
   onConfigChanged?: (nodeId: string | null) => void;
@@ -163,6 +179,8 @@ export function SettingsModal({
   initialTab = 'providers',
   localNodeId,
   gateways,
+  installedPlugins = [],
+  hostDefaultPinnedNav = null,
   displayPrefs,
   onUpdateDisplayPrefs,
   onResetDisplayPrefs,
@@ -171,6 +189,7 @@ export function SettingsModal({
   themeController,
   onClose,
   onOpenSecurity,
+  onOpenCoreView,
   onOpenPlugin,
   onPluginsChanged,
   onConfigChanged,
@@ -768,6 +787,25 @@ export function SettingsModal({
     }
   };
 
+  const pinnedNavIdSet = useMemo(() => {
+    const resolved = resolveSidebarNav(
+      installedPlugins,
+      displayPrefs.sidebarPinnedNavIds,
+      hostDefaultPinnedNav,
+    );
+    return new Set<string>(resolved.pinned.map((i) => i.id));
+  }, [installedPlugins, displayPrefs.sidebarPinnedNavIds, hostDefaultPinnedNav]);
+
+  const handleToggleSidebarPin = (navId: string) => {
+    const next = togglePinSidebarNav(
+      installedPlugins,
+      displayPrefs.sidebarPinnedNavIds,
+      navId,
+      hostDefaultPinnedNav,
+    );
+    onUpdateDisplayPrefs({ sidebarPinnedNavIds: next });
+  };
+
   const renderNavBtn = (
     id: SettingsTab,
     label: string,
@@ -775,21 +813,85 @@ export function SettingsModal({
     autoOn = false,
   ) => {
     if (!matchesNav(id, label)) return null;
+    const navId = `settings:${id}`;
+    const isPinned = pinnedNavIdSet.has(navId);
     return (
-      <button
-        key={id}
-        type="button"
-        className={`anix-settings-nav-btn${tab === id ? ' active' : ''}`}
-        onClick={() => setTab(id)}
-      >
-        <Icon size={15} strokeWidth={1.75} className="anix-settings-nav-ico" />
-        <span className="anix-settings-nav-label">{label}</span>
-        {autoOn && (
-          <span className="anix-settings-sync-dot" title={t('settings.auto_sync_enabled_tip')} />
-        )}
-      </button>
+      <div key={id} className={`anix-settings-nav-row${isPinned ? ' is-pinned' : ''}`}>
+        <button
+          type="button"
+          className={`anix-settings-nav-btn${tab === id ? ' active' : ''}`}
+          onClick={() => setTab(id)}
+        >
+          <Icon size={15} strokeWidth={1.75} className="anix-settings-nav-ico" />
+          <span className="anix-settings-nav-label">{label}</span>
+          {autoOn && (
+            <span className="anix-settings-sync-dot" title={t('settings.auto_sync_enabled_tip')} />
+          )}
+        </button>
+        <button
+          type="button"
+          className={`anix-settings-pin-btn${isPinned ? ' is-pinned' : ''}`}
+          title={isPinned ? t('settings.unpin_from_sidebar') : t('settings.pin_to_sidebar')}
+          aria-label={isPinned ? t('settings.unpin_from_sidebar') : t('settings.pin_to_sidebar')}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleToggleSidebarPin(navId);
+          }}
+        >
+          {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
+        </button>
+      </div>
     );
   };
+
+  const workspaceModules = useMemo(() => {
+    const items = buildSidebarNavRegistry(installedPlugins).filter(
+      (item): item is Exclude<SidebarNavItem, { kind: 'settings' }> => item.kind !== 'settings',
+    );
+    const coreLabel = (view: CoreNavView): { label: string; icon: React.ReactNode } => {
+      switch (view) {
+        case 'bots':
+          return { label: t('nav.bots'), icon: <Bot size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'schedules':
+          return { label: t('nav.schedules'), icon: <CalendarClock size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'hive':
+          return { label: t('nav.hive'), icon: <Network size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'tasks':
+          return { label: t('nav.tasks'), icon: <Activity size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'workflows':
+          return { label: t('nav.workflows'), icon: <Workflow size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+        case 'usage':
+          return { label: t('nav.usage'), icon: <BarChart3 size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
+      }
+    };
+    return items
+      .map((item) => {
+        if (item.kind === 'core') {
+          const meta = coreLabel(item.view);
+          return {
+            id: item.id,
+            label: meta.label,
+            icon: meta.icon,
+            searchText: `${item.id} ${meta.label}`.toLowerCase(),
+            open: () => {
+              onClose();
+              onOpenCoreView?.(item.view);
+            },
+          };
+        }
+        return {
+          id: item.id,
+          label: item.label,
+          icon: <span className="anix-settings-nav-ico">{renderPluginIcon(item.icon, 15)}</span>,
+          searchText: `${item.id} ${item.label} ${item.description}`.toLowerCase(),
+          open: () => {
+            onClose();
+            onOpenPlugin?.(item.pluginId, item.menuId);
+          },
+        };
+      })
+      .filter((entry) => !normNavQ || entry.searchText.includes(normNavQ));
+  }, [installedPlugins, normNavQ, onClose, onOpenCoreView, onOpenPlugin, t]);
 
   const showGeneralGroup = matchesNav('display', t('settings.tab_display'));
   const showNodeGroup =
@@ -901,19 +1003,70 @@ export function SettingsModal({
             <div className="anix-settings-nav-group">
               <div className="anix-settings-group-label">{t('settings.group_cluster')}</div>
               {renderNavBtn('cluster', t('settings.tab_hive'), Network)}
-              {showSecurityItem && onOpenSecurity && (
-                <button
-                  type="button"
-                  className="anix-settings-nav-btn"
-                  onClick={() => {
-                    onClose();
-                    onOpenSecurity();
-                  }}
-                >
-                  <ShieldCheck size={15} strokeWidth={1.75} className="anix-settings-nav-ico" />
-                  <span className="anix-settings-nav-label">{t('sidebar.security_label')}</span>
-                </button>
-              )}
+              {showSecurityItem && onOpenSecurity && (() => {
+                const secNavId = 'settings:security';
+                const secPinned = pinnedNavIdSet.has(secNavId);
+                return (
+                  <div className={`anix-settings-nav-row${secPinned ? ' is-pinned' : ''}`}>
+                    <button
+                      type="button"
+                      className="anix-settings-nav-btn"
+                      onClick={() => {
+                        onClose();
+                        onOpenSecurity();
+                      }}
+                    >
+                      <ShieldCheck size={15} strokeWidth={1.75} className="anix-settings-nav-ico" />
+                      <span className="anix-settings-nav-label">{t('sidebar.security_label')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`anix-settings-pin-btn${secPinned ? ' is-pinned' : ''}`}
+                      title={secPinned ? t('settings.unpin_from_sidebar') : t('settings.pin_to_sidebar')}
+                      aria-label={secPinned ? t('settings.unpin_from_sidebar') : t('settings.pin_to_sidebar')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleSidebarPin(secNavId);
+                      }}
+                    >
+                      {secPinned ? <PinOff size={12} /> : <Pin size={12} />}
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          {workspaceModules.length > 0 && (
+            <div className="anix-settings-nav-group">
+              <div className="anix-settings-group-label">{t('settings.group_workspace')}</div>
+              {workspaceModules.map((mod) => {
+                const isPinned = pinnedNavIdSet.has(mod.id);
+                return (
+                  <div key={mod.id} className={`anix-settings-nav-row${isPinned ? ' is-pinned' : ''}`}>
+                    <button
+                      type="button"
+                      className="anix-settings-nav-btn"
+                      onClick={mod.open}
+                    >
+                      {mod.icon}
+                      <span className="anix-settings-nav-label">{mod.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`anix-settings-pin-btn${isPinned ? ' is-pinned' : ''}`}
+                      title={isPinned ? t('settings.unpin_from_sidebar') : t('settings.pin_to_sidebar')}
+                      aria-label={isPinned ? t('settings.unpin_from_sidebar') : t('settings.pin_to_sidebar')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleSidebarPin(mod.id);
+                      }}
+                    >
+                      {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

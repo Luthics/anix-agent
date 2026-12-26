@@ -1203,6 +1203,15 @@ export function App() {
               handleChangeView('chat');
             } else if (target.kind === 'core') {
               handleChangeView(target.view);
+            } else if (target.kind === 'settings') {
+              if (target.section === 'security') {
+                setSecurityInitialTab('nodes');
+                setSecurityModalOpen(true);
+              } else {
+                setSettingsTargetNodeId(activeNodeId);
+                setSettingsInitialTab(target.section);
+                setSettingsModalOpen(true);
+              }
             } else {
               handleSelectPlugin(target.pluginId, target.menuId);
             }
@@ -1860,15 +1869,18 @@ export function App() {
         onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}
-        onOpenSettings={() => {
+        onOpenSettings={(tab) => {
           setSettingsTargetNodeId(activeNodeId);
-          setSettingsInitialTab('display');
+          setSettingsInitialTab(tab ?? 'display');
           setSettingsModalOpen(true);
         }}
         onOpenSecurity={() => {
           setSecurityInitialTab('nodes');
           setSecurityModalOpen(true);
         }}
+        activeSettingsSection={
+          securityModalOpen ? 'security' : settingsModalOpen ? settingsInitialTab : null
+        }
         displayPrefs={displayPrefs}
         onChangeSidebarPinnedNavIds={(ids) =>
           updateDisplayPrefs({ sidebarPinnedNavIds: ids })
@@ -2472,6 +2484,8 @@ export function App() {
         initialTab={settingsInitialTab}
         localNodeId={hiveMesh.mesh?.local_node_id ?? null}
         gateways={hiveMesh.gateways}
+        installedPlugins={installedPlugins}
+        hostDefaultPinnedNav={host?.default_pinned_nav ?? null}
         displayPrefs={displayPrefs}
         onUpdateDisplayPrefs={updateDisplayPrefs}
         onResetDisplayPrefs={resetDisplayPrefs}
@@ -2482,6 +2496,9 @@ export function App() {
         onOpenSecurity={() => {
           setSecurityInitialTab('nodes');
           setSecurityModalOpen(true);
+        }}
+        onOpenCoreView={(view) => {
+          handleChangeView(view);
         }}
         onOpenPlugin={(pluginId, menuId) => {
           handleSelectPlugin(pluginId, menuId ?? null, null);

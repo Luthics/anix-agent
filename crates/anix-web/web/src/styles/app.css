@@ -7864,6 +7864,48 @@ body[data-anix-dark] .anix-ns-policy-hint.is-warn {
   pointer-events: none;
 }
 
+.anix-settings-nav-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.anix-settings-nav-row .anix-settings-nav-btn {
+  padding-right: 30px;
+}
+
+.anix-settings-pin-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--anix-alias-label-caption);
+  opacity: 0;
+  transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+}
+
+.anix-settings-nav-row:hover .anix-settings-pin-btn,
+.anix-settings-nav-row:focus-within .anix-settings-pin-btn,
+.anix-settings-pin-btn.is-pinned {
+  opacity: 0.72;
+}
+
+.anix-settings-pin-btn.is-pinned {
+  color: var(--anix-alias-accent-primary);
+}
+
+.anix-settings-pin-btn:hover {
+  opacity: 1 !important;
+  background: var(--anix-alias-interactive-bg-hover);
+  color: var(--anix-alias-label-primary);
+}
+
 .anix-settings-nav-btn {
   width: 100%;
   height: 33px;
@@ -8441,6 +8483,10 @@ body[data-anix-dark] .anix-ns-policy-hint.is-warn {
     font-size: 12.5px;
   }
 
+  .anix-settings-nav-row .anix-settings-nav-btn {
+    padding-right: 28px;
+  }
+
   .anix-settings-body {
     padding: 20px 16px 40px;
   }
@@ -8455,6 +8501,10 @@ body[data-anix-dark] .anix-ns-policy-hint.is-warn {
 
   .anix-msg-actions {
     opacity: 1;
+  }
+
+  .anix-settings-pin-btn {
+    opacity: 0.72;
   }
 }
 

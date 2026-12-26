@@ -2,6 +2,15 @@ import type { InstalledPluginDto, PluginMenuSpecDto } from '../types';
 
 export type CoreNavView = 'bots' | 'schedules' | 'hive' | 'tasks' | 'workflows' | 'usage';
 
+export type SettingsNavView =
+  | 'display'
+  | 'plugins'
+  | 'providers'
+  | 'anix'
+  | 'agent'
+  | 'cluster'
+  | 'security';
+
 export const CORE_NAV_VIEWS: readonly CoreNavView[] = [
   'bots',
   'schedules',
@@ -9,6 +18,16 @@ export const CORE_NAV_VIEWS: readonly CoreNavView[] = [
   'tasks',
   'workflows',
   'usage',
+];
+
+export const SETTINGS_NAV_VIEWS: readonly SettingsNavView[] = [
+  'display',
+  'plugins',
+  'providers',
+  'anix',
+  'agent',
+  'cluster',
+  'security',
 ];
 
 export const DEFAULT_CORE_PINNED_IDS: readonly string[] = [
@@ -21,6 +40,7 @@ export const DEFAULT_CORE_PINNED_IDS: readonly string[] = [
 
 export type SidebarNavItem =
   | { id: `core:${CoreNavView}`; kind: 'core'; view: CoreNavView }
+  | { id: `settings:${SettingsNavView}`; kind: 'settings'; section: SettingsNavView }
   | {
       id: `plugin:${string}`;
       kind: 'plugin';
@@ -36,12 +56,15 @@ export type SidebarNavItem =
 
 export interface ResolvedSidebarNav {
   pinned: SidebarNavItem[];
+  /** Unpinned workspace items (`core:*` & `plugin:*`), surfaced in Settings & More. */
   overflow: SidebarNavItem[];
+  /** Unpinned `settings:*` items (naturally live inside Settings' left rail). */
+  overflowSettings: Extract<SidebarNavItem, { kind: 'settings' }>[];
   isCustomized: boolean;
 }
 
 const VALID_NAV_ID_RE =
-  /^(core:(bots|schedules|hive|tasks|workflows|usage)|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
+  /^(core:(bots|schedules|hive|tasks|workflows|usage)|settings:(display|plugins|providers|anix|agent|cluster|security)|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
 
 export function pluginNavId(pluginId: string, menuId?: string | null): `plugin:${string}` {
   return menuId ? `plugin:${pluginId}:${menuId}` : `plugin:${pluginId}`;
@@ -112,7 +135,12 @@ export function buildSidebarNavRegistry(
       });
     }
   }
-  return [...coreItems, ...pluginItems];
+  const settingsItems: SidebarNavItem[] = SETTINGS_NAV_VIEWS.map((section) => ({
+    id: `settings:${section}` as const,
+    kind: 'settings',
+    section,
+  }));
+  return [...coreItems, ...pluginItems, ...settingsItems];
 }
 
 /** Compute the default pinned IDs when the user has not customized their sidebar yet. */
@@ -164,8 +192,12 @@ export function resolveSidebarNav(
     pinned.push(item);
   }
 
-  const overflow = catalog.filter((item) => !pinnedSet.has(item.id));
-  return { pinned, overflow, isCustomized };
+  const overflow = catalog.filter((item) => item.kind !== 'settings' && !pinnedSet.has(item.id));
+  const overflowSettings = catalog.filter(
+    (item): item is Extract<SidebarNavItem, { kind: 'settings' }> =>
+      item.kind === 'settings' && !pinnedSet.has(item.id),
+  );
+  return { pinned, overflow, overflowSettings, isCustomized };
 }
 
 /**

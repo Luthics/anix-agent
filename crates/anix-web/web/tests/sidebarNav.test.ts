@@ -32,7 +32,7 @@ function mkPlugin(id: string, hasUi = true): InstalledPluginDto {
 describe('sidebarNav unified registry & customization', () => {
   const plugins = [mkPlugin('board'), mkPlugin('desktop-view'), mkPlugin('cli-only', false)];
 
-  test('registry includes all core views and only has_ui plugins', () => {
+  test('registry includes all core views, has_ui plugins, and isomorphic settings views', () => {
     const reg = buildSidebarNavRegistry(plugins);
     expect(reg.map((i) => i.id)).toEqual([
       'core:bots',
@@ -43,6 +43,13 @@ describe('sidebarNav unified registry & customization', () => {
       'core:usage',
       'plugin:board',
       'plugin:desktop-view',
+      'settings:display',
+      'settings:plugins',
+      'settings:providers',
+      'settings:anix',
+      'settings:agent',
+      'settings:cluster',
+      'settings:security',
     ]);
   });
 
@@ -220,6 +227,13 @@ describe('sidebarNav unified registry & customization', () => {
       'plugin:eidren:tickets',
       'plugin:eidren:materials',
       'plugin:board',
+      'settings:display',
+      'settings:plugins',
+      'settings:providers',
+      'settings:anix',
+      'settings:agent',
+      'settings:cluster',
+      'settings:security',
     ]);
 
     const resolved = resolveSidebarNav([eidren, mkPlugin('board')], null);
@@ -272,5 +286,18 @@ describe('sidebarNav unified registry & customization', () => {
     const emptyHost = resolveSidebarNav([eidren], null, []);
     expect(emptyHost.pinned).toEqual([]);
     expect(emptyHost.overflow.map((i) => i.id)).toContain('core:bots');
+    expect(emptyHost.overflowSettings.map((i) => i.id)).toContain('settings:plugins');
+
+    // Settings items are isomorphic: can be pinned to top-left sidebar and bound to Ctrl+2..9.
+    const pinnedWithSettings = togglePinSidebarNav([eidren], hostOverride, 'settings:plugins');
+    expect(pinnedWithSettings).toEqual([...hostOverride, 'settings:plugins']);
+    const resolvedWithSettings = resolveSidebarNav([eidren], pinnedWithSettings);
+    expect(resolvedWithSettings.pinned.map((i) => i.id)).toContain('settings:plugins');
+    expect(resolvedWithSettings.overflowSettings.map((i) => i.id)).not.toContain('settings:plugins');
+    expect(resolveCtrlDigitTarget([eidren], pinnedWithSettings, 5)).toEqual({
+      id: 'settings:plugins',
+      kind: 'settings',
+      section: 'plugins',
+    });
   });
 });

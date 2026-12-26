@@ -11,6 +11,7 @@ import {
   Copy,
   Cpu,
   Folder,
+  KeyRound,
   Laptop,
   Layers,
   LayoutGrid,
@@ -22,14 +23,17 @@ import {
   Moon,
   MoreHorizontal,
   Network,
+  Palette,
   PanelLeft,
   Pin,
   PinOff,
+  Puzzle,
   RotateCcw,
   Search,
   Server,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   SquarePen,
   Sun,
   Trash2,
@@ -61,9 +65,11 @@ import {
   formatCtrlDigitShortcut,
   reorderPinnedSidebarNav,
   resolveSidebarNav,
+  type SettingsNavView,
   type SidebarNavItem,
   togglePinSidebarNav,
 } from '../lib/sidebarNav';
+import type { SettingsTab } from './SettingsModal';
 import {
   buildSidebarTree,
   EMPTY_PROJECT_ORDER,
@@ -118,8 +124,9 @@ interface SidebarProps {
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (tab?: SettingsTab) => void;
   onOpenSecurity?: () => void;
+  activeSettingsSection?: SettingsNavView | null;
   displayPrefs: DisplayPrefs;
   onChangeSidebarPinnedNavIds?: (ids: string[] | null) => void;
   activeLightNodeId?: string | null;
@@ -239,6 +246,7 @@ export function Sidebar({
   onChangeTheme,
   onOpenSettings,
   onOpenSecurity,
+  activeSettingsSection = null,
   displayPrefs,
   onChangeSidebarPinnedNavIds,
   activeLightNodeId = null,
@@ -292,6 +300,69 @@ export function Sidebar({
         badgeTone: badgeText || badgeDot ? badgeTone : null,
         onActivate: () => {
           onSelectPlugin?.(item.pluginId, item.menuId);
+          if (isMobile) onCloseMobile();
+        },
+      };
+    }
+    if (item.kind === 'settings') {
+      const settingsMeta: Record<
+        SettingsNavView,
+        { label: string; tip: string; icon: ReactNode; open: () => void }
+      > = {
+        display: {
+          label: t('settings.tab_display'),
+          tip: t('settings.sub_display'),
+          icon: <Palette size={iconSize} strokeWidth={1.75} />,
+          open: () => onOpenSettings?.('display'),
+        },
+        plugins: {
+          label: t('settings.tab_plugins'),
+          tip: t('settings.sub_plugins'),
+          icon: <Puzzle size={iconSize} strokeWidth={1.75} />,
+          open: () => onOpenSettings?.('plugins'),
+        },
+        providers: {
+          label: t('settings.tab_providers'),
+          tip: t('settings.sub_providers'),
+          icon: <KeyRound size={iconSize} strokeWidth={1.75} />,
+          open: () => onOpenSettings?.('providers'),
+        },
+        anix: {
+          label: t('settings.tab_anix'),
+          tip: t('settings.sub_anix'),
+          icon: <Cpu size={iconSize} strokeWidth={1.75} />,
+          open: () => onOpenSettings?.('anix'),
+        },
+        agent: {
+          label: t('settings.tab_agent'),
+          tip: t('settings.sub_agent'),
+          icon: <SlidersHorizontal size={iconSize} strokeWidth={1.75} />,
+          open: () => onOpenSettings?.('agent'),
+        },
+        cluster: {
+          label: t('settings.tab_hive'),
+          tip: t('settings.sub_cluster'),
+          icon: <Network size={iconSize} strokeWidth={1.75} />,
+          open: () => onOpenSettings?.('cluster'),
+        },
+        security: {
+          label: t('sidebar.security_label'),
+          tip: t('header.security_tip'),
+          icon: <ShieldCheck size={iconSize} strokeWidth={1.75} />,
+          open: () => onOpenSecurity?.(),
+        },
+      };
+      const sm = settingsMeta[item.section];
+      return {
+        label: sm.label,
+        title: withShortcut(sm.tip),
+        icon: sm.icon,
+        isActive: activeSettingsSection === item.section,
+        badge: null as string | null,
+        badgeDot: false,
+        badgeTone: null as string | null,
+        onActivate: () => {
+          sm.open();
           if (isMobile) onCloseMobile();
         },
       };
@@ -1339,7 +1410,7 @@ export function Sidebar({
             type="button"
             className="anix-rail-btn"
             title={t('header.settings_tip')}
-            onClick={onOpenSettings}
+            onClick={() => onOpenSettings()}
           >
             <Settings size={16} />
           </button>
@@ -1626,8 +1697,16 @@ export function Sidebar({
                   <button
                     type="button"
                     className="anix-nav-pin-btn"
-                    title={t('sidebar.nav_unpin')}
-                    aria-label={t('sidebar.nav_unpin')}
+                    title={
+                      item.kind === 'settings'
+                        ? t('settings.unpin_from_sidebar')
+                        : t('sidebar.nav_unpin')
+                    }
+                    aria-label={
+                      item.kind === 'settings'
+                        ? t('settings.unpin_from_sidebar')
+                        : t('sidebar.nav_unpin')
+                    }
                     onClick={(e) => {
                       e.stopPropagation();
                       handleTogglePinNav(item.id);
@@ -1722,6 +1801,21 @@ export function Sidebar({
                   <span>{t('header.search')}</span>
                   <kbd className="anix-header-more-kbd">⌘K</kbd>
                 </button>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="anix-sidebar-pop-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onOpenSettings('display');
+                      if (isMobile) onCloseMobile();
+                    }}
+                  >
+                    <Settings size={14} />
+                    <span>{t('sidebar.more_open_settings')}</span>
+                  </button>
+                )}
                 {resolvedNav.isCustomized && onChangeSidebarPinnedNavIds && (
                   <button
                     type="button"
