@@ -3029,3 +3029,141 @@ async fn themes_api_aggregates_plugin_and_user_themes_and_blocks_css_injection()
         .unwrap();
     assert_eq!(del_resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn plugin_static_assets_use_tiered_cache_control_and_etag_304() {
+    let harness = IsolatedHarness::new();
+    let plugin_dir = harness.engine.plugins_dir().join("cached-ui");
+    fs::create_dir_all(plugin_dir.join("ui/assets")).unwrap();
+    fs::write(plugin_dir.join("ui/index.html"), "<h1>v1</h1>").unwrap();
+    fs::write(
+        plugin_dir.join("ui/assets/index-Ab12Cd34.js"),
+        "console.log('bundle');",
+    )
+    .unwrap();
+    fs::write(plugin_dir.join("ui/logo.svg"), "<svg></svg>").unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        r#"{ "id": "cached-ui", "name": "Cached UI", "entry": "ui/index.html" }"#,
+    )
+    .unwrap();
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. HTML entry returns `private, no-cache` + ETag and honors `If-None-Match` -> 304.
+    let html1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/cached-ui/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html1.status(), StatusCode::OK);
+    assert_eq!(
+        html1.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-cache"
+    );
+    let html_etag = html1
+        .headers()
+        .get(header::ETAG)
+        .expect("html etag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let html_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/cached-ui/ui/index.html")
+                .header(header::IF_NONE_MATCH, &html_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 2. Content-hashed bundle under `assets/` gets `immutable` 1-year cache + ETag + 304.
+    let js1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/cached-ui/ui/assets/index-Ab12Cd34.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js1.status(), StatusCode::OK);
+    assert_eq!(
+        js1.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=31536000, immutable"
+    );
+    let js_etag = js1
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let js_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/cached-ui/ui/assets/index-Ab12Cd34.js")
+                .header(header::IF_NONE_MATCH, &js_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3. Unhashed static asset gets short revalidating cache.
+    let svg1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/cached-ui/ui/logo.svg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svg1.status(), StatusCode::OK);
+    assert_eq!(
+        svg1.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=60, must-revalidate"
+    );
+
+    // 4. Updating the HTML file changes its ETag so stale `If-None-Match` returns fresh 200 OK.
+    fs::write(
+        plugin_dir.join("ui/index.html"),
+        "<h1>v2-updated-content</h1>",
+    )
+    .unwrap();
+    let html2 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/cached-ui/ui/index.html")
+                .header(header::IF_NONE_MATCH, &html_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html2.status(), StatusCode::OK);
+    let html2_body = html2.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&html2_body[..], b"<h1>v2-updated-content</h1>");
+}

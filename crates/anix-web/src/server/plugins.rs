@@ -660,6 +660,68 @@ pub(super) async fn ws_plugin_service_proxy(
     ws_plugin_service_proxy_inner(state, id, subpath, headers, uri, ws).await
 }
 
+fn is_hashed_plugin_asset(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(
+        ext,
+        "js" | "mjs"
+            | "css"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "svg"
+            | "wasm"
+    ) {
+        return false;
+    }
+    // Match Vite / Rollup / Webpack content-hashed assets under `assets/` (e.g. `index-DrKTWXle.js`,
+    // `app.a1b2c3d4.css`) where the final `-<hash>` or `.<hash>` segment is 8+ mixed alnum chars.
+    let in_assets = lower.contains("/assets/") || lower.starts_with("assets/");
+    if !in_assets {
+        return false;
+    }
+    let sep_pos = stem.rfind(['-', '.']);
+    let Some(idx) = sep_pos else {
+        return false;
+    };
+    let hash = &stem[idx + 1..];
+    hash.len() >= 8
+        && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && hash.bytes().any(|b| b.is_ascii_digit())
+        && hash.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn etag_matches_header(if_none_match: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = if_none_match else {
+        return false;
+    };
+    let norm_target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    raw.split(',').any(|cand| {
+        let c = cand.trim();
+        c == "*" || c.strip_prefix("W/").unwrap_or(c) == norm_target
+    })
+}
+
+fn build_file_etag(meta: &std::fs::Metadata) -> Option<String> {
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("\"{len:x}-{mtime:x}\""))
+}
+
 async fn serve_plugin_asset_inner(
     state: AppState,
     headers: HeaderMap,
@@ -670,6 +732,10 @@ async fn serve_plugin_asset_inner(
     if let Err(resp) = check_auth(&state, &headers, token) {
         return resp;
     }
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let plugins_dir = state.engine.plugins_dir();
     let loaded = tokio::task::spawn_blocking(move || {
         let plugin = load_plugin(&plugins_dir, &plugin_id)?;
@@ -688,46 +754,70 @@ async fn serve_plugin_asset_inner(
                 })?,
         };
         let resolved = resolve_contained_plugin_path(&plugin.dir, &rel)?;
-        let bytes = std::fs::read(&resolved)
-            .map_err(|e| format!("read plugin asset `{}`: {e}", resolved.display()))?;
         let mime = mime_guess::from_path(&resolved)
             .first_or_octet_stream()
             .as_ref()
             .to_owned();
-        Ok::<_, String>((bytes, mime))
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| format!("stat plugin asset `{}`: {e}", resolved.display()))?;
+        let etag = build_file_etag(&meta);
+        let cache_control = if mime == "text/html" {
+            "private, no-cache"
+        } else if is_hashed_plugin_asset(&rel) {
+            "private, max-age=31536000, immutable"
+        } else {
+            "private, max-age=60, must-revalidate"
+        };
+        if let Some(ref tag) = etag
+            && etag_matches_header(if_none_match.as_deref(), tag)
+        {
+            return Ok::<_, String>((None, mime, etag, cache_control));
+        }
+        let bytes = std::fs::read(&resolved)
+            .map_err(|e| format!("read plugin asset `{}`: {e}", resolved.display()))?;
+        Ok::<_, String>((Some(bytes), mime, etag, cache_control))
     })
     .await;
 
     match loaded {
-        Ok(Ok((bytes, mime))) => {
-            let content_type = if mime.starts_with("text/")
-                || mime == "application/javascript"
-                || mime == "application/json"
-            {
-                format!("{mime}; charset=utf-8")
-            } else {
-                mime
+        Ok(Ok((maybe_bytes, mime, etag, cache_control))) => {
+            let mut resp = match maybe_bytes {
+                Some(bytes) => {
+                    let content_type = if mime.starts_with("text/")
+                        || mime == "application/javascript"
+                        || mime == "application/json"
+                    {
+                        format!("{mime}; charset=utf-8")
+                    } else {
+                        mime
+                    };
+                    let mut r = (StatusCode::OK, bytes).into_response();
+                    if let Ok(hv) = axum::http::HeaderValue::from_str(&content_type) {
+                        r.headers_mut().insert(header::CONTENT_TYPE, hv);
+                    }
+                    r
+                }
+                None => StatusCode::NOT_MODIFIED.into_response(),
             };
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, content_type),
-                    (
-                        header::CACHE_CONTROL,
-                        "no-store, no-cache, must-revalidate".to_owned(),
-                    ),
-                    (
-                        header::HeaderName::from_static("x-content-type-options"),
-                        "nosniff".to_owned(),
-                    ),
-                    (
-                        header::HeaderName::from_static("content-security-policy"),
-                        "frame-ancestors 'self'".to_owned(),
-                    ),
-                ],
-                bytes,
-            )
-                .into_response()
+            let hdrs = resp.headers_mut();
+            hdrs.insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static(cache_control),
+            );
+            hdrs.insert(
+                header::HeaderName::from_static("x-content-type-options"),
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            hdrs.insert(
+                header::HeaderName::from_static("content-security-policy"),
+                axum::http::HeaderValue::from_static("frame-ancestors 'self'"),
+            );
+            if let Some(tag) = etag
+                && let Ok(hv) = axum::http::HeaderValue::from_str(&tag)
+            {
+                hdrs.insert(header::ETAG, hv);
+            }
+            resp
         }
         Ok(Err(err)) => {
             let status =

@@ -96,21 +96,29 @@ export function PluginHostView({
     };
   }, [plugin, menuId, subpath]);
 
-  // Freeze initial menu/subpath per iframe instance so in-SPA menu or subpath switches push over
-  // `postMessage` instead of tearing down and reloading the iframe when sharing one HTML entrypoint.
+  // Freeze initial menu/subpath/theme per iframe instance so in-SPA menu switches and live
+  // dark/light theme toggles push over DOM injection + `postMessage` without mutating `iframe.src`
+  // or busting browser HTTP caches.
   const iframeKey = resolvedView
     ? `${plugin?.id ?? pluginId}:${resolvedView.entry}:${reloadNonce}`
     : `${pluginId}:empty`;
-  const initialQueryRef = useRef<{ key: string; menuId: string | null; subpath: string | null }>({
+  const initialQueryRef = useRef<{
+    key: string;
+    menuId: string | null;
+    subpath: string | null;
+    theme: 'dark' | 'light';
+  }>({
     key: '',
     menuId: null,
     subpath: null,
+    theme: 'dark',
   });
   if (initialQueryRef.current.key !== iframeKey) {
     initialQueryRef.current = {
       key: iframeKey,
       menuId: resolvedView?.menuId ?? null,
       subpath: resolvedView?.effectiveSubpath ?? null,
+      theme: detectHostTheme(),
     };
   }
 
@@ -308,8 +316,10 @@ export function PluginHostView({
     .join('/');
   const qs = new URLSearchParams();
   qs.set('v', plugin.version);
-  qs.set('r', String(reloadNonce));
-  qs.set('theme', detectHostTheme());
+  if (reloadNonce > 0) {
+    qs.set('r', String(reloadNonce));
+  }
+  qs.set('theme', initialQueryRef.current.theme);
   if (initialQueryRef.current.menuId) {
     qs.set('menu', initialQueryRef.current.menuId);
   }
