@@ -1,10 +1,11 @@
 import type { InstalledPluginDto, PluginMenuSpecDto } from '../types';
 
-export type CoreNavView = 'hive' | 'tasks' | 'workflows' | 'usage';
+export type CoreNavView = 'bots' | 'hive' | 'tasks' | 'workflows' | 'usage';
 
-export const CORE_NAV_VIEWS: readonly CoreNavView[] = ['hive', 'tasks', 'workflows', 'usage'];
+export const CORE_NAV_VIEWS: readonly CoreNavView[] = ['bots', 'hive', 'tasks', 'workflows', 'usage'];
 
 export const DEFAULT_CORE_PINNED_IDS: readonly string[] = [
+  'core:bots',
   'core:hive',
   'core:tasks',
   'core:workflows',
@@ -32,7 +33,7 @@ export interface ResolvedSidebarNav {
 }
 
 const VALID_NAV_ID_RE =
-  /^(core:(hive|tasks|workflows|usage)|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
+  /^(core:(bots|hive|tasks|workflows|usage)|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
 
 export function pluginNavId(pluginId: string, menuId?: string | null): `plugin:${string}` {
   return menuId ? `plugin:${pluginId}:${menuId}` : `plugin:${pluginId}`;

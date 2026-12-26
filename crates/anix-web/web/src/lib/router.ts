@@ -1,5 +1,9 @@
 export type AppRoute =
   | {
+      view: 'bots';
+      botId: string | null;
+    }
+  | {
       view: 'hive';
       selectedHiveNodeId: string | null;
     }
@@ -64,6 +68,13 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
     .split('/')
     .filter((s) => s.length > 0)
     .map(safeDecode);
+
+  if (segs[0] === 'bots') {
+    return {
+      view: 'bots',
+      botId: segs[1] || null,
+    };
+  }
 
   if (segs[0] === 'hive') {
     return {
@@ -138,6 +149,9 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
 
 /** Serialize an `AppRoute` back to a clean root-relative URL path. */
 export function formatAppRoute(route: AppRoute): string {
+  if (route.view === 'bots') {
+    return route.botId ? `/bots/${encodeURIComponent(route.botId)}` : '/bots';
+  }
   if (route.view === 'hive') {
     return route.selectedHiveNodeId
       ? `/hive/${encodeURIComponent(route.selectedHiveNodeId)}`

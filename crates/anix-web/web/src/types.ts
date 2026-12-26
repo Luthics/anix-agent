@@ -1536,3 +1536,164 @@ export interface KillRuntimeTaskRequestDto {
   plugin_id?: string;
   run_id?: string;
 }
+
+export type OutboxLevel = 'digest' | 'ambient' | 'interrupt';
+
+export type BotRuntimeState = 'disabled' | 'running' | 'awake' | 'sleeping';
+
+export interface BotSkillSpecDto {
+  id: string;
+  name: string;
+  description: string;
+  tags?: string[];
+}
+
+export interface BotBindingSpecDto {
+  acp_profile?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  effort?: string | null;
+  cwd?: string | null;
+  policy: 'ask' | 'auto' | 'plan';
+  acp_mode?: string | null;
+  session_mode: 'persistent' | 'per_context';
+  idle_sleep_secs: number;
+  muted_in_sidebar: boolean;
+}
+
+export interface BotSpecDto {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  enabled: boolean;
+  export: 'private' | 'federated' | 'public';
+  skills?: BotSkillSpecDto[];
+  tags?: string[];
+  binding: BotBindingSpecDto;
+  inbound_filters?: string[];
+  outbound_filters?: string[];
+  session_id?: string | null;
+  created_at: string;
+  updated_at: string;
+  last_wake_at?: string | null;
+  wake_count: number;
+}
+
+export interface BotEnvelopeDto {
+  id: string;
+  bot_id: string;
+  kind: string;
+  trust: string;
+  source: string;
+  created_at_unix: number;
+  fire_at_unix?: number | null;
+  prompt: string;
+  payload?: unknown;
+  dedup_key?: string | null;
+}
+
+export interface UnifiedTriggerDto {
+  name: string;
+  target_kind: 'bot' | 'workflow';
+  target:
+    | { kind: 'bot'; bot_id: string; prompt: string }
+    | { kind: 'workflow'; path: string; cwd?: string | null };
+  path?: string | null;
+  cwd?: string | null;
+  enabled: boolean;
+  schedule?: string | null;
+  fire_at_unix?: number | null;
+  fired_at_unix?: number | null;
+  concurrency: 'skip' | 'queue' | 'replace';
+  missed_trigger: 'skip' | 'catch_up_once';
+  webhook?: {
+    slug: string;
+    path: string;
+    legacy_path?: string;
+    configured: boolean;
+  } | null;
+  hive?: { allow: string[]; max_policy?: string | null } | null;
+  store?: {
+    namespace: string;
+    key_prefix?: string | null;
+    include_deletes: boolean;
+    allow_self_trigger: boolean;
+  } | null;
+  max_policy?: string | null;
+}
+
+export interface BotListItemDto {
+  bot: BotSpecDto;
+  state: BotRuntimeState;
+  worker_alive: boolean;
+  busy: boolean;
+  pending_inbox: number;
+  scheduled_timers: number;
+  trigger_count: number;
+  memory_bytes: number;
+}
+
+export interface BotDetailDto extends BotListItemDto {
+  memory: string;
+  timers: BotEnvelopeDto[];
+  triggers: UnifiedTriggerDto[];
+  agent_card: Record<string, unknown>;
+}
+
+export interface BotBindingPatchDto {
+  acp_profile?: string;
+  model?: string;
+  provider?: string;
+  effort?: string;
+  cwd?: string;
+  policy?: 'ask' | 'auto' | 'plan';
+  acp_mode?: string;
+  session_mode?: 'persistent' | 'per_context';
+  idle_sleep_secs?: number;
+  muted_in_sidebar?: boolean;
+}
+
+export interface CreateBotRequestDto {
+  id: string;
+  name?: string;
+  description?: string;
+  instructions?: string;
+  enabled?: boolean;
+  export?: 'private' | 'federated' | 'public';
+  tags?: string[];
+  binding?: BotBindingPatchDto;
+  memory?: string;
+}
+
+export interface UpdateBotRequestDto {
+  name?: string;
+  description?: string;
+  instructions?: string;
+  enabled?: boolean;
+  export?: 'private' | 'federated' | 'public';
+  tags?: string[];
+  binding?: BotBindingPatchDto;
+}
+
+export interface UpsertTriggerRequestDto {
+  target_kind: 'bot' | 'workflow';
+  bot_id?: string;
+  prompt?: string;
+  path?: string;
+  cwd?: string;
+  enabled?: boolean;
+  schedule?: string | null;
+  fire_at_unix?: number | null;
+  delay_secs?: number | null;
+  concurrency?: 'skip' | 'queue' | 'replace';
+  webhook_slug?: string | null;
+  rotate_webhook_secret?: boolean;
+  clear_webhook?: boolean;
+  hive_allow?: string[];
+  store_namespace?: string | null;
+  store_key_prefix?: string | null;
+  store_include_deletes?: boolean;
+  store_allow_self?: boolean;
+  max_policy?: string | null;
+}

@@ -6,6 +6,7 @@
 
 pub mod approve;
 pub mod attention;
+pub mod bots;
 pub mod cluster_config;
 pub mod config;
 pub mod hostclient;

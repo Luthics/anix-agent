@@ -15,6 +15,8 @@ fn main() -> ExitCode {
         Some(SubCommand::Acp { command }) => return anix_acp::cli::run(*command),
         Some(SubCommand::Store(args)) => return anix_web::run_store(*args),
         Some(SubCommand::Plugin(args)) => return anix_web::run_plugin(*args),
+        Some(SubCommand::Bot(args)) => return anix_web::run_bot(*args),
+        Some(SubCommand::Trigger(args)) => return anix_web::run_trigger(*args),
         Some(SubCommand::ApproveWrap {
             ipc,
             worker_id,

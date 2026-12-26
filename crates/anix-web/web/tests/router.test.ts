@@ -22,6 +22,11 @@ describe('parseAppRoute & formatAppRoute', () => {
   });
 
   test('parses hive, usage, iot, and legacy #/hive hash routes', () => {
+    expect(parseAppRoute('/bots')).toEqual({ view: 'bots', botId: null });
+    expect(parseAppRoute('/bots/ops-watchdog')).toEqual({
+      view: 'bots',
+      botId: 'ops-watchdog',
+    });
     expect(parseAppRoute('/hive')).toEqual({ view: 'hive', selectedHiveNodeId: null });
     expect(parseAppRoute('/hive/cdn-01')).toEqual({
       view: 'hive',
@@ -77,6 +82,8 @@ describe('parseAppRoute & formatAppRoute', () => {
       { view: 'chat', nodeId: null, sessionId: 's-local-1' },
       { view: 'chat', nodeId: 'node with space', sessionId: null },
       { view: 'chat', nodeId: 'node/a', sessionId: 's-1' },
+      { view: 'bots', botId: null },
+      { view: 'bots', botId: 'ops-watchdog' },
       { view: 'hive', selectedHiveNodeId: null },
       { view: 'hive', selectedHiveNodeId: 'cdn-01' },
       { view: 'usage', usageNodeId: null },

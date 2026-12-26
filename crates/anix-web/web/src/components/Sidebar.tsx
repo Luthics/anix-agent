@@ -83,8 +83,8 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
-  activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
-  onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
+  activeView: 'chat' | 'bots' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
+  onChangeView: (view: 'chat' | 'bots' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
   installedPlugins?: InstalledPluginDto[];
   activePluginId?: string | null;
   activePluginMenuId?: string | null;
@@ -295,6 +295,20 @@ export function Sidebar({
       };
     }
     switch (item.view) {
+      case 'bots':
+        return {
+          label: t('nav.bots'),
+          title: withShortcut(t('sidebar.bots_tip')),
+          icon: <Bot size={iconSize} strokeWidth={1.75} />,
+          isActive: activeView === 'bots',
+          badge: null as string | null,
+          badgeDot: false,
+          badgeTone: null as string | null,
+          onActivate: () => {
+            onChangeView(activeView === 'bots' ? 'chat' : 'bots');
+            if (isMobile) onCloseMobile();
+          },
+        };
       case 'hive':
         return {
           label: t('nav.hive'),

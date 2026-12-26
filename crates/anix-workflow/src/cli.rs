@@ -928,8 +928,11 @@ fn run_enable(
         cwd: cwd_override
             .or_else(|| existing.as_ref().and_then(|e| e.cwd.clone()))
             .or(Some(cwd)),
+        target: None,
         enabled: true,
         schedule: schedule.or_else(|| existing.as_ref().and_then(|e| e.schedule.clone())),
+        fire_at_unix: existing.as_ref().and_then(|e| e.fire_at_unix),
+        fired_at_unix: existing.as_ref().and_then(|e| e.fired_at_unix),
         concurrency,
         missed_trigger: existing
             .as_ref()

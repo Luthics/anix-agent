@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use workbench_core::bots::{BotStore, build_bot_wakeup_context};
 use workbench_core::peer_store::PeerStore;
 use workbench_core::plugins::{
     InstalledPlugin, build_plugins_catalog_context, discover_plugins, resolve_contained_plugin_path,
@@ -324,7 +325,47 @@ impl WorkbenchEngine {
                 }
             }
 
-            // 2b. Passive plugin discovery (`core:anix-plugins`, once per root session, versioned
+            // 2b. Always-On Bot incremental identity & MEMORY.md injection (`bot:<id>`).
+            if wid == "main"
+                && let Some(bot_id) = sess
+                    .meta
+                    .source
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("bot:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                if sess.meta.acp_profile.is_some()
+                    && let Some(block) = apply_incremental_context(
+                        &mut sess.meta.injected_contexts,
+                        ANIX_PLATFORM_CTX_ID,
+                        ANIX_PLATFORM_CTX_VERSION,
+                        ANIX_PLATFORM_CTX_PROMPT,
+                    )
+                {
+                    ctx_blocks.push(block);
+                    meta_ctx_dirty = true;
+                }
+                let bot_store = BotStore::open_default();
+                if let Ok(bot_spec) = bot_store.load(bot_id) {
+                    let mem_md = bot_store.read_memory(&bot_spec.id);
+                    let mem_path = bot_store.memory_path(&bot_spec.id);
+                    let bot_ctx = build_bot_wakeup_context(&bot_spec, &mem_path, &mem_md);
+                    let hash = context_content_hash(&bot_ctx);
+                    let ctx_key = format!("bot:{}", bot_spec.id);
+                    if let Some(block) = apply_incremental_context(
+                        &mut sess.meta.injected_contexts,
+                        &ctx_key,
+                        &hash,
+                        &bot_ctx,
+                    ) {
+                        ctx_blocks.push(block);
+                        meta_ctx_dirty = true;
+                    }
+                }
+            }
+
+            // 2c. Passive plugin discovery (`core:anix-plugins`, once per root session, versioned
             //     by catalog hash) + opt-in `manifest.auto_context` bounded SKILL.md injection.
             if wid == "main" && !sess.meta.is_automated_subsession() {
                 if let Some(catalog) = build_plugins_catalog_context(&discovered_plugins) {
@@ -361,17 +402,19 @@ impl WorkbenchEngine {
                 meta_ctx_dirty |= changed;
             }
 
-            if !ctx_blocks.is_empty() {
-                payload_text = prepend_context_blocks(&ctx_blocks, &payload_text);
-            }
             if meta_ctx_dirty {
                 sess.persist_meta_if_materialized();
             }
             let framed_payload = format_model_prompt(&origin, &payload_text);
-            let payload = if let Some(notice) = sess.pending_rewind_notice.take() {
-                format!("{notice}\n\n{framed_payload}")
-            } else {
+            let framed_with_ctx = if ctx_blocks.is_empty() {
                 framed_payload
+            } else {
+                prepend_context_blocks(&ctx_blocks, &framed_payload)
+            };
+            let payload = if let Some(notice) = sess.pending_rewind_notice.take() {
+                format!("{notice}\n\n{framed_with_ctx}")
+            } else {
+                framed_with_ctx
             };
             let maildir_from = origin.to_maildir_from();
 

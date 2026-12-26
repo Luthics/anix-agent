@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
 import { AuthTokenModal } from './components/AuthTokenModal';
+import { BotsView } from './components/BotsView';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
@@ -105,8 +106,10 @@ export function App() {
   const isMobile = useIsMobile(768);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage'>(() =>
-    initialRoute.view === 'hive'
+  const [activeView, setActiveView] = useState<'chat' | 'bots' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage'>(() =>
+    initialRoute.view === 'bots'
+      ? 'bots'
+      : initialRoute.view === 'hive'
       ? 'hive'
       : initialRoute.view === 'plugin'
         ? 'plugin'
@@ -118,6 +121,10 @@ export function App() {
               ? 'usage'
               : 'chat',
   );
+  const [selectedBotId, setSelectedBotId] = useState<string | null>(() =>
+    initialRoute.view === 'bots' ? initialRoute.botId : null,
+  );
+  const [botNodeId, setBotNodeId] = useState<string | null>(null);
   const [activePluginId, setActivePluginId] = useState<string | null>(() =>
     initialRoute.view === 'plugin' ? initialRoute.pluginId : null,
   );
@@ -477,11 +484,50 @@ export function App() {
   }, [authRequired]);
 
   // Sync Hive notifications live from `/api/cluster/events` SSE (zero 10s polling when live).
+  const seenNotifIdsRef = useRef<Set<string> | null>(null);
   useEffect(() => {
     if (clusterEvents.notifications === null) return;
-    setNotifications(clusterEvents.notifications);
+    const incoming = clusterEvents.notifications;
+    if (seenNotifIdsRef.current === null) {
+      seenNotifIdsRef.current = new Set(incoming.map((n) => n.id));
+    } else {
+      for (const n of incoming) {
+        if (seenNotifIdsRef.current.has(n.id)) continue;
+        seenNotifIdsRef.current.add(n.id);
+        const lvl = (n.level ?? 'ambient').toLowerCase();
+        if (!n.read && lvl === 'interrupt') {
+          pushToast(n.bot_id ? `[${n.bot_id}] ${n.title}` : n.title, 'info');
+          if (
+            displayPrefs.desktopNotifications &&
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            Notification.permission === 'granted'
+          ) {
+            try {
+              const notif = new Notification(n.title, {
+                body: n.body.slice(0, 160),
+                tag: `anix-ntf-${n.id}`,
+              });
+              notif.onclick = () => {
+                window.focus();
+                setInboxModalOpen(true);
+                notif.close();
+              };
+            } catch {
+              // ignore restricted browser notification contexts
+            }
+          }
+        }
+      }
+    }
+    setNotifications(incoming);
     setUnreadNotifications(clusterEvents.unreadNotifications);
-  }, [clusterEvents.notifications, clusterEvents.unreadNotifications]);
+  }, [
+    clusterEvents.notifications,
+    clusterEvents.unreadNotifications,
+    displayPrefs.desktopNotifications,
+    pushToast,
+  ]);
 
   useEffect(() => {
     if (authRequired) return;
@@ -623,7 +669,11 @@ export function App() {
     }
 
     const contextTitle =
-      activeView === 'hive'
+      activeView === 'bots'
+        ? selectedBotId
+          ? `Bot · ${selectedBotId}`
+          : 'Bots'
+        : activeView === 'hive'
         ? selectedHiveNodeId
           ? `Hive · ${selectedHiveNodeId}`
           : 'Hive'
@@ -665,6 +715,7 @@ export function App() {
     allClusterSessions,
     unreadNotifications,
     activeView,
+    selectedBotId,
     selectedHiveNodeId,
     activePluginId,
     installedPlugins,
@@ -700,7 +751,7 @@ export function App() {
     }
   }, [clusterEvents.pluginsRev, refreshPlugins, refreshThemes]);
 
-  const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
+  const handleChangeView = useCallback((view: 'chat' | 'bots' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
     setActiveView(view);
     setSettingsModalOpen(false);
   }, []);
@@ -790,7 +841,9 @@ export function App() {
   // so page reloads, copied links, PWA reopens, and Back/Forward buttons always restore state.
   useEffect(() => {
     const targetPath =
-      activeView === 'hive'
+      activeView === 'bots'
+        ? formatAppRoute({ view: 'bots', botId: selectedBotId })
+        : activeView === 'hive'
         ? formatAppRoute({ view: 'hive', selectedHiveNodeId })
         : activeView === 'plugin' && activePluginId
           ? formatAppRoute({
@@ -837,7 +890,7 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [activeView, selectedHiveNodeId, activePluginId, activePluginMenuId, activePluginSubpath, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [activeView, selectedBotId, selectedHiveNodeId, activePluginId, activePluginMenuId, activePluginSubpath, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
@@ -854,6 +907,11 @@ export function App() {
         restoringFromPopstateRef.current = false;
         popstateTimeout = null;
       }, 3000);
+      if (route.view === 'bots') {
+        setActiveView('bots');
+        setSelectedBotId(route.botId);
+        return;
+      }
       if (route.view === 'hive') {
         setActiveView('hive');
         setSelectedHiveNodeId(route.selectedHiveNodeId);
@@ -1907,6 +1965,24 @@ export function App() {
             onBadge={handlePluginBadge}
             onNotify={handlePluginNotify}
             onNavigate={handlePluginNavigate}
+            onToast={pushToast}
+          />
+        </main>
+      ) : activeView === 'bots' ? (
+        <main className="anix-center">
+          <BotsView
+            isMobile={isMobile}
+            onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+            gateways={hiveMesh.gateways}
+            localGatewayId={localGatewayId}
+            selectedNodeId={botNodeId}
+            onSelectNodeId={(nid) => {
+              setBotNodeId(nid);
+              setSelectedBotId(null);
+            }}
+            selectedBotId={selectedBotId}
+            onSelectBotId={setSelectedBotId}
+            onOpenSession={handleOpenAgentSession}
             onToast={pushToast}
           />
         </main>

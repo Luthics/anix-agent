@@ -1,5 +1,26 @@
-import { Bell, Check, CheckCheck, Send, ShieldAlert, Trash2, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Bell, Bot, Check, CheckCheck, Send, ShieldAlert, Trash2, X } from 'lucide-react';
 import type { NotificationRecordDto } from '../api';
+import { useI18n } from '../lib/i18n';
+
+type LevelFilter = 'all' | 'interrupt' | 'ambient' | 'digest';
+
+function normalizeLevel(raw?: string): 'interrupt' | 'ambient' | 'digest' {
+  const v = (raw ?? 'ambient').toLowerCase();
+  if (v === 'interrupt' || v === 'digest') return v;
+  return 'ambient';
+}
+
+function levelBadgeStyle(level: 'interrupt' | 'ambient' | 'digest'): { bg: string; fg: string } {
+  switch (level) {
+    case 'interrupt':
+      return { bg: 'rgba(239, 68, 68, 0.16)', fg: '#ef4444' };
+    case 'ambient':
+      return { bg: 'rgba(59, 130, 246, 0.14)', fg: '#3b82f6' };
+    case 'digest':
+      return { bg: 'var(--anix-alias-bg-tertiary)', fg: 'var(--anix-alias-label-tertiary)' };
+  }
+}
 
 interface NotificationInboxModalProps {
   open: boolean;
@@ -29,6 +50,25 @@ export function NotificationInboxModal({
   onDelete,
   onHandToAgent,
 }: NotificationInboxModalProps) {
+  const { t } = useI18n();
+  const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
+
+  const counts = useMemo(() => {
+    const c = { all: notifications.length, interrupt: 0, ambient: 0, digest: 0 };
+    for (const n of notifications) {
+      c[normalizeLevel(n.level)] += 1;
+    }
+    return c;
+  }, [notifications]);
+
+  const filtered = useMemo(
+    () =>
+      levelFilter === 'all'
+        ? notifications
+        : notifications.filter((n) => normalizeLevel(n.level) === levelFilter),
+    [notifications, levelFilter],
+  );
+
   if (!open) return null;
 
   const unreadCount = notifications.filter((n) => !n.read).length;
@@ -106,7 +146,28 @@ export function NotificationInboxModal({
             automatically until you explicitly hand one to a dev agent.
           </p>
 
-          {notifications.length === 0 ? (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {(
+              [
+                { id: 'all', label: `${t('common.all')} (${counts.all})` },
+                { id: 'interrupt', label: `${t('notify.level_interrupt')} (${counts.interrupt})` },
+                { id: 'ambient', label: `${t('notify.level_ambient')} (${counts.ambient})` },
+                { id: 'digest', label: `${t('notify.level_digest')} (${counts.digest})` },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                className={`anix-btn${levelFilter === f.id ? ' primary' : ''}`}
+                style={{ fontSize: 11.5, padding: '3px 9px' }}
+                onClick={() => setLevelFilter(f.id)}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {filtered.length === 0 ? (
             <div
               style={{
                 padding: '28px 12px',
@@ -118,8 +179,16 @@ export function NotificationInboxModal({
               No notifications yet.
             </div>
           ) : (
-            notifications.map((rec) => {
+            filtered.map((rec) => {
               const isUntrusted = rec.trust === 'untrusted_report';
+              const level = normalizeLevel(rec.level);
+              const lStyle = levelBadgeStyle(level);
+              const levelText =
+                level === 'interrupt'
+                  ? t('notify.level_interrupt')
+                  : level === 'digest'
+                    ? t('notify.level_digest')
+                    : t('notify.level_ambient');
               return (
                 <div
                   key={rec.id}
@@ -146,7 +215,36 @@ export function NotificationInboxModal({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          padding: '1px 7px',
+                          borderRadius: 999,
+                          background: lStyle.bg,
+                          color: lStyle.fg,
+                        }}
+                      >
+                        {levelText}
+                      </span>
                       <span style={{ fontWeight: 600, fontSize: 13 }}>{rec.title}</span>
+                      {rec.bot_id && (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            fontFamily: 'var(--anix-font-family-code)',
+                            fontSize: 11,
+                            padding: '1px 6px',
+                            borderRadius: 6,
+                            background: 'var(--anix-alias-bg-tertiary)',
+                          }}
+                        >
+                          <Bot size={11} />
+                          {rec.bot_id}
+                        </span>
+                      )}
                       <span
                         style={{
                           fontFamily: 'var(--anix-font-family-code)',

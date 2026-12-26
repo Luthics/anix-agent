@@ -188,6 +188,7 @@ fn materialize_route(pattern: &str) -> String {
         .replace("{node_id}", "peer-test")
         .replace("{*rest}", "api/sessions")
         .replace("{id}", "test-id")
+        .replace("{timer_id}", "ev_test")
         .replace("{item_id}", "1")
         .replace("{step_id}", "s1#1")
         .replace("{name}", "main")
@@ -211,6 +212,7 @@ const PUBLIC_API_ROUTES: &[&str] = &[
     "/api/auth/pair/poll",
     "/api/auth/logout",
     "/api/workflows/hooks/{slug}",
+    "/api/hooks/{slug}",
 ];
 
 /// Every protected `/api/*` route paired with the HTTP method(s) to probe without authentication.
@@ -325,6 +327,21 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/workflows/triggers", Method::POST, false),
     ("/api/workflows/triggers/{name}", Method::PUT, false),
     ("/api/workflows/gc", Method::POST, false),
+    ("/api/bots", Method::GET, true),
+    ("/api/bots", Method::POST, false),
+    ("/api/bots/{id}", Method::GET, true),
+    ("/api/bots/{id}", Method::PUT, false),
+    ("/api/bots/{id}", Method::DELETE, true),
+    ("/api/bots/{id}/card", Method::GET, true),
+    ("/api/bots/{id}/memory", Method::PUT, false),
+    ("/api/bots/{id}/wake", Method::POST, false),
+    ("/api/bots/{id}/timers", Method::GET, true),
+    ("/api/bots/{id}/timers/{timer_id}", Method::DELETE, true),
+    ("/api/bots/{id}/outbox", Method::POST, false),
+    ("/api/triggers", Method::GET, true),
+    ("/api/triggers/toggle", Method::POST, false),
+    ("/api/triggers/{name}", Method::PUT, false),
+    ("/api/triggers/{name}", Method::DELETE, true),
     ("/api/diff", Method::GET, true),
     ("/api/files", Method::GET, true),
     ("/api/file", Method::GET, true),
@@ -1170,8 +1187,11 @@ async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
         anix_workflow::config::WorkflowTriggerEntry {
             path: script_path.clone(),
             cwd: Some(harness.root.clone()),
+            target: None,
             enabled: true,
             schedule: None,
+            fire_at_unix: None,
+            fired_at_unix: None,
             concurrency: anix_workflow::config::ConcurrencyPolicy::Skip,
             missed_trigger: anix_workflow::config::MissedTriggerPolicy::Skip,
             webhook: Some(anix_workflow::config::WebhookTriggerSpec {
@@ -3311,4 +3331,274 @@ async fn plugin_probes_refresh_and_session_source_and_send_sse_stream_work_end_t
         .expect("created session in list");
     assert_eq!(row["source"], "plugin:im");
     assert_eq!(row["muted_in_sidebar"], true);
+}
+
+#[tokio::test]
+async fn bots_and_unified_triggers_http_lifecycle() {
+    use serde_json::Value;
+
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let bots_dir = harness.root.join("bots");
+    let trig_cfg = harness.root.join("triggers.toml");
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    let prev_trig = std::env::var_os("ANIX_TRIGGERS_CONFIG");
+    unsafe {
+        std::env::set_var("ANIX_BOTS_DIR", &bots_dir);
+        std::env::set_var("ANIX_TRIGGERS_CONFIG", &trig_cfg);
+    }
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. Create a Bot (`POST /api/bots`).
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "ops-watch",
+                        "name": "Ops Watchdog",
+                        "description": "Checks cluster health",
+                        "instructions": "Keep watch quietly",
+                        "export": "federated",
+                        "tags": ["ops", "sre"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(created["bot"]["id"], "ops-watch");
+    assert_eq!(created["bot"]["binding"]["policy"], "auto");
+    assert_eq!(created["state"], "sleeping");
+
+    // 2. Fetch A2A AgentCard (`GET /api/bots/ops-watch/card`).
+    let card_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/bots/ops-watch/card")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(card_resp.status(), StatusCode::OK);
+    let card: Value =
+        serde_json::from_slice(&card_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(card["name"], "Ops Watchdog");
+    assert_eq!(card["url"], "/api/bots/ops-watch/wake");
+    assert_eq!(card["x_anix"]["export"], "federated");
+
+    // 3. Update MEMORY.md (`PUT /api/bots/ops-watch/memory`) & schedule timer (`POST /api/bots/ops-watch/wake`).
+    let mem_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/bots/ops-watch/memory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": "# Notes\n- All green\n" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mem_resp.status(), StatusCode::OK);
+
+    let sched_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/ops-watch/wake")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "prompt": "Check deploy in 10m",
+                        "delay_secs": 600
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sched_resp.status(), StatusCode::ACCEPTED);
+    let sched_json: Value =
+        serde_json::from_slice(&sched_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(sched_json["scheduled"], true);
+    let timer_id = sched_json["event_id"].as_str().unwrap().to_owned();
+
+    // Cancel scheduled timer (`DELETE /api/bots/ops-watch/timers/{timer_id}`).
+    let cancel_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/bots/ops-watch/timers/{timer_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+    // 4. Register a unified Webhook + Cron trigger targeting the Bot (`PUT /api/triggers/gh-ops`).
+    let put_trig = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/triggers/gh-ops")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_kind": "bot",
+                        "bot_id": "ops-watch",
+                        "prompt": "Analyze webhook alert",
+                        "schedule": "*/30 * * * *",
+                        "webhook_slug": "ops-alert"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_trig.status(), StatusCode::OK);
+    let trig_json: Value =
+        serde_json::from_slice(&put_trig.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let secret = trig_json["webhook_secret"].as_str().unwrap().to_owned();
+    assert_eq!(trig_json["trigger"]["target_kind"], "bot");
+
+    // 5. Public webhook rejects wrong secret (`401`) and accepts valid secret -> enqueues Bot Maildir (`202` then `200` dedup).
+    let bad_hook = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hooks/ops-alert")
+                .header("x-anix-webhook-secret", "wrong")
+                .body(Body::from(r#"{"alert":"cpu"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_hook.status(), StatusCode::UNAUTHORIZED);
+
+    let ok_hook = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hooks/ops-alert")
+                .header("x-anix-webhook-secret", &secret)
+                .header("x-anix-delivery", "deliv-1")
+                .body(Body::from(r#"{"alert":"cpu"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_hook.status(), StatusCode::ACCEPTED);
+    let hook_json: Value =
+        serde_json::from_slice(&ok_hook.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(hook_json["target_kind"], "bot");
+    assert_eq!(hook_json["bot_id"], "ops-watch");
+    assert_eq!(hook_json["enqueued"], true);
+
+    let dup_hook = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hooks/ops-alert")
+                .header("x-anix-webhook-secret", &secret)
+                .header("x-anix-delivery", "deliv-1")
+                .body(Body::from(r#"{"alert":"cpu"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_hook.status(), StatusCode::OK);
+    let dup_json: Value =
+        serde_json::from_slice(&dup_hook.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_json["deduplicated"], true);
+
+    // 6. Graded Outbox (`POST /api/bots/ops-watch/outbox`).
+    let outbox_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/ops-watch/outbox")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "level": "interrupt",
+                        "title": "Disk 98%",
+                        "body": "Node cdn-01 disk almost full"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outbox_resp.status(), StatusCode::CREATED);
+    let outbox_json: Value =
+        serde_json::from_slice(&outbox_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(outbox_json["notification"]["level"], "interrupt");
+    assert_eq!(outbox_json["notification"]["bot_id"], "ops-watch");
+
+    // 7. Delete Bot cleans up attached triggers automatically.
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/bots/ops-watch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let list_trigs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/triggers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let trigs_json: Value =
+        serde_json::from_slice(&list_trigs.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(trigs_json["triggers"].as_array().unwrap().is_empty());
+
+    unsafe {
+        restore_env("ANIX_BOTS_DIR", prev_bots);
+        restore_env("ANIX_TRIGGERS_CONFIG", prev_trig);
+    }
 }

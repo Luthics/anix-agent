@@ -17,6 +17,29 @@ use crate::ENV_WF_RUN_ID;
 
 pub const WORKFLOWS_CONFIG_VERSION: u32 = 1;
 pub const ENV_WF_CONFIG: &str = "ANIX_WF_CONFIG";
+pub const ENV_TRIGGERS_CONFIG: &str = "ANIX_TRIGGERS_CONFIG";
+
+/// Target invoked when a centralized trigger fires (Workflow script OR Always-On Bot).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TriggerTarget {
+    /// Launch a deterministic durable workflow script via `anix-workflow`.
+    Workflow {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
+    /// Wake a first-class Always-On `Bot` by enqueuing a Maildir inbox event.
+    Bot {
+        bot_id: String,
+        #[serde(default)]
+        prompt: String,
+    },
+}
+
+fn is_empty_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
 
 /// Overlap control when a scheduled/webhook/Hive trigger fires while a previous run of the
 /// same workflow is still active (`running` or `waiting`).
@@ -180,17 +203,31 @@ pub fn parse_store_trigger_arg(
     })
 }
 
-/// Centralized trigger registration for one workflow inside `~/.config/anix/workflows.toml`.
+/// Centralized trigger registration inside `~/.config/anix/workflows.toml` (or `triggers.toml`).
+///
+/// Supports routing any trigger source (`schedule` cron, one-shot `fire_at_unix`, `webhook`,
+/// `hive`, or `store`) to either a durable `Workflow` script or a first-class Always-On `Bot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowTriggerEntry {
+    /// Legacy/shorthand workflow script path (used when `target` is omitted).
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// Unified target dispatch (`Workflow` or `Bot`). When `None`, falls back to `Workflow { path, cwd }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TriggerTarget>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Optional 5-field cron expression (`minute hour dom mon dow`, evaluated in UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
+    /// Optional one-shot UTC unix timestamp (`once` trigger). Automatically marked fired after dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_at_unix: Option<i64>,
+    /// Recorded UTC unix timestamp when a one-shot trigger fired (prevents duplicate replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_at_unix: Option<i64>,
     #[serde(default)]
     pub concurrency: ConcurrencyPolicy,
     #[serde(default)]
@@ -208,6 +245,33 @@ pub struct WorkflowTriggerEntry {
     pub max_policy: Option<String>,
 }
 
+impl WorkflowTriggerEntry {
+    /// Resolve the canonical [`TriggerTarget`] (falling back to `path`/`cwd` for legacy workflow entries).
+    pub fn effective_target(&self) -> Result<TriggerTarget, String> {
+        if let Some(ref target) = self.target {
+            return Ok(target.clone());
+        }
+        if !self.path.as_os_str().is_empty() {
+            return Ok(TriggerTarget::Workflow {
+                path: self.path.clone(),
+                cwd: self.cwd.clone(),
+            });
+        }
+        Err("trigger entry has neither `target` nor workflow `path`".to_owned())
+    }
+
+    pub fn is_bot_target(&self) -> bool {
+        matches!(self.target, Some(TriggerTarget::Bot { .. }))
+    }
+
+    pub fn bot_id(&self) -> Option<&str> {
+        match self.target {
+            Some(TriggerTarget::Bot { ref bot_id, .. }) => Some(bot_id.as_str()),
+            _ => None,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -216,7 +280,7 @@ fn default_true() -> bool {
 pub struct WorkflowsConfig {
     #[serde(default = "default_cfg_version")]
     pub version: u32,
-    #[serde(default)]
+    #[serde(default, alias = "triggers")]
     pub workflows: BTreeMap<String, WorkflowTriggerEntry>,
 }
 
@@ -233,17 +297,33 @@ impl Default for WorkflowsConfig {
     }
 }
 
-/// Resolve centralized `workflows.toml` path (`$ANIX_WF_CONFIG` or `~/.config/anix/workflows.toml`).
-pub fn default_workflows_config_path() -> PathBuf {
+/// Resolve centralized triggers/workflows config path:
+/// `$ANIX_TRIGGERS_CONFIG` -> `$ANIX_WF_CONFIG` -> `~/.config/anix/triggers.toml` (if present)
+/// -> `~/.config/anix/workflows.toml`.
+pub fn default_triggers_config_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var(ENV_TRIGGERS_CONFIG)
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
     if let Ok(explicit) = std::env::var(ENV_WF_CONFIG)
         && !explicit.trim().is_empty()
     {
         return PathBuf::from(explicit.trim());
     }
-    workbench_proto::xdg_config_root()
+    let dir = workbench_proto::xdg_config_root()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("anix")
-        .join("workflows.toml")
+        .join("anix");
+    let triggers_path = dir.join("triggers.toml");
+    if triggers_path.is_file() {
+        return triggers_path;
+    }
+    dir.join("workflows.toml")
+}
+
+/// Alias kept for existing workflow CLI/tests so workflow and trigger tools always share one file.
+pub fn default_workflows_config_path() -> PathBuf {
+    default_triggers_config_path()
 }
 
 pub fn load_workflows_config(path: &Path) -> Result<WorkflowsConfig, String> {
@@ -659,8 +739,11 @@ mod tests {
             WorkflowTriggerEntry {
                 path: PathBuf::from("/tmp/watch.sh"),
                 cwd: Some(PathBuf::from("/tmp")),
+                target: None,
                 enabled: true,
                 schedule: None,
+                fire_at_unix: None,
+                fired_at_unix: None,
                 concurrency: ConcurrencyPolicy::Queue,
                 missed_trigger: MissedTriggerPolicy::Skip,
                 webhook: None,
@@ -670,8 +753,39 @@ mod tests {
                 max_policy: Some("ask".into()),
             },
         );
+        cfg.workflows.insert(
+            "bot-morning".into(),
+            WorkflowTriggerEntry {
+                path: PathBuf::new(),
+                cwd: None,
+                target: Some(TriggerTarget::Bot {
+                    bot_id: "ops-watchdog".into(),
+                    prompt: "Run morning cluster check".into(),
+                }),
+                enabled: true,
+                schedule: Some("0 9 * * *".into()),
+                fire_at_unix: None,
+                fired_at_unix: None,
+                concurrency: ConcurrencyPolicy::Skip,
+                missed_trigger: MissedTriggerPolicy::Skip,
+                webhook: None,
+                hive: None,
+                store: None,
+                default_inputs: BTreeMap::new(),
+                max_policy: None,
+            },
+        );
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let back: WorkflowsConfig = toml::from_str(&raw).unwrap();
         assert_eq!(back.workflows["gpu-watcher"].store.as_ref(), Some(&s1));
+        assert!(matches!(
+            back.workflows["gpu-watcher"].effective_target().unwrap(),
+            TriggerTarget::Workflow { .. }
+        ));
+        assert_eq!(back.workflows["bot-morning"].bot_id(), Some("ops-watchdog"));
+        assert!(matches!(
+            back.workflows["bot-morning"].effective_target().unwrap(),
+            TriggerTarget::Bot { ref bot_id, .. } if bot_id == "ops-watchdog"
+        ));
     }
 }

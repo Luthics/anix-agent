@@ -2,10 +2,14 @@ import type {
   AttentionIngestRequestDto,
   AttentionIngestResultDto,
   AttentionReportDto,
+  BotDetailDto,
+  BotEnvelopeDto,
+  BotListItemDto,
   CancelSessionTaskRequestDto,
   ClusterTasksResponseDto,
   ColorThemeDto,
   ContextBreakdownDto,
+  CreateBotRequestDto,
   CreateSessionRequest,
   DiffResponse,
   ExternalSessionDto,
@@ -24,6 +28,7 @@ import type {
   MentionCandidateDto,
   MentionsListResponseDto,
   NodeUsageStatsDto,
+  OutboxLevel,
   PluginsListResponseDto,
   SessionListItem,
   SessionSnapshot,
@@ -31,7 +36,10 @@ import type {
   ThemesListResponseDto,
   TimelineHistoryPage,
   TimelineItem,
+  UnifiedTriggerDto,
+  UpdateBotRequestDto,
   UploadedMediaDto,
+  UpsertTriggerRequestDto,
   UpsertWorkflowTriggerRequestDto,
   WalTreeResponse,
   WorkflowGcResultDto,
@@ -615,6 +623,8 @@ export interface NotificationRecordDto {
   from_tags?: string[];
   trust: string;
   severity: string;
+  level?: OutboxLevel | string;
+  bot_id?: string | null;
   title: string;
   body: string;
   read: boolean;
@@ -1681,6 +1691,180 @@ export function killRuntimeTask(
       body: JSON.stringify(req),
       timeoutMs: 8_000,
     },
+  );
+}
+
+export function fetchBots(nodeId: string | null = null): Promise<{ bots: BotListItemDto[] }> {
+  return requestJson<{ bots: BotListItemDto[] }>(`${nodePrefix(nodeId)}/api/bots`, {
+    timeoutMs: 10_000,
+  });
+}
+
+export function fetchBotDetail(
+  id: string,
+  nodeId: string | null = null,
+): Promise<BotDetailDto> {
+  return requestJson<BotDetailDto>(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}`,
+    { timeoutMs: 10_000 },
+  );
+}
+
+export function createBot(
+  req: CreateBotRequestDto,
+  nodeId: string | null = null,
+): Promise<BotListItemDto> {
+  return requestJson<BotListItemDto>(`${nodePrefix(nodeId)}/api/bots`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    timeoutMs: 10_000,
+  });
+}
+
+export function updateBot(
+  id: string,
+  req: UpdateBotRequestDto,
+  nodeId: string | null = null,
+): Promise<BotListItemDto> {
+  return requestJson<BotListItemDto>(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function deleteBot(
+  id: string,
+  deleteTriggers = true,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; id: string; deleted: boolean }> {
+  const qs = deleteTriggers ? '?delete_triggers=true' : '?delete_triggers=false';
+  return requestJson<{ ok: boolean; id: string; deleted: boolean }>(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}${qs}`,
+    { method: 'DELETE', timeoutMs: 10_000 },
+  );
+}
+
+export function updateBotMemory(
+  id: string,
+  content: string,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; id: string; bytes: number }> {
+  return requestJson<{ ok: boolean; id: string; bytes: number }>(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/memory`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content }),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function wakeBot(
+  id: string,
+  req: { prompt: string; delay_secs?: number; fire_at_unix?: number; source?: string },
+  nodeId: string | null = null,
+): Promise<{
+  ok: boolean;
+  bot_id: string;
+  event_id: string;
+  scheduled: boolean;
+  fire_at_unix?: number | null;
+  enqueued: boolean;
+}> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/wake`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function fetchBotTimers(
+  id: string,
+  nodeId: string | null = null,
+): Promise<{ bot_id: string; timers: BotEnvelopeDto[] }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/timers`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function cancelBotTimer(
+  id: string,
+  timerId: string,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; cancelled: boolean }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/timers/${encodeURIComponent(timerId)}`,
+    { method: 'DELETE', timeoutMs: 8_000 },
+  );
+}
+
+export function fetchTriggers(
+  opts: { target?: 'bot' | 'workflow'; botId?: string } = {},
+  nodeId: string | null = null,
+): Promise<{ triggers: UnifiedTriggerDto[]; config_path: string }> {
+  const params = new URLSearchParams();
+  if (opts.target) params.set('target', opts.target);
+  if (opts.botId) params.set('bot_id', opts.botId);
+  const qs = params.toString();
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/triggers${qs ? `?${qs}` : ''}`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function upsertTrigger(
+  name: string,
+  req: UpsertTriggerRequestDto,
+  nodeId: string | null = null,
+): Promise<{
+  ok: boolean;
+  name: string;
+  trigger: UnifiedTriggerDto;
+  webhook_secret?: string | null;
+}> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/triggers/${encodeURIComponent(name)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function toggleTrigger(
+  name: string,
+  enabled: boolean,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; name: string; enabled: boolean }> {
+  return requestJson(`${nodePrefix(nodeId)}/api/triggers/toggle`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, enabled }),
+    timeoutMs: 8_000,
+  });
+}
+
+export function deleteTrigger(
+  name: string,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; name: string; removed: boolean }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/triggers/${encodeURIComponent(name)}`,
+    { method: 'DELETE', timeoutMs: 8_000 },
   );
 }
 

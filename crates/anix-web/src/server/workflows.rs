@@ -11,14 +11,13 @@ use std::time::Duration;
 use anix_hive::{NotificationRecord, NotifyPayload, WorkflowTriggerRequest};
 use anix_workflow::ask::{AnswerCallerKind, answer_waiting_ask_checked};
 use anix_workflow::config::{
-    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, MissedTriggerPolicy, StoreTriggerSpec,
-    WebhookTriggerSpec, WorkflowTriggerEntry, default_workflows_config_path,
-    generate_webhook_secret, load_workflows_config, matches_hive_allowlist, save_workflows_config,
+    ConcurrencyPolicy, HiveTriggerSpec, MissedTriggerPolicy, StoreTriggerSpec, WebhookTriggerSpec,
+    WorkflowTriggerEntry, default_workflows_config_path, generate_webhook_secret,
+    load_workflows_config, matches_hive_allowlist, save_workflows_config,
     validate_store_key_prefix, validate_store_namespace, validate_webhook_slug,
-    verify_webhook_auth,
 };
 use anix_workflow::proc_tree::is_pid_alive;
-use anix_workflow::runner::{spawn_detached_run_process, trigger_workflow_run};
+use anix_workflow::runner::spawn_detached_run_process;
 use anix_workflow::spec::{
     OnInterruptPolicy, discover_workflows, resolve_inputs, resolve_workflow_target,
 };
@@ -33,15 +32,16 @@ use anix_workflow::wait::{
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hive_auth::VerifiedCaller;
 use serde::Deserialize;
 use workbench_proto::{
-    ApprovalPolicy, ApprovalSummary, PlanStep, PlanStepStatus, PromptOrigin,
-    ServerEvent, SubagentEvent,
+    ApprovalPolicy, ApprovalSummary, PlanStep, PlanStepStatus, PromptOrigin, ServerEvent,
+    SubagentEvent,
 };
 
+use super::triggers::{api_unified_webhook, dispatch_trigger_entry};
 use super::wakeup::deliver_local_parent_wakeup;
 use super::{AppState, TokenQuery, check_auth, json_err, verified_audit_caller};
 use crate::engine::WorkbenchEngine;
@@ -251,7 +251,7 @@ pub fn handle_hive_workflow_trigger(req: WorkflowTriggerRequest) -> (i32, String
         .or_else(|| Some("ask".to_owned()));
 
     let store = RunStore::open_default();
-    match trigger_workflow_run(
+    match dispatch_trigger_entry(
         &store,
         name,
         entry,
@@ -262,20 +262,13 @@ pub fn handle_hive_workflow_trigger(req: WorkflowTriggerRequest) -> (i32, String
         dedup_key.as_deref(),
         max_policy,
     ) {
-        Ok(outcome) => (
-            0,
-            serde_json::json!({
-                "ok": true,
-                "workflow": name,
-                "run_id": outcome.run_id,
-                "status": outcome.status,
-                "deduplicated": outcome.deduplicated,
-                "queued": outcome.queued,
-                "skipped_reason": outcome.skipped_reason,
-                "trace_id": req.trace_id,
-            })
-            .to_string(),
-        ),
+        Ok(outcome) => {
+            let mut body = outcome.to_json(name);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("trace_id".to_owned(), serde_json::json!(req.trace_id));
+            }
+            (0, body.to_string())
+        }
         Err(err) => (
             1,
             serde_json::json!({ "ok": false, "error": err }).to_string(),
@@ -304,6 +297,8 @@ fn notify_waiting_session_approval(state: &AppState, meta: &RunMeta, ws: &Waitin
                 ws.step_id, ws.session_id, meta.run_id
             ),
             severity: "warning".to_owned(),
+            level: "interrupt".to_owned(),
+            bot_id: None,
         },
     );
     let stored = hs.mesh_shared.notifications().push(rec);
@@ -352,11 +347,12 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
         let now_unix = workbench_proto::now_unix_secs();
         let cur_minute = now_unix.div_euclid(60);
 
-        // 1. Evaluate centralized Cron triggers once per UTC minute (missed_trigger=skip default).
-        if cur_minute != last_cron_minute {
-            last_cron_minute = cur_minute;
-            let cfg_path = default_workflows_config_path();
-            if let Ok(cfg) = load_workflows_config(&cfg_path) {
+        // 1. Evaluate centralized Cron & one-shot `once` triggers (routing to Workflow OR Bot).
+        let cfg_path = default_workflows_config_path();
+        if let Ok(mut cfg) = load_workflows_config(&cfg_path) {
+            let mut cfg_dirty = false;
+            if cur_minute != last_cron_minute {
+                last_cron_minute = cur_minute;
                 let minute_ts = cur_minute * 60;
                 for (name, entry) in &cfg.workflows {
                     if !entry.enabled {
@@ -365,11 +361,11 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
                     let Some(ref cron_str) = entry.schedule else {
                         continue;
                     };
-                    if let Ok(expr) = CronExpr::parse(cron_str)
+                    if let Ok(expr) = anix_workflow::config::CronExpr::parse(cron_str)
                         && expr.matches_unix_utc(minute_ts)
                     {
                         let dedup = format!("cron:{name}:{cur_minute}");
-                        let _ = trigger_workflow_run(
+                        let _ = dispatch_trigger_entry(
                             &store,
                             name,
                             entry,
@@ -382,6 +378,34 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
                         );
                     }
                 }
+            }
+            for (name, entry) in &mut cfg.workflows {
+                if !entry.enabled || entry.fired_at_unix.is_some() {
+                    continue;
+                }
+                let Some(due) = entry.fire_at_unix else {
+                    continue;
+                };
+                if now_unix >= due {
+                    let dedup = format!("once:{name}:{due}");
+                    let _ = dispatch_trigger_entry(
+                        &store,
+                        name,
+                        entry,
+                        "once",
+                        BTreeMap::new(),
+                        None,
+                        None,
+                        Some(&dedup),
+                        entry.max_policy.clone(),
+                    );
+                    entry.fired_at_unix = Some(now_unix);
+                    entry.enabled = false;
+                    cfg_dirty = true;
+                }
+            }
+            if cfg_dirty {
+                let _ = save_workflows_config(&cfg_path, &cfg);
             }
         }
 
@@ -541,6 +565,8 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
                                     ask.assurance.as_str()
                                 ),
                                 severity: "warning".to_owned(),
+                                level: "interrupt".to_owned(),
+                                bot_id: None,
                             },
                         );
                         let stored = hs.mesh_shared.notifications().push(rec);
@@ -655,6 +681,7 @@ pub(super) async fn api_list_workflows(
     let triggers: Vec<serde_json::Value> = cfg
         .workflows
         .iter()
+        .filter(|(_, e)| !e.is_bot_target())
         .map(|(name, e)| {
             serde_json::json!({
                 "name": name,
@@ -662,6 +689,8 @@ pub(super) async fn api_list_workflows(
                 "cwd": e.cwd,
                 "enabled": e.enabled,
                 "schedule": e.schedule,
+                "fire_at_unix": e.fire_at_unix,
+                "fired_at_unix": e.fired_at_unix,
                 "concurrency": e.concurrency,
                 "missed_trigger": e.missed_trigger,
                 "webhook": e.webhook.as_ref().map(|w| serde_json::json!({
@@ -670,6 +699,7 @@ pub(super) async fn api_list_workflows(
                     "configured": true,
                 })),
                 "hive": e.hive,
+                "store": e.store,
                 "max_policy": e.max_policy,
             })
         })
@@ -1324,7 +1354,7 @@ pub(super) fn trigger_store_workflows_for_records(
             "records": matched,
         });
         let raw_bytes = serde_json::to_vec_pretty(&payload).ok();
-        let _ = trigger_workflow_run(
+        let _ = dispatch_trigger_entry(
             &run_store,
             wf_name,
             entry,
@@ -1437,7 +1467,7 @@ pub(super) async fn api_put_workflow_trigger(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     if let Some(ref cron) = schedule
-        && let Err(err) = CronExpr::parse(cron)
+        && let Err(err) = anix_workflow::config::CronExpr::parse(cron)
     {
         return json_err(StatusCode::BAD_REQUEST, err);
     }
@@ -1594,8 +1624,11 @@ pub(super) async fn api_put_workflow_trigger(
     let entry = WorkflowTriggerEntry {
         path: resolved_path,
         cwd,
+        target: None,
         enabled: req.enabled,
         schedule,
+        fire_at_unix: existing.as_ref().and_then(|e| e.fire_at_unix),
+        fired_at_unix: existing.as_ref().and_then(|e| e.fired_at_unix),
         concurrency,
         missed_trigger,
         webhook,
@@ -1701,107 +1734,12 @@ pub(super) async fn api_gc_workflow_runs(
     .into_response()
 }
 
-/// Public-with-secret inbound Webhook trigger (`POST /api/workflows/hooks/{slug}`).
-/// Enforces constant-time shared-secret or `X-Hub-Signature-256` HMAC verification, 1 MiB body
-/// limit (applied via `DefaultBodyLimit`), delivery-ID deduplication via `runs/by-key/`, and
-/// passes untrusted body strictly through `$ANIX_WF_INPUT_FILE` (never interpolated into argv).
+/// Legacy-path inbound Webhook trigger (`POST /api/workflows/hooks/{slug}`).
+/// Delegates directly to the unified [`api_unified_webhook`] dispatcher (`Workflow` or `Bot`).
 pub(super) async fn api_workflow_webhook(
-    Path(raw_slug): Path<String>,
+    path: Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let slug = raw_slug.trim().to_ascii_lowercase();
-    let cfg_path = default_workflows_config_path();
-    let cfg = match load_workflows_config(&cfg_path) {
-        Ok(c) => c,
-        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
-    };
-
-    let matched = cfg.workflows.iter().find(|(_, entry)| {
-        entry.enabled
-            && entry
-                .webhook
-                .as_ref()
-                .is_some_and(|w| w.slug.eq_ignore_ascii_case(&slug))
-    });
-    let Some((wf_name, entry)) = matched else {
-        return json_err(StatusCode::NOT_FOUND, "webhook not found");
-    };
-    let Some(ref wh) = entry.webhook else {
-        return json_err(StatusCode::NOT_FOUND, "webhook not found");
-    };
-
-    let bearer_or_hdr = headers
-        .get("x-anix-webhook-secret")
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| {
-            headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|raw| {
-                    raw.strip_prefix("Bearer ")
-                        .or_else(|| raw.strip_prefix("bearer "))
-                })
-        });
-    let hub_sig = headers
-        .get("x-hub-signature-256")
-        .and_then(|v| v.to_str().ok());
-
-    if !verify_webhook_auth(&wh.secret, bearer_or_hdr, hub_sig, &body) {
-        return json_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid webhook secret or signature",
-        );
-    }
-
-    let delivery_id = [
-        "x-anix-delivery",
-        "x-github-delivery",
-        "x-gitea-delivery",
-        "idempotency-key",
-    ]
-    .iter()
-    .find_map(|h| {
-        headers
-            .get(*h)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
-    let dedup_key = delivery_id.map(|d| format!("webhook:{slug}:{d}"));
-
-    let store = RunStore::open_default();
-    match trigger_workflow_run(
-        &store,
-        wf_name,
-        entry,
-        "webhook",
-        BTreeMap::new(),
-        Some(body.to_vec()),
-        None,
-        dedup_key.as_deref(),
-        entry.max_policy.clone(),
-    ) {
-        Ok(outcome) => {
-            let status = if outcome.deduplicated || outcome.run_id.is_none() {
-                StatusCode::OK
-            } else {
-                StatusCode::ACCEPTED
-            };
-            (
-                status,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "workflow": wf_name,
-                    "run_id": outcome.run_id,
-                    "status": outcome.status,
-                    "deduplicated": outcome.deduplicated,
-                    "queued": outcome.queued,
-                    "skipped_reason": outcome.skipped_reason,
-                })),
-            )
-                .into_response()
-        }
-        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
-    }
+    api_unified_webhook(path, headers, body).await
 }

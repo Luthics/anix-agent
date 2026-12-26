@@ -562,6 +562,18 @@ pub fn build_router(state: AppState) -> Router {
             "/api/workflows/hooks/{slug}",
             post(api_workflow_webhook).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route("/api/bots", get(api_list_bots).post(api_create_bot))
+        .route("/api/bots/{id}", get(api_get_bot).put(api_update_bot).delete(api_delete_bot))
+        .route("/api/bots/{id}/card", get(api_get_bot_card))
+        .route("/api/bots/{id}/memory", put(api_put_bot_memory))
+        .route("/api/bots/{id}/wake", post(api_wake_bot))
+        .route("/api/bots/{id}/timers", get(api_list_bot_timers))
+        .route("/api/bots/{id}/timers/{timer_id}", delete(api_cancel_bot_timer))
+        .route("/api/bots/{id}/outbox", post(api_bot_outbox))
+        .route("/api/triggers", get(api_list_triggers))
+        .route("/api/triggers/toggle", post(api_toggle_trigger))
+        .route("/api/triggers/{name}", put(api_put_trigger).delete(api_delete_trigger))
+        .route("/api/hooks/{slug}", post(api_unified_webhook).layer(DefaultBodyLimit::max(1024 * 1024)))
         .route("/api/diff", get(api_diff))
         .route("/api/files", get(api_files))
         .route("/api/file", get(api_read_file))
@@ -686,6 +698,7 @@ async fn api_host(
 mod assets;
 mod attention;
 mod auth;
+mod bots;
 mod cluster_events;
 mod config;
 mod files_ws;
@@ -703,12 +716,14 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 mod themes;
+mod triggers;
 mod wakeup;
 mod workflows;
 
 pub(crate) use assets::*;
 use attention::*;
 use auth::*;
+use bots::*;
 pub use cluster_events::ClusterEventHub;
 use cluster_events::*;
 use config::*;
@@ -726,9 +741,11 @@ use sessions::*;
 use store::*;
 use tasks::*;
 use themes::*;
+use triggers::*;
 use wakeup::*;
 use workflows::*;
 
+pub use bots::run_bot_supervisor_loop;
 pub use config::run_cluster_config_autosync_loop;
 pub use store::run_peer_store_autosync_loop;
 pub use wakeup::{run_delegated_parent_wakeup_loop, run_remote_subagent_pull_loop};

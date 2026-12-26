@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::config::{ConcurrencyPolicy, WorkflowTriggerEntry};
+use crate::config::{ConcurrencyPolicy, TriggerTarget, WorkflowTriggerEntry};
 use crate::proc_tree::{ManagedChild, is_pid_alive, open_append_0600};
 use crate::spec::{
     WorkflowScope, parse_workflow_metadata, resolve_inputs, resolve_script_invocation,
@@ -385,14 +385,22 @@ pub fn trigger_workflow_run(
         });
     }
 
-    if !entry.path.is_file() {
+    let (script_path, entry_cwd) = match entry.effective_target()? {
+        TriggerTarget::Workflow { path, cwd } => (path, cwd),
+        TriggerTarget::Bot { bot_id, .. } => {
+            return Err(format!(
+                "trigger `{workflow_name}` targets bot `{bot_id}`, not a workflow script"
+            ));
+        }
+    };
+    if !script_path.is_file() {
         return Err(format!(
             "workflow script `{}` not found on disk",
-            entry.path.display()
+            script_path.display()
         ));
     }
-    let raw_script = std::fs::read_to_string(&entry.path)
-        .map_err(|e| format!("failed reading `{}`: {e}", entry.path.display()))?;
+    let raw_script = std::fs::read_to_string(&script_path)
+        .map_err(|e| format!("failed reading `{}`: {e}", script_path.display()))?;
     let metadata = parse_workflow_metadata(&raw_script);
 
     // Check active / already-queued runs for this workflow name.
@@ -448,10 +456,8 @@ pub fn trigger_workflow_run(
     for (k, v) in extra_inputs {
         inputs.insert(k, v);
     }
-    let cwd = entry
-        .cwd
-        .clone()
-        .or_else(|| entry.path.parent().map(|p| p.to_path_buf()))
+    let cwd = entry_cwd
+        .or_else(|| script_path.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
     // Clamp `max_policy`: remote Hive defaults to `ask` unless explicitly configured.
@@ -467,7 +473,7 @@ pub fn trigger_workflow_run(
 
     let meta = store.create_run_with_options(
         workflow_name,
-        &entry.path,
+        &script_path,
         &cwd,
         WorkflowScope::User,
         trigger_kind,

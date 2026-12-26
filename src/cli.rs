@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use anix_acp::cli::AcpCommand;
 use anix_hive::cli::HiveCommand;
-use anix_web::{DaemonCliArgs, PluginCliArgs, SessionCliArgs, StoreCliArgs, WebCliArgs};
+use anix_web::{
+    BotCliArgs, DaemonCliArgs, PluginCliArgs, SessionCliArgs, StoreCliArgs, TriggerCliArgs,
+    WebCliArgs,
+};
 use anix_workflow::cli::WfCliArgs;
 use clap::{Parser, Subcommand};
 pub use workbench_proto::ApprovalPolicy;
@@ -129,6 +132,14 @@ pub enum SubCommand {
     /// POSIX directory plugins (`ls`, `install`, `remove`, `run`).
     #[command(name = "plugin")]
     Plugin(Box<PluginCliArgs>),
+
+    /// First-class Always-On bots (`ls`, `create`, `info`, `card`, `rm`, `wake`, `schedule`, `timers`, `notify`).
+    #[command(name = "bot")]
+    Bot(Box<BotCliArgs>),
+
+    /// Centralized event triggers routing Cron, Once, Webhook, Store, and Hive events to Workflows or Bots.
+    #[command(name = "trigger")]
+    Trigger(Box<TriggerCliArgs>),
 
     /// Update `anix-agent` (and the underlying `anix` runtime) from GitHub Releases.
     #[command(name = "update")]

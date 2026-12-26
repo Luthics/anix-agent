@@ -35,6 +35,7 @@ describe('sidebarNav unified registry & customization', () => {
   test('registry includes all core views and only has_ui plugins', () => {
     const reg = buildSidebarNavRegistry(plugins);
     expect(reg.map((i) => i.id)).toEqual([
+      'core:bots',
       'core:hive',
       'core:tasks',
       'core:workflows',
@@ -44,10 +45,11 @@ describe('sidebarNav unified registry & customization', () => {
     ]);
   });
 
-  test('smart default pins hive, tasks, workflows, and first UI plugin; rest go to More', () => {
+  test('smart default pins bots, hive, tasks, workflows, and first UI plugin; rest go to More', () => {
     const resolved = resolveSidebarNav(plugins, null);
     expect(resolved.isCustomized).toBe(false);
     expect(resolved.pinned.map((i) => i.id)).toEqual([
+      'core:bots',
       'core:hive',
       'core:tasks',
       'core:workflows',
@@ -59,6 +61,7 @@ describe('sidebarNav unified registry & customization', () => {
   test('pinning and unpinning materialize user config and support empty pinned list', () => {
     const afterPin = togglePinSidebarNav(plugins, null, 'plugin:desktop-view');
     expect(afterPin).toEqual([
+      'core:bots',
       'core:hive',
       'core:tasks',
       'core:workflows',
@@ -68,6 +71,7 @@ describe('sidebarNav unified registry & customization', () => {
 
     const afterUnpin = togglePinSidebarNav(plugins, afterPin, 'core:workflows');
     expect(afterUnpin).toEqual([
+      'core:bots',
       'core:hive',
       'core:tasks',
       'plugin:board',
@@ -78,6 +82,7 @@ describe('sidebarNav unified registry & customization', () => {
     expect(emptyResolved.isCustomized).toBe(true);
     expect(emptyResolved.pinned).toEqual([]);
     expect(emptyResolved.overflow.map((i) => i.id)).toEqual([
+      'core:bots',
       'core:hive',
       'core:tasks',
       'core:workflows',
@@ -133,11 +138,12 @@ describe('sidebarNav unified registry & customization', () => {
 
   test('Ctrl+1..9 dynamically follows pinned sidebar order including plugins', () => {
     expect(resolveCtrlDigitTarget(plugins, null, 1)).toEqual({ kind: 'chat' });
-    expect(resolveCtrlDigitTarget(plugins, null, 2)).toMatchObject({ id: 'core:hive' });
-    expect(resolveCtrlDigitTarget(plugins, null, 3)).toMatchObject({ id: 'core:tasks' });
-    expect(resolveCtrlDigitTarget(plugins, null, 4)).toMatchObject({ id: 'core:workflows' });
-    expect(resolveCtrlDigitTarget(plugins, null, 5)).toMatchObject({ id: 'plugin:board' });
-    expect(resolveCtrlDigitTarget(plugins, null, 6)).toBeNull();
+    expect(resolveCtrlDigitTarget(plugins, null, 2)).toMatchObject({ id: 'core:bots' });
+    expect(resolveCtrlDigitTarget(plugins, null, 3)).toMatchObject({ id: 'core:hive' });
+    expect(resolveCtrlDigitTarget(plugins, null, 4)).toMatchObject({ id: 'core:tasks' });
+    expect(resolveCtrlDigitTarget(plugins, null, 5)).toMatchObject({ id: 'core:workflows' });
+    expect(resolveCtrlDigitTarget(plugins, null, 6)).toMatchObject({ id: 'plugin:board' });
+    expect(resolveCtrlDigitTarget(plugins, null, 7)).toBeNull();
 
     const custom = ['plugin:desktop-view', 'core:usage', 'core:hive'];
     expect(resolveCtrlDigitTarget(plugins, custom, 1)).toEqual({ kind: 'chat' });
@@ -198,6 +204,7 @@ describe('sidebarNav unified registry & customization', () => {
 
     const reg = buildSidebarNavRegistry([eidren, mkPlugin('board')]);
     expect(reg.map((i) => i.id)).toEqual([
+      'core:bots',
       'core:hive',
       'core:tasks',
       'core:workflows',
@@ -210,6 +217,7 @@ describe('sidebarNav unified registry & customization', () => {
 
     const resolved = resolveSidebarNav([eidren, mkPlugin('board')], null);
     expect(resolved.pinned.map((i) => i.id)).toEqual([
+      'core:bots',
       'core:hive',
       'core:tasks',
       'core:workflows',
@@ -224,7 +232,7 @@ describe('sidebarNav unified registry & customization', () => {
     expect(sanitizeSidebarPinnedNavIds(['plugin:eidren:im', 'plugin:bad/x:y'])).toEqual([
       'plugin:eidren:im',
     ]);
-    expect(resolveCtrlDigitTarget([eidren], null, 5)).toMatchObject({
+    expect(resolveCtrlDigitTarget([eidren], null, 6)).toMatchObject({
       id: 'plugin:eidren:im',
       pluginId: 'eidren',
       menuId: 'im',

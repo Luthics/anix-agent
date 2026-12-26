@@ -1,0 +1,919 @@
+//! CLI handlers for `anix-agent bot` and `anix-agent trigger`.
+//!
+//! Operates cleanly both offline (direct filesystem stores) and online (forwarding `wake` /
+//! `notify` to the running local daemon via `host.web.sock` when available so the live
+//! supervisor wakes immediately and WebUI SSE receives Outbox notifications in real time).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anix_hive::notifications::normalize_outbox_level;
+use anix_workflow::config::{
+    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, MissedTriggerPolicy, TriggerTarget,
+    WebhookTriggerSpec, WorkflowTriggerEntry, default_triggers_config_path,
+    ensure_local_human_admin_cli, generate_webhook_secret, load_workflows_config,
+    parse_store_trigger_arg, save_workflows_config, validate_webhook_slug,
+};
+use anix_workflow::spec::resolve_workflow_target;
+use clap::{Args, Subcommand};
+use workbench_core::bots::{
+    BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotSessionMode, BotSpec, BotStore,
+    validate_bot_id,
+};
+use workbench_proto::{
+    ApprovalPolicy, default_host_socket_path, host_web_socket_path, local_http_ipc_json,
+    now_unix_secs, parse_duration_secs, unix_secs_to_rfc3339,
+};
+
+#[derive(Debug, Args)]
+pub struct BotCliArgs {
+    #[command(subcommand)]
+    pub action: BotAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BotAction {
+    /// List registered Always-On bots.
+    #[command(alias = "list")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new declarative Always-On bot.
+    Create {
+        /// Unique bot ID (`[a-z0-9][a-z0-9._-]{0,31}`).
+        id: String,
+        /// Friendly display name (defaults to `id`).
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        instructions: String,
+        /// Optional ACP profile (e.g. `codex`, `claude`, `agy`); omit for native `anix`.
+        #[arg(long = "acp")]
+        acp_profile: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Approval policy (`auto` default, `ask`, or `plan`).
+        #[arg(long, default_value = "auto")]
+        policy: String,
+        /// Session mode (`persistent` default or `per_context`).
+        #[arg(long = "session-mode", default_value = "persistent")]
+        session_mode: String,
+        /// Export scope (`private` default, `federated`, or `public`).
+        #[arg(long, default_value = "private")]
+        export: String,
+        /// Idle seconds before sleeping worker process (`300` default; `0` disables).
+        #[arg(long = "idle-sleep", default_value_t = 300)]
+        idle_sleep_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed bot spec, memory preview, timers, and attached triggers.
+    Info {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit standard A2A `AgentCard` JSON for this bot.
+    Card {
+        id: String,
+        #[arg(long = "base-url")]
+        base_url: Option<String>,
+    },
+    /// Delete a bot (and optionally keep its triggers with `--keep-triggers`).
+    #[command(alias = "delete")]
+    Rm {
+        id: String,
+        #[arg(long = "keep-triggers")]
+        keep_triggers: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wake a bot immediately with a prompt.
+    Wake {
+        id: String,
+        prompt: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Schedule a one-shot future wakeup timer in `inbox/scheduled/` (`--in 15m` or `--at <unix>`).
+    Schedule {
+        id: String,
+        /// Relative duration (`30s`, `15m`, `2h`, `1d`).
+        #[arg(long = "in", value_name = "DUR")]
+        after: Option<String>,
+        /// Explicit UTC unix timestamp in seconds.
+        #[arg(long = "at", value_name = "UNIX")]
+        at: Option<i64>,
+        /// Wakeup prompt delivered when the timer fires.
+        prompt: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List pending scheduled timers for a bot.
+    Timers {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a pending scheduled timer by ID.
+    CancelTimer {
+        id: String,
+        timer_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit an attention-graded Outbox notification (`digest` | `ambient` | `interrupt`).
+    Notify {
+        id: String,
+        #[arg(long, default_value = "ambient")]
+        level: String,
+        #[arg(long, default_value = "")]
+        title: String,
+        #[arg(long)]
+        severity: Option<String>,
+        message: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct TriggerCliArgs {
+    #[command(subcommand)]
+    pub action: TriggerAction,
+}
+
+#[derive(Debug, Args)]
+pub struct TriggerAddArgs {
+    /// Unique trigger name (`[A-Za-z0-9._-]`).
+    pub name: String,
+    /// Target an Always-On Bot by ID.
+    #[arg(long = "bot", conflicts_with = "workflow")]
+    pub bot: Option<String>,
+    /// Target a durable Workflow script name or path.
+    #[arg(long = "workflow", conflicts_with = "bot")]
+    pub workflow: Option<String>,
+    /// Prompt delivered when a `--bot` trigger fires.
+    #[arg(long, default_value = "")]
+    pub prompt: String,
+    /// Optional 5-field UTC cron expression (`"*/15 * * * *"`).
+    #[arg(long)]
+    pub cron: Option<String>,
+    /// Optional one-shot relative delay (`"30m"`, `"2h"`) or UTC unix timestamp (`--at`).
+    #[arg(long = "in", value_name = "DUR")]
+    pub after: Option<String>,
+    #[arg(long = "at", value_name = "UNIX")]
+    pub at: Option<i64>,
+    /// Enable inbound webhook ingress at `POST /api/hooks/<slug>`.
+    #[arg(long = "webhook")]
+    pub webhook_slug: Option<String>,
+    /// Watch PeerStore mutations (`<namespace>` or `<namespace>:<key_prefix>`).
+    #[arg(long = "store")]
+    pub store: Option<String>,
+    /// Allow remote Hive callers (`node:<id>`, `tag:<tag>`, `role:admin`, `*`).
+    #[arg(long = "hive-allow")]
+    pub hive_allow: Vec<String>,
+    /// Concurrency policy for workflow targets (`skip` | `queue` | `replace`).
+    #[arg(long, default_value = "skip")]
+    pub concurrency: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TriggerAction {
+    /// List all centralized triggers (both Workflow and Bot targets).
+    #[command(alias = "list")]
+    Ls {
+        /// Optional target filter (`bot` or `workflow`).
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register or update a centralized trigger targeting a Bot (`--bot`) or Workflow (`--workflow`).
+    Add(Box<TriggerAddArgs>),
+    /// Remove a centralized trigger.
+    #[command(alias = "delete")]
+    Rm {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable an existing trigger.
+    Enable { name: String },
+    /// Disable an existing trigger.
+    Disable { name: String },
+}
+
+fn try_local_ipc_post(path: &str, body: &serde_json::Value) -> Option<serde_json::Value> {
+    let host_sock = default_host_socket_path();
+    let web_sock = host_web_socket_path(&host_sock);
+    let payload = serde_json::to_string(body).ok()?;
+    let (status, resp_str) = local_http_ipc_json(
+        &web_sock,
+        "POST",
+        path,
+        Some(&payload),
+        std::time::Duration::from_secs(5),
+    )
+    .ok()?;
+    if (200..300).contains(&status) {
+        serde_json::from_str(&resp_str).ok()
+    } else {
+        None
+    }
+}
+
+pub fn run_bot(args: BotCliArgs) -> ExitCode {
+    let store = BotStore::open_default();
+    match args.action {
+        BotAction::Ls { json } => {
+            let bots = store.list();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "bots": bots }))
+                        .unwrap_or_default()
+                );
+            } else if bots.is_empty() {
+                println!("No bots registered. Create one with `anix-agent bot create <id>`.");
+            } else {
+                for b in bots {
+                    let status = if b.enabled { "enabled" } else { "disabled" };
+                    let pending = store.pending_inbox_count(&b.id);
+                    let timers = store.list_timers(&b.id).len();
+                    println!(
+                        "{:<20} {:<10} export={:<9} wakes={:<4} inbox={} timers={}  {}",
+                        b.id,
+                        status,
+                        b.export.as_str(),
+                        b.wake_count,
+                        pending,
+                        timers,
+                        b.name
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        BotAction::Create {
+            id,
+            name,
+            description,
+            instructions,
+            acp_profile,
+            model,
+            provider,
+            cwd,
+            policy,
+            session_mode,
+            export,
+            idle_sleep_secs,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot create: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if store.spec_path(&clean_id).is_file() {
+                eprintln!("anix-agent bot create: bot `{clean_id}` already exists");
+                return ExitCode::FAILURE;
+            }
+            let mut spec = match BotSpec::new(&clean_id, name.unwrap_or_else(|| clean_id.clone())) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("anix-agent bot create: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            spec.description = description;
+            spec.instructions = instructions;
+            spec.export = match BotExportScope::parse_str(&export) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot create: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            spec.binding.acp_profile = acp_profile;
+            spec.binding.model = model;
+            spec.binding.provider = provider;
+            spec.binding.cwd = cwd;
+            spec.binding.policy = match ApprovalPolicy::parse_str(&policy) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("anix-agent bot create: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            spec.binding.session_mode = match BotSessionMode::parse_str(&session_mode) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("anix-agent bot create: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            spec.binding.idle_sleep_secs = idle_sleep_secs;
+            if let Err(err) = store.save(&spec) {
+                eprintln!("anix-agent bot create: {err}");
+                return ExitCode::FAILURE;
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&spec).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Created bot `{}` ({}) [policy={}, idle_sleep={}s]",
+                    spec.id,
+                    spec.name,
+                    spec.binding.policy.as_str(),
+                    spec.binding.idle_sleep_secs
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        BotAction::Info { id, json } => {
+            let bot = match store.load(&id) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("anix-agent bot info: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let timers = store.list_timers(&bot.id);
+            let memory = store.read_memory(&bot.id);
+            let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
+            let triggers: Vec<String> = cfg
+                .workflows
+                .iter()
+                .filter(|(_, e)| e.bot_id().is_some_and(|bid| bid == bot.id))
+                .map(|(n, _)| n.clone())
+                .collect();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "bot": bot,
+                        "timers": timers,
+                        "triggers": triggers,
+                        "memory": memory,
+                        "pending_inbox": store.pending_inbox_count(&bot.id),
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("Bot:      {} ({})", bot.name, bot.id);
+                println!("Enabled:  {}", bot.enabled);
+                println!("Export:   {}", bot.export.as_str());
+                println!("Policy:   {}", bot.binding.policy.as_str());
+                println!(
+                    "Session:  {} (mode={}, idle_sleep={}s)",
+                    bot.session_id.as_deref().unwrap_or("(cold / not yet created)"),
+                    bot.binding.session_mode.as_str(),
+                    bot.binding.idle_sleep_secs
+                );
+                println!("Triggers: {}", if triggers.is_empty() { "(none)".into() } else { triggers.join(", ") });
+                println!("Timers:   {}", timers.len());
+                println!("Memory:   {} ({} bytes)", store.memory_path(&bot.id).display(), memory.len());
+            }
+            ExitCode::SUCCESS
+        }
+        BotAction::Card { id, base_url } => {
+            let bot = match store.load(&id) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("anix-agent bot card: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let card = bot.to_a2a_agent_card(base_url.as_deref(), None);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&card).unwrap_or_default()
+            );
+            ExitCode::SUCCESS
+        }
+        BotAction::Rm {
+            id,
+            keep_triggers,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot rm: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match store.delete(&clean_id) {
+                Ok(true) => {
+                    if !keep_triggers {
+                        let cfg_path = default_triggers_config_path();
+                        if let Ok(mut cfg) = load_workflows_config(&cfg_path) {
+                            let before = cfg.workflows.len();
+                            cfg.workflows
+                                .retain(|_, e| e.bot_id().is_none_or(|bid| bid != clean_id));
+                            if cfg.workflows.len() != before {
+                                let _ = save_workflows_config(&cfg_path, &cfg);
+                            }
+                        }
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": true, "id": clean_id, "deleted": true })
+                        );
+                    } else {
+                        println!("Deleted bot `{clean_id}`.");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    eprintln!("anix-agent bot rm: bot `{clean_id}` not found");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot rm: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BotAction::Wake { id, prompt, json } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot wake: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(resp) = try_local_ipc_post(
+                &format!("/api/bots/{clean_id}/wake"),
+                &serde_json::json!({ "prompt": prompt, "source": "cli:wake" }),
+            ) {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!(
+                        "Woke bot `{clean_id}` (event_id={}).",
+                        resp["event_id"].as_str().unwrap_or("")
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            let env = BotEnvelope::new(
+                clean_id.clone(),
+                BotEventKind::Human,
+                BotEventTrust::Owner,
+                "cli:wake",
+                prompt,
+            );
+            match store.enqueue_event(&env) {
+                Ok(_) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": true, "bot_id": clean_id, "event_id": env.id })
+                        );
+                    } else {
+                        println!("Queued wakeup event `{}` for bot `{clean_id}`.", env.id);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot wake: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BotAction::Schedule {
+            id,
+            after,
+            at,
+            prompt,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot schedule: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let now = now_unix_secs();
+            let fire_at = match (after, at) {
+                (Some(dur), _) => match parse_duration_secs(&dur) {
+                    Ok(secs) => now.saturating_add(secs as i64),
+                    Err(err) => {
+                        eprintln!("anix-agent bot schedule: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                (None, Some(ts)) => ts,
+                (None, None) => {
+                    eprintln!("anix-agent bot schedule: specify `--in <dur>` (e.g. 15m) or `--at <unix>`");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match store.schedule_timer(&clean_id, fire_at, prompt, "bot:schedule".to_owned()) {
+                Ok(env) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&env).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Scheduled timer `{}` for bot `{clean_id}` at {} (unix={fire_at}).",
+                            env.id,
+                            unix_secs_to_rfc3339(fire_at)
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot schedule: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BotAction::Timers { id, json } => {
+            let timers = store.list_timers(&id);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "timers": timers }))
+                        .unwrap_or_default()
+                );
+            } else if timers.is_empty() {
+                println!("No scheduled timers for bot `{id}`.");
+            } else {
+                for t in timers {
+                    let ts = t.fire_at_unix.unwrap_or(0);
+                    println!(
+                        "{}  at={}  {}",
+                        t.id,
+                        unix_secs_to_rfc3339(ts),
+                        t.prompt.lines().next().unwrap_or("")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        BotAction::CancelTimer { id, timer_id, json } => match store.cancel_timer(&id, &timer_id) {
+            Ok(true) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "bot_id": id, "timer_id": timer_id, "cancelled": true })
+                    );
+                } else {
+                    println!("Cancelled timer `{timer_id}` for bot `{id}`.");
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                eprintln!("anix-agent bot cancel-timer: timer `{timer_id}` not found");
+                ExitCode::FAILURE
+            }
+            Err(err) => {
+                eprintln!("anix-agent bot cancel-timer: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        BotAction::Notify {
+            id,
+            level,
+            title,
+            severity,
+            message,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot notify: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let norm_level = normalize_outbox_level(&level);
+            let body = serde_json::json!({
+                "title": title,
+                "body": message,
+                "level": norm_level,
+                "severity": severity,
+            });
+            if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/outbox"), &body) {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    println!(
+                        "Delivered `{norm_level}` outbox notification from bot `{clean_id}`."
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "anix-agent bot notify: local anix-agent daemon is not reachable on host.web.sock"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub fn run_trigger(args: TriggerCliArgs) -> ExitCode {
+    let cfg_path = default_triggers_config_path();
+    match args.action {
+        TriggerAction::Ls { target, json } => {
+            let cfg = load_workflows_config(&cfg_path).unwrap_or_default();
+            let filter = target.as_deref().map(|s| s.trim().to_ascii_lowercase());
+            let entries: Vec<(&String, &WorkflowTriggerEntry)> = cfg
+                .workflows
+                .iter()
+                .filter(|(_, e)| match filter.as_deref() {
+                    Some("bot") => e.is_bot_target(),
+                    Some("workflow") => !e.is_bot_target(),
+                    _ => true,
+                })
+                .collect();
+            if json {
+                let items: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|(n, e)| serde_json::json!({ "name": n, "entry": e }))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config_path": cfg_path,
+                        "triggers": items,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else if entries.is_empty() {
+                println!("No centralized triggers configured ({}).", cfg_path.display());
+            } else {
+                for (name, e) in entries {
+                    let target_desc = match e.effective_target() {
+                        Ok(TriggerTarget::Bot { bot_id, .. }) => format!("bot:{bot_id}"),
+                        Ok(TriggerTarget::Workflow { path, .. }) => {
+                            format!("wf:{}", path.display())
+                        }
+                        Err(_) => "invalid".to_owned(),
+                    };
+                    let mut sources = Vec::new();
+                    if let Some(ref c) = e.schedule {
+                        sources.push(format!("cron({c})"));
+                    }
+                    if let Some(ts) = e.fire_at_unix {
+                        sources.push(format!("once({})", unix_secs_to_rfc3339(ts)));
+                    }
+                    if let Some(ref w) = e.webhook {
+                        sources.push(format!("webhook(/api/hooks/{})", w.slug));
+                    }
+                    if let Some(ref s) = e.store {
+                        sources.push(format!(
+                            "store({}{})",
+                            s.namespace,
+                            s.key_prefix
+                                .as_deref()
+                                .map(|p| format!(":{p}"))
+                                .unwrap_or_default()
+                        ));
+                    }
+                    if e.hive.is_some() {
+                        sources.push("hive".to_owned());
+                    }
+                    println!(
+                        "{:<20} {:<8} -> {:<24} [{}]",
+                        name,
+                        if e.enabled { "enabled" } else { "disabled" },
+                        target_desc,
+                        sources.join(", ")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        TriggerAction::Add(add_args) => {
+            let TriggerAddArgs {
+                name,
+                bot,
+                workflow,
+                prompt,
+                cron,
+                after,
+                at,
+                webhook_slug,
+                store,
+                hive_allow,
+                concurrency,
+                json,
+            } = *add_args;
+            if let Err(err) = ensure_local_human_admin_cli() {
+                eprintln!("anix-agent trigger add: {err}");
+                return ExitCode::FAILURE;
+            }
+            let clean_name = match anix_workflow::validate_step_key(&name) {
+                Ok(n) => n,
+                Err(err) => {
+                    eprintln!("anix-agent trigger add: invalid name: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(ref c) = cron
+                && let Err(err) = CronExpr::parse(c)
+            {
+                eprintln!("anix-agent trigger add: {err}");
+                return ExitCode::FAILURE;
+            }
+            let fire_at_unix = match (after, at) {
+                (Some(dur), _) => match parse_duration_secs(&dur) {
+                    Ok(s) => Some(now_unix_secs().saturating_add(s as i64)),
+                    Err(err) => {
+                        eprintln!("anix-agent trigger add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                (None, Some(ts)) => Some(ts),
+                (None, None) => None,
+            };
+            let conc = match ConcurrencyPolicy::parse_str(&concurrency) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("anix-agent trigger add: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (wf_path, wf_cwd, target) = if let Some(raw_bot) = bot {
+                let bot_id = match validate_bot_id(&raw_bot) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("anix-agent trigger add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if BotStore::open_default().load(&bot_id).is_err() {
+                    eprintln!("anix-agent trigger add: bot `{bot_id}` does not exist");
+                    return ExitCode::FAILURE;
+                }
+                (
+                    PathBuf::new(),
+                    None,
+                    Some(TriggerTarget::Bot { bot_id, prompt }),
+                )
+            } else if let Some(raw_wf) = workflow {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let discovered = match resolve_workflow_target(&raw_wf, &cwd) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        eprintln!("anix-agent trigger add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let canonical = std::fs::canonicalize(&discovered.path).unwrap_or(discovered.path);
+                (
+                    canonical.clone(),
+                    Some(cwd.clone()),
+                    Some(TriggerTarget::Workflow {
+                        path: canonical,
+                        cwd: Some(cwd),
+                    }),
+                )
+            } else {
+                eprintln!("anix-agent trigger add: specify either `--bot <id>` or `--workflow <path>`");
+                return ExitCode::FAILURE;
+            };
+
+            let mut generated_secret = None;
+            let webhook = match webhook_slug {
+                Some(raw_slug) => match validate_webhook_slug(&raw_slug) {
+                    Ok(slug) => {
+                        let secret = generate_webhook_secret();
+                        generated_secret = Some(secret.clone());
+                        Some(WebhookTriggerSpec { slug, secret })
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent trigger add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let store_spec = match store {
+                Some(raw) => match parse_store_trigger_arg(&raw, false, false) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        eprintln!("anix-agent trigger add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let hive = if hive_allow.is_empty() {
+                None
+            } else {
+                Some(HiveTriggerSpec {
+                    allow: hive_allow,
+                    max_policy: None,
+                })
+            };
+
+            let mut cfg = load_workflows_config(&cfg_path).unwrap_or_default();
+            let entry = WorkflowTriggerEntry {
+                path: wf_path,
+                cwd: wf_cwd,
+                target,
+                enabled: true,
+                schedule: cron,
+                fire_at_unix,
+                fired_at_unix: None,
+                concurrency: conc,
+                missed_trigger: MissedTriggerPolicy::Skip,
+                webhook,
+                hive,
+                store: store_spec,
+                default_inputs: BTreeMap::new(),
+                max_policy: None,
+            };
+            cfg.workflows.insert(clean_name.clone(), entry.clone());
+            if let Err(err) = save_workflows_config(&cfg_path, &cfg) {
+                eprintln!("anix-agent trigger add: {err}");
+                return ExitCode::FAILURE;
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "name": clean_name,
+                        "entry": entry,
+                        "webhook_secret": generated_secret,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("Saved trigger `{clean_name}` in {}.", cfg_path.display());
+                if let Some(sec) = generated_secret {
+                    println!("Webhook secret (save once): {sec}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        TriggerAction::Rm { name, json } => {
+            if let Err(err) = ensure_local_human_admin_cli() {
+                eprintln!("anix-agent trigger rm: {err}");
+                return ExitCode::FAILURE;
+            }
+            let mut cfg = load_workflows_config(&cfg_path).unwrap_or_default();
+            if cfg.workflows.remove(name.trim()).is_none() {
+                eprintln!("anix-agent trigger rm: trigger `{name}` not found");
+                return ExitCode::FAILURE;
+            }
+            if let Err(err) = save_workflows_config(&cfg_path, &cfg) {
+                eprintln!("anix-agent trigger rm: {err}");
+                return ExitCode::FAILURE;
+            }
+            if json {
+                println!("{}", serde_json::json!({ "ok": true, "name": name, "removed": true }));
+            } else {
+                println!("Removed trigger `{name}`.");
+            }
+            ExitCode::SUCCESS
+        }
+        TriggerAction::Enable { ref name } | TriggerAction::Disable { ref name } => {
+            if let Err(err) = ensure_local_human_admin_cli() {
+                eprintln!("anix-agent trigger: {err}");
+                return ExitCode::FAILURE;
+            }
+            let enable = matches!(args.action, TriggerAction::Enable { .. });
+            let mut cfg = load_workflows_config(&cfg_path).unwrap_or_default();
+            let Some(entry) = cfg.workflows.get_mut(name.trim()) else {
+                eprintln!("anix-agent trigger: `{name}` not found");
+                return ExitCode::FAILURE;
+            };
+            entry.enabled = enable;
+            if enable && entry.fire_at_unix.is_some() {
+                entry.fired_at_unix = None;
+            }
+            if let Err(err) = save_workflows_config(&cfg_path, &cfg) {
+                eprintln!("anix-agent trigger: {err}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{} trigger `{name}`.",
+                if enable { "Enabled" } else { "Disabled" }
+            );
+            ExitCode::SUCCESS
+        }
+    }
+}

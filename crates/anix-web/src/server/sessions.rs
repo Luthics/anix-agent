@@ -541,6 +541,8 @@ pub(super) async fn api_send_session_message(
                 title,
                 body: format!("[from session: {from_label} -> target session: {id}]\n{text}"),
                 severity: "info".to_owned(),
+                level: "ambient".to_owned(),
+                bot_id: None,
             };
             let rec = anix_hive::notifications::NotificationRecord::from_caller(
                 &hive_auth::VerifiedCaller::LocalAdmin,

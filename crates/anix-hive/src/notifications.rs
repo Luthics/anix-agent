@@ -24,7 +24,20 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Incoming JSON body accepted by `cap://notify.<node>` / `cap://notify` (plain text is also accepted).
+fn default_outbox_level() -> String {
+    "ambient".to_owned()
+}
+
+/// Normalize an attention-graded Outbox priority level (`digest` | `ambient` | `interrupt`).
+pub fn normalize_outbox_level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "digest" | "low" | "silent" => "digest",
+        "interrupt" | "urgent" | "high" | "critical" => "interrupt",
+        _ => "ambient",
+    }
+}
+
+/// Incoming JSON body accepted by `cap://notify.<node>` / `cap://notify` / Bot Outbox (plain text is also accepted).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotifyPayload {
     #[serde(default)]
@@ -33,6 +46,12 @@ pub struct NotifyPayload {
     pub body: String,
     #[serde(default)]
     pub severity: String,
+    /// Attention-graded delivery level: `"digest"` | `"ambient"` | `"interrupt"`.
+    #[serde(default = "default_outbox_level")]
+    pub level: String,
+    /// Optional originating Always-On Bot ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
 }
 
 impl NotifyPayload {
@@ -44,6 +63,7 @@ impl NotifyPayload {
             if parsed.severity.trim().is_empty() {
                 parsed.severity = "info".into();
             }
+            parsed.level = normalize_outbox_level(&parsed.level).to_owned();
             if parsed.title.trim().is_empty() {
                 parsed.title = parsed
                     .body
@@ -67,6 +87,8 @@ impl NotifyPayload {
             title,
             body: trimmed.to_owned(),
             severity: "info".into(),
+            level: default_outbox_level(),
+            bot_id: None,
         }
     }
 }
@@ -85,6 +107,12 @@ pub struct NotificationRecord {
     pub trust: String,
     /// Severity: `"info"` | `"warn"` | `"error"`.
     pub severity: String,
+    /// Attention-graded outbox level: `"digest"` | `"ambient"` | `"interrupt"`.
+    #[serde(default = "default_outbox_level")]
+    pub level: String,
+    /// Optional originating Always-On Bot ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     pub title: String,
     pub body: String,
     pub read: bool,
@@ -127,6 +155,13 @@ impl NotificationRecord {
             _ => "info",
         }
         .to_owned();
+        let level = normalize_outbox_level(&payload.level).to_owned();
+        let bot_id = payload
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Self {
             id: format!("ntf_{}", &Uuid::new_v4().simple().to_string()[..16]),
             created_at_ms: now_unix_ms(),
@@ -135,6 +170,8 @@ impl NotificationRecord {
             from_tags,
             trust,
             severity,
+            level,
+            bot_id,
             title: payload.title,
             body: payload.body,
             read: false,
@@ -350,11 +387,15 @@ mod tests {
                 title: "Report".into(),
                 body: "details".into(),
                 severity: "ERROR".into(),
+                level: "interrupt".into(),
+                bot_id: Some("ops-watchdog".into()),
             },
         );
         assert_eq!(rec.from_node, "feishu-bot");
         assert_eq!(rec.trust, "untrusted_report");
         assert_eq!(rec.severity, "error");
+        assert_eq!(rec.level, "interrupt");
+        assert_eq!(rec.bot_id.as_deref(), Some("ops-watchdog"));
         assert!(!rec.read);
     }
 

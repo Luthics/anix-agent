@@ -3497,6 +3497,72 @@ impl WorkbenchEngine {
         Ok(())
     }
 
+    /// Inspect live runtime flags `(has_alive_worker, is_busy)` for a session without loading
+    /// cold persisted sessions from disk.
+    pub fn session_live_state(&self, session_id: &str) -> (bool, bool) {
+        let guard = self.lock_inner();
+        let Some(sess) = guard.host.session(session_id) else {
+            return (false, false);
+        };
+        let alive = sess.workers.values().any(|w| w.handle.alive);
+        let busy = sess.any_worker_busy()
+            || sess.workers.values().any(|w| {
+                w.handle.alive
+                    && (!w.active_tools.is_empty()
+                        || !w.background_tasks.is_empty()
+                        || !w.queued_prompts.is_empty())
+            });
+        (alive, busy)
+    }
+
+    /// Gracefully sleep a session's idle `main` worker process once inactive for at least
+    /// `max_idle`, preserving full WAL / resumable ACP session state for zero-process hibernation.
+    pub fn sleep_idle_session_worker(&self, session_id: &str, max_idle: Duration) -> bool {
+        let now = Instant::now();
+        let mut emitted = None;
+        {
+            let mut guard = self.lock_inner();
+            let Some(sess) = guard.host.session_mut(session_id) else {
+                return false;
+            };
+            let acp_resumable = sess.meta.acp_profile.is_none()
+                || (sess.capabilities.supports_load_session && sess.meta.acp_session_id.is_some());
+            if !acp_resumable || !sess.approvals.is_empty() || !sess.elicitations.is_empty() {
+                return false;
+            }
+            let can_sleep = sess.workers.get("main").is_some_and(|st| {
+                st.handle.alive
+                    && !st.handle.busy
+                    && st.active_tools.is_empty()
+                    && st.background_tasks.is_empty()
+                    && st.queued_prompts.is_empty()
+                    && now.saturating_duration_since(st.last_activity_at) >= max_idle
+            });
+            if !can_sleep {
+                return false;
+            }
+            if let Some(mut idle_worker) = sess.workers.remove("main") {
+                idle_worker
+                    .handle
+                    .stop(workbench_core::platform::StopSignal::Terminate);
+                emitted = Some(ServerEvent::WorkersUpdated {
+                    session_id: session_id.to_owned(),
+                    focused_worker: sess.focused_worker.clone(),
+                    policy: sess.approvals.policy,
+                    capabilities: sess.capabilities.clone(),
+                    acp_replay_pending: sess.acp_replay_pending,
+                    workers: sess.workers_snapshot(now),
+                });
+            }
+        }
+        if let Some(ev) = emitted {
+            self.emit(ev);
+            self.emit(ServerEvent::SessionsChanged);
+            return true;
+        }
+        false
+    }
+
     /// Snapshot all open sessions with live workers/tasks and all shared ACP mux upstream PIDs.
     pub fn runtime_inventory(&self) -> EngineRuntimeInventory {
         let now = Instant::now();

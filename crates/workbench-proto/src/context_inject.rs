@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 /// Current version of the built-in ACP platform orientation block.
 pub const ANIX_PLATFORM_CTX_ID: &str = "core:anix-platform";
-pub const ANIX_PLATFORM_CTX_VERSION: &str = "2";
+pub const ANIX_PLATFORM_CTX_VERSION: &str = "3";
 /// Incremental catalog of installed actionable POSIX plugins (`core:anix-plugins`).
 pub const ANIX_PLUGINS_CTX_ID: &str = "core:anix-plugins";
 
@@ -26,7 +26,8 @@ pub const ANIX_PLATFORM_CTX_PROMPT: &str = r#"You are running inside the Anix Wo
 - Hive Mesh: inspect/run across connected peers via `anix-agent hive status|find|exec|send` and `anix-agent session [--node <peer>] list|read|send|create`.
 - Peer-Equal Synced Store (offline-first LWW JSON store synced peer-to-peer over Hive): `anix-agent store namespaces|list|get|put|delete|policy|sync`.
 - POSIX Plugins: directory-based extensions discovered via `anix-agent plugin ls|info <id>` and invoked via `anix-agent plugin run <id> [args...]`.
-- Durable Workflows: `anix-agent wf ls|run|status|resume`."#;
+- Durable Workflows: `anix-agent wf ls|run|status|resume`.
+- Always-On Bots & Triggers: `anix-agent bot ls|info|wake|schedule|timers|notify` and `anix-agent trigger ls|add|rm|enable|disable`."#;
 
 const CTX_OPEN_PREFIX: &str = "<anix-ctx";
 const CTX_CLOSE_TAG: &str = "</anix-ctx>";

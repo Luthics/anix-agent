@@ -1,11 +1,13 @@
 //! `anix-web` — Unified Layer 3 WebUI + optional embedded Layer 4 Hive Mesh Axum server.
 
+pub mod bot_cli;
 pub mod plugin_caps;
 pub mod proxy;
 pub mod server;
 pub mod service;
 pub(crate) mod service_launcher;
 pub mod store_cli;
+pub use bot_cli::{BotCliArgs, TriggerCliArgs, run_bot, run_trigger};
 pub use store_cli::{PluginCliArgs, StoreCliArgs, run_plugin, run_store};
 pub use workbench_host::{attach, engine};
 
@@ -2569,6 +2571,11 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 let wf_stop = Arc::clone(&hive_shutdown_for_sync);
                 tokio::spawn(async move {
                     crate::server::run_workflow_supervisor_loop(wf_state, wf_stop).await;
+                });
+                let bot_state = internal_state.clone();
+                let bot_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_bot_supervisor_loop(bot_state, bot_stop).await;
                 });
                 let ps_mgr = Arc::clone(&internal_state.plugin_services);
                 let ps_stop = Arc::clone(&hive_shutdown_for_sync);

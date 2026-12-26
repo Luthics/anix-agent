@@ -104,6 +104,9 @@ impl Action {
             || clean.starts_with("api/auth/sessions")
             || clean == "api/workflows/triggers"
             || clean.starts_with("api/workflows/triggers/")
+            || ((clean == "api/triggers" || clean.starts_with("api/triggers/"))
+                && !method.eq_ignore_ascii_case("GET")
+                && !method.eq_ignore_ascii_case("HEAD"))
             || clean == "api/cluster"
             || clean.starts_with("api/cluster/")
         {
@@ -141,6 +144,11 @@ impl Action {
         if clean == "api/config"
             || clean.starts_with("api/config/")
             || clean == "api/acp/install"
+            || (clean == "api/bots" && !method.eq_ignore_ascii_case("GET"))
+            || (clean.starts_with("api/bots/")
+                && matches!(method.to_ascii_uppercase().as_str(), "PUT" | "DELETE")
+                && !clean.ends_with("/memory")
+                && !clean.contains("/timers/"))
             || (clean.starts_with("api/locales/") && !method.eq_ignore_ascii_case("GET"))
             || (clean.starts_with("api/themes/") && !method.eq_ignore_ascii_case("GET"))
         {
