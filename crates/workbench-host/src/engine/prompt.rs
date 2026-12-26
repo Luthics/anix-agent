@@ -5,14 +5,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use workbench_core::peer_store::PeerStore;
-use workbench_core::plugins::{discover_plugins, resolve_contained_plugin_path};
+use workbench_core::plugins::{
+    InstalledPlugin, build_plugins_catalog_context, discover_plugins, resolve_contained_plugin_path,
+};
 use workbench_core::session::{CustomSlashEntry, CustomSlashKind, now_rfc3339};
 use workbench_core::workbench::NoticeSeverity;
 use workbench_proto::{
-    ANIX_PLATFORM_CTX_ID, ANIX_PLATFORM_CTX_PROMPT, ANIX_PLATFORM_CTX_VERSION, PromptDelivery,
-    PromptOrigin, ServerEvent, TimelineMedia, apply_incremental_context, context_content_hash,
-    extract_at_mentions, format_context_ref, format_model_prompt, prepend_context_blocks,
-    strip_frontmatter, wrap_visual_ui_prompt,
+    ANIX_PLATFORM_CTX_ID, ANIX_PLATFORM_CTX_PROMPT, ANIX_PLATFORM_CTX_VERSION, ANIX_PLUGINS_CTX_ID,
+    PromptDelivery, PromptOrigin, ServerEvent, TimelineMedia, apply_incremental_context,
+    context_content_hash, extract_at_mentions, format_context_ref, format_model_prompt,
+    prepend_context_blocks, strip_frontmatter, wrap_visual_ui_prompt,
 };
 
 use super::{WorkbenchEngine, ensure_main_worker_ready_locked, truncate_line};
@@ -33,6 +35,15 @@ pub struct PromptSubmission {
     pub visual_ui: Option<bool>,
 }
 
+/// Delivery metadata returned by [`WorkbenchEngine::submit_prompt_tracked`] so synchronous
+/// waiters and SSE streamers can track the exact queued message through completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSubmitOutcome {
+    pub message_id: String,
+    pub worker_id: String,
+    pub queued: bool,
+}
+
 impl WorkbenchEngine {
     /// Submit a prompt to a session with an authoritative daemon-stamped [`PromptOrigin`].
     ///
@@ -44,6 +55,16 @@ impl WorkbenchEngine {
         submission: PromptSubmission,
         origin: PromptOrigin,
     ) -> Result<(), String> {
+        self.submit_prompt_tracked(submission, origin).map(|_| ())
+    }
+
+    /// Submit a prompt and return its assigned Maildir `message_id`, target `worker_id`, and
+    /// whether it was deferred behind an active turn in `queued_prompts`.
+    pub fn submit_prompt_tracked(
+        &self,
+        submission: PromptSubmission,
+        origin: PromptOrigin,
+    ) -> Result<PromptSubmitOutcome, String> {
         let PromptSubmission {
             session_id,
             worker_id,
@@ -57,6 +78,7 @@ impl WorkbenchEngine {
         let is_human = origin.is_human();
         let canonical_id = self.ensure_session_loaded(&session_id)?;
         let mut to_emit = Vec::new();
+        let outcome;
         {
             let mut guard = self.lock_inner();
             if guard.host.session(&canonical_id).is_none() {
@@ -256,6 +278,13 @@ impl WorkbenchEngine {
             let sess = guard.host.session_mut(&canonical_id).unwrap();
             let mut meta_ctx_dirty = false;
             let mut ctx_blocks: Vec<String> = Vec::new();
+            let should_discover_plugins =
+                !mentions.is_empty() || (wid == "main" && !sess.meta.is_automated_subsession());
+            let discovered_plugins = if should_discover_plugins {
+                discover_plugins(&plugins_dir)
+            } else {
+                Vec::new()
+            };
 
             if is_human
                 && wid == "main"
@@ -295,12 +324,35 @@ impl WorkbenchEngine {
                 }
             }
 
+            // 2b. Passive plugin discovery (`core:anix-plugins`, once per root session, versioned
+            //     by catalog hash) + opt-in `manifest.auto_context` bounded SKILL.md injection.
+            if wid == "main" && !sess.meta.is_automated_subsession() {
+                if let Some(catalog) = build_plugins_catalog_context(&discovered_plugins) {
+                    let hash = context_content_hash(&catalog);
+                    if let Some(block) = apply_incremental_context(
+                        &mut sess.meta.injected_contexts,
+                        ANIX_PLUGINS_CTX_ID,
+                        &hash,
+                        &catalog,
+                    ) {
+                        ctx_blocks.push(block);
+                        meta_ctx_dirty = true;
+                    }
+                }
+                let (auto_blocks, auto_dirty) = resolve_auto_context_plugin_blocks(
+                    &discovered_plugins,
+                    &mut sess.meta.injected_contexts,
+                );
+                ctx_blocks.extend(auto_blocks);
+                meta_ctx_dirty |= auto_dirty;
+            }
+
             // 3. On-demand incremental `@mention` injection for POSIX Plugins & Skills
             //    (0 token cost when unused; works identically for humans and delegated subagents).
             if !mentions.is_empty() {
                 let (mention_blocks, changed) = resolve_mention_context_blocks(
                     &mentions,
-                    &plugins_dir,
+                    &discovered_plugins,
                     &store_dir,
                     &custom_entries_for_mentions,
                     &mut sess.meta.injected_contexts,
@@ -360,13 +412,18 @@ impl WorkbenchEngine {
                     .push((Some(msg_id.clone()), raw_envelope));
                 st.queued_prompts
                     .push(workbench_core::workbench::QueuedPrompt {
-                        id: msg_id,
+                        id: msg_id.clone(),
                         origin,
                         preview: truncate_line(&display, 80),
                         display,
                         media: timeline_media,
                         custom_notice,
                     });
+                outcome = PromptSubmitOutcome {
+                    message_id: msg_id,
+                    worker_id: wid.clone(),
+                    queued: true,
+                };
             } else {
                 let defer_into_queue =
                     st.active_cycle_running || st.awaiting_user_cycle || st.compacting;
@@ -387,7 +444,7 @@ impl WorkbenchEngine {
                 if defer_into_queue {
                     st.queued_prompts
                         .push(workbench_core::workbench::QueuedPrompt {
-                            id: msg_id,
+                            id: msg_id.clone(),
                             origin,
                             preview: truncate_line(&display, 80),
                             display,
@@ -415,6 +472,11 @@ impl WorkbenchEngine {
                         patches: send_patches,
                     });
                 }
+                outcome = PromptSubmitOutcome {
+                    message_id: msg_id,
+                    worker_id: wid.clone(),
+                    queued: defer_into_queue,
+                };
             }
             let mut draft_cleared = false;
             if is_human && let Some((_, _, rev)) = sess.set_draft_text("") {
@@ -443,23 +505,25 @@ impl WorkbenchEngine {
         for ev in to_emit {
             self.emit(ev);
         }
-        Ok(())
+        Ok(outcome)
     }
 }
 
 const MAX_INJECTED_CTX_BYTES: usize = 24 * 1024;
+const MAX_AUTO_CONTEXT_BYTES: usize = 4 * 1024;
+const MAX_TOTAL_AUTO_CONTEXT_BYTES: usize = 12 * 1024;
 const MAX_REF_JSON_BYTES: usize = 8 * 1024;
 
-fn read_bounded_context_file(path: &Path) -> Option<String> {
+fn read_bounded_context_file_with_limit(path: &Path, max_bytes: usize) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = strip_frontmatter(&raw).trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() <= MAX_INJECTED_CTX_BYTES {
+    if trimmed.len() <= max_bytes {
         return Some(trimmed.to_owned());
     }
-    let mut end = MAX_INJECTED_CTX_BYTES;
+    let mut end = max_bytes;
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
@@ -470,16 +534,56 @@ fn read_bounded_context_file(path: &Path) -> Option<String> {
     ))
 }
 
+fn read_bounded_context_file(path: &Path) -> Option<String> {
+    read_bounded_context_file_with_limit(path, MAX_INJECTED_CTX_BYTES)
+}
+
+fn resolve_auto_context_plugin_blocks(
+    plugins: &[InstalledPlugin],
+    injected: &mut BTreeMap<String, String>,
+) -> (Vec<String>, bool) {
+    let mut blocks = Vec::new();
+    let mut dirty = false;
+    let mut total_bytes = 0usize;
+
+    for p in plugins {
+        if !p.manifest.auto_context {
+            continue;
+        }
+        let Some(rel) = p.manifest.context.as_deref() else {
+            continue;
+        };
+        if total_bytes >= MAX_TOTAL_AUTO_CONTEXT_BYTES {
+            break;
+        }
+        let remaining = (MAX_TOTAL_AUTO_CONTEXT_BYTES - total_bytes).min(MAX_AUTO_CONTEXT_BYTES);
+        let Some(body) = resolve_contained_plugin_path(&p.dir, rel)
+            .ok()
+            .and_then(|path| read_bounded_context_file_with_limit(&path, remaining))
+        else {
+            continue;
+        };
+        let ctx_id = format!("plugin:{}", p.manifest.id);
+        let hash = context_content_hash(&body);
+        if let Some(block) = apply_incremental_context(injected, &ctx_id, &hash, &body) {
+            total_bytes += block.len();
+            blocks.push(block);
+            dirty = true;
+        }
+    }
+
+    (blocks, dirty)
+}
+
 fn resolve_mention_context_blocks(
     mentions: &[String],
-    plugins_dir: &Path,
+    plugins: &[InstalledPlugin],
     store_dir: &Path,
     custom_entries: &[CustomSlashEntry],
     injected: &mut BTreeMap<String, String>,
 ) -> (Vec<String>, bool) {
     let mut blocks: Vec<String> = Vec::new();
     let mut dirty = false;
-    let plugins = discover_plugins(plugins_dir);
     let store = PeerStore::open(store_dir.to_path_buf());
 
     for raw_tok in mentions {
@@ -487,7 +591,7 @@ fn resolve_mention_context_blocks(
 
         // A. POSIX plugin mention: `@<prefix>` or `@<prefix>:<subkey>`
         let mut matched_plugin = false;
-        for p in &plugins {
+        for p in plugins {
             let Some(ref m) = p.manifest.mention else {
                 continue;
             };

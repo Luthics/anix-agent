@@ -151,6 +151,12 @@ pub(super) async fn api_list_plugins(
                     .cloned()
                     .collect();
                 let granted_scopes = perm_store.effective_scopes(&p.manifest);
+                let provides_allowed = p.manifest.provides.is_empty()
+                    || p.manifest
+                        .provides
+                        .iter()
+                        .any(|spec| perm_store.allows_provides_spec(&p.manifest, spec));
+                let service_autostart_allowed = perm_store.allows_service_autostart(&p.manifest);
                 let prov_status = provides_status.get(&p.manifest.id);
                 let badges = all_badges.get(&p.manifest.id);
                 serde_json::json!({
@@ -166,15 +172,18 @@ pub(super) async fn api_list_plugins(
                     "status": p.manifest.status,
                     "bin": p.manifest.bin,
                     "context": p.manifest.context,
+                    "auto_context": p.manifest.auto_context,
                     "mention": p.manifest.mention,
                     "namespaces": p.manifest.namespaces,
                     "synced_namespaces": synced_ns,
                     "permissions": p.manifest.permissions,
                     "granted_scopes": granted_scopes,
                     "provides": p.manifest.provides,
+                    "provides_allowed": provides_allowed,
                     "provides_status": prov_status,
                     "badges": badges,
                     "service_autostart": p.manifest.service.as_ref().is_some_and(|s| s.autostart),
+                    "service_autostart_allowed": service_autostart_allowed,
                     "has_ui": p.has_ui,
                     "has_bin": p.has_bin,
                     "has_service": p.has_service,
@@ -193,6 +202,45 @@ pub(super) async fn api_list_plugins(
             "plugins": plugins,
         }))
         .into_response(),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+/// `POST /api/plugins/probes/refresh` — **LOCAL HOST ONLY**.
+///
+/// Re-evaluates plugin capability probes immediately, publishes updated provides to Hive, and
+/// broadcasts `plugins_changed` so connected UIs display fresh `provides_status` snapshots.
+pub(super) async fn api_refresh_plugin_probes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    if is_remote_hive_caller(&headers) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "plugin probe refresh is restricted to local host callers",
+        );
+    }
+    let mgr = Arc::clone(&state.plugin_caps);
+    let status = tokio::task::spawn_blocking(move || {
+        mgr.evaluate_now(true);
+        mgr.trigger_refresh(false);
+        mgr.status_snapshot()
+    })
+    .await;
+    match status {
+        Ok(provides_status) => {
+            let rev = state.cluster_events.notify_plugins_changed();
+            Json(serde_json::json!({
+                "ok": true,
+                "plugins_rev": rev,
+                "provides_status": provides_status,
+            }))
+            .into_response()
+        }
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -394,19 +442,46 @@ pub(super) async fn api_put_plugin_permissions(
         } else if perm_store.allows_service_autostart(&plugin.manifest) {
             let _ = mgr.ensure_running(&plugin);
         }
-        plugin_caps.trigger_refresh(true);
-        Ok::<_, String>((plugin, granted))
+        plugin_caps.evaluate_now(true);
+        plugin_caps.trigger_refresh(false);
+        let provides_status = plugin_caps.status_snapshot().remove(&plugin.manifest.id);
+        let provides_allowed = plugin.manifest.provides.is_empty()
+            || plugin
+                .manifest
+                .provides
+                .iter()
+                .any(|spec| perm_store.allows_provides_spec(&plugin.manifest, spec));
+        let service_autostart_allowed = perm_store.allows_service_autostart(&plugin.manifest);
+        Ok::<_, String>((
+            plugin,
+            granted,
+            provides_allowed,
+            service_autostart_allowed,
+            provides_status,
+        ))
     })
     .await
     {
-        Ok(Ok((plugin, granted_scopes))) => Json(serde_json::json!({
-            "ok": true,
-            "plugin_id": plugin.manifest.id,
-            "permissions": plugin.manifest.permissions,
-            "granted_scopes": granted_scopes,
-            "local_can_edit_permissions": true,
-        }))
-        .into_response(),
+        Ok(Ok((
+            plugin,
+            granted_scopes,
+            provides_allowed,
+            service_autostart_allowed,
+            provides_status,
+        ))) => {
+            state.cluster_events.notify_plugins_changed();
+            Json(serde_json::json!({
+                "ok": true,
+                "plugin_id": plugin.manifest.id,
+                "permissions": plugin.manifest.permissions,
+                "granted_scopes": granted_scopes,
+                "provides_allowed": provides_allowed,
+                "service_autostart_allowed": service_autostart_allowed,
+                "provides_status": provides_status,
+                "local_can_edit_permissions": true,
+            }))
+            .into_response()
+        }
         Ok(Err(err)) => {
             let status = if err.contains("not installed") {
                 StatusCode::NOT_FOUND

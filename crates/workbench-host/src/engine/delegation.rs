@@ -13,6 +13,8 @@ pub struct SessionDeliveryProbe {
     pub is_busy: bool,
     pub supports_native_steer: bool,
     pub queued_count: usize,
+    pub queued_message_ids: Vec<String>,
+    pub has_pending_approval: bool,
     pub turns: u64,
     pub reply_seq: u64,
     pub completion_seq: u64,
@@ -244,7 +246,11 @@ impl WorkbenchEngine {
             let is_busy = st.is_some_and(|w| {
                 w.active_cycle_running || w.awaiting_user_cycle || w.compacting || w.handle.busy
             });
-            let queued_count = st.map(|w| w.queued_prompts.len()).unwrap_or(0);
+            let queued_message_ids: Vec<String> = st
+                .map(|w| w.queued_prompts.iter().map(|q| q.id.clone()).collect())
+                .unwrap_or_default();
+            let queued_count = queued_message_ids.len();
+            let has_pending_approval = !sess.approvals.is_empty();
             let turns = st.map(|w| w.total_turns).unwrap_or(0);
             let last_summary_id = sess.timeline.items().iter().rev().find_map(|item| {
                 if let workbench_proto::TimelineItemKind::AssistantMessage { text, .. } = &item.kind
@@ -259,6 +265,8 @@ impl WorkbenchEngine {
                 is_busy,
                 supports_native_steer: sess.capabilities.supports_native_steer,
                 queued_count,
+                queued_message_ids,
+                has_pending_approval,
                 turns,
                 reply_seq: sess.meta.reply_seq,
                 completion_seq: sess.meta.completion_seq,
@@ -285,6 +293,8 @@ impl WorkbenchEngine {
                     )
                 }),
                 queued_count: 0,
+                queued_message_ids: Vec::new(),
+                has_pending_approval: false,
                 turns: 0,
                 reply_seq: meta.reply_seq,
                 completion_seq: meta.completion_seq,

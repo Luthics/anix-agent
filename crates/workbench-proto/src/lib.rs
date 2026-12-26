@@ -22,8 +22,8 @@ pub use capabilities::{
 };
 pub use context_inject::{
     ANIX_PLATFORM_CTX_ID, ANIX_PLATFORM_CTX_PROMPT, ANIX_PLATFORM_CTX_VERSION,
-    apply_incremental_context, context_content_hash, extract_at_mentions, format_context_ref,
-    prepend_context_blocks, strip_anix_injected_prefixes,
+    ANIX_PLUGINS_CTX_ID, apply_incremental_context, context_content_hash, extract_at_mentions,
+    format_context_ref, prepend_context_blocks, strip_anix_injected_prefixes,
 };
 pub use local_ipc::{
     ENV_HOST_SOCKET, LocalIpcError, LocalStream, append_query_param,

@@ -10,6 +10,7 @@ import type {
   DiffResponse,
   ExternalSessionDto,
   GlobalMeshView,
+  HiveFindResponseDto,
   HiveInviteResponse,
   HiveSendResponse,
   HiveStatusResponse,
@@ -1526,8 +1527,64 @@ export function gcWorkflowRuns(
   });
 }
 
-export function fetchInstalledPlugins(): Promise<PluginsListResponseDto> {
-  return requestJson<PluginsListResponseDto>('/api/plugins', {
+export function fetchInstalledPlugins(
+  nodeId: string | null = null,
+): Promise<PluginsListResponseDto> {
+  return requestJson<PluginsListResponseDto>(`${nodePrefix(nodeId)}/api/plugins`, {
+    timeoutMs: 8_000,
+  });
+}
+
+export function updatePluginPermissions(
+  pluginId: string,
+  scopes: string[],
+): Promise<{
+  ok: boolean;
+  plugin_id: string;
+  granted_scopes: string[];
+  provides_allowed?: boolean;
+  service_autostart_allowed?: boolean;
+}> {
+  return requestJson<{
+    ok: boolean;
+    plugin_id: string;
+    granted_scopes: string[];
+    provides_allowed?: boolean;
+    service_autostart_allowed?: boolean;
+  }>(`/api/plugins/${encodeURIComponent(pluginId)}/permissions`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scopes }),
+    timeoutMs: 8_000,
+  });
+}
+
+export function refreshPluginProbes(): Promise<{
+  ok: boolean;
+  plugins_rev: number;
+  provides_status: Record<string, unknown>;
+}> {
+  return requestJson<{
+    ok: boolean;
+    plugins_rev: number;
+    provides_status: Record<string, unknown>;
+  }>('/api/plugins/probes/refresh', {
+    method: 'POST',
+    timeoutMs: 12_000,
+  });
+}
+
+export function findHiveCapabilities(params: {
+  cap?: string;
+  labels?: string[];
+  limit?: number;
+}): Promise<HiveFindResponseDto> {
+  const qs = new URLSearchParams();
+  if (params.cap) qs.set('cap', params.cap);
+  for (const l of params.labels ?? []) qs.append('label', l);
+  if (params.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString();
+  return requestJson<HiveFindResponseDto>(`/api/hive/find${suffix ? `?${suffix}` : ''}`, {
     timeoutMs: 8_000,
   });
 }

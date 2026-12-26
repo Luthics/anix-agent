@@ -208,6 +208,10 @@ pub(super) struct SendSessionMessageRequest {
     /// Optional client preference for Anix Live UI (`:::ui`) auto-injection on human root sessions.
     #[serde(default)]
     visual_ui: Option<bool>,
+    /// When `true` (or when `Accept: text/event-stream` is sent), stream live SSE events
+    /// (`accepted` / `started` / `delta` / `tool` / `approval_required` / `done`) for this turn.
+    #[serde(default)]
+    stream: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -739,6 +743,7 @@ pub(super) async fn api_send_session_message(
 
     let engine = state.engine.clone();
     let requested_delivery = req.delivery;
+    let stream_sse = wants_sse_stream(req.stream, &headers);
     let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 1800));
     let target_was_busy = pre.is_busy;
     let pre_supports_native_steer = pre.supports_native_steer;
@@ -784,7 +789,7 @@ pub(super) async fn api_send_session_message(
                 let exit = rec
                     .exit_code
                     .unwrap_or_else(|| if rec.status == "error" { 1 } else { 0 });
-                return Json(serde_json::json!({
+                let payload = serde_json::json!({
                     "ok": true,
                     "id": target_sid,
                     "session_id": target_sid,
@@ -801,8 +806,11 @@ pub(super) async fn api_send_session_message(
                     "idempotent_replay": true,
                     "workflow_run_id": rec.workflow_run_id,
                     "workflow_step_key": rec.workflow_step_key,
-                }))
-                .into_response();
+                });
+                if stream_sse {
+                    return build_single_sse_event_response("done", payload);
+                }
+                return Json(payload).into_response();
             }
             Ok(Ok(workbench_host::IdempotentMessageBegin::AttachInflight(rec))) => {
                 idempotent_attach_rec = Some(rec);
@@ -823,23 +831,58 @@ pub(super) async fn api_send_session_message(
         }
     }
 
-    let mut rx = wait_s.map(|_| state.engine.subscribe_events());
+    let mut rx = (stream_sse || wait_s.is_some()).then(|| state.engine.subscribe_events());
 
     if let Some(attach_rec) = idempotent_attach_rec {
+        if stream_sse && let Some(event_rx) = rx.take() {
+            let wid_sse = worker_id_probe.clone().unwrap_or_else(|| "main".to_owned());
+            let still_queued = pre
+                .queued_message_ids
+                .iter()
+                .any(|q| q == &attach_rec.message_id);
+            return build_send_sse_response(SendSseParams {
+                state: state.clone(),
+                session_id: target_sid.clone(),
+                worker_id: wid_sse,
+                tracked_message_id: attach_rec.message_id.clone(),
+                issued_message_id: Some(attach_rec.message_id.clone()),
+                initially_queued: still_queued,
+                target_was_busy,
+                requested_delivery,
+                effective_intent,
+                next_hop,
+                pre: pre.clone(),
+                active_dedup_rec: Some(attach_rec),
+                caller_is_parent,
+                timeout: resolve_sse_timeout(wait_s),
+                event_rx,
+                idempotent_attached: true,
+            });
+        }
         if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
             let _waiter =
                 caller_is_parent.then(|| WaiterGuard::enter(&state.active_waiters, &target_sid));
-            match wait_for_session_turn_end(
+            let wid_wait = worker_id_probe.as_deref().unwrap_or("main");
+            let still_queued = pre
+                .queued_message_ids
+                .iter()
+                .any(|q| q == &attach_rec.message_id);
+            match wait_for_tracked_turn_end(
                 &state.engine,
                 &target_sid,
+                wid_wait,
                 event_rx,
+                Some(attach_rec.message_id.clone()),
+                still_queued,
                 false,
                 attach_rec.pre_turns,
+                pre.completion_seq,
                 Duration::from_secs(secs),
             )
             .await
             {
-                Ok(mut snap) => {
+                Ok(wait_res) => {
+                    let mut snap = wait_res.snap;
                     let eng_fin = state.engine.clone();
                     let sid_fin = target_sid.clone();
                     let mid_fin = attach_rec.message_id.clone();
@@ -918,24 +961,51 @@ pub(super) async fn api_send_session_message(
         visual_ui: req.visual_ui,
     };
     let origin_for_submit = prompt_origin.clone();
-    match tokio::task::spawn_blocking(move || engine.submit_prompt(submission, origin_for_submit))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        engine.submit_prompt_tracked(submission, origin_for_submit)
+    })
+    .await
     {
-        Ok(Ok(_)) => {
+        Ok(Ok(submit_out)) => {
+            if stream_sse && let Some(event_rx) = rx.take() {
+                return build_send_sse_response(SendSseParams {
+                    state: state.clone(),
+                    session_id: target_sid.clone(),
+                    worker_id: submit_out.worker_id,
+                    tracked_message_id: submit_out.message_id,
+                    issued_message_id: issued_message_id.clone(),
+                    initially_queued: submit_out.queued,
+                    target_was_busy,
+                    requested_delivery,
+                    effective_intent,
+                    next_hop,
+                    pre: pre.clone(),
+                    active_dedup_rec,
+                    caller_is_parent,
+                    timeout: resolve_sse_timeout(wait_s),
+                    event_rx,
+                    idempotent_attached: false,
+                });
+            }
             if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
                 let _waiter = caller_is_parent
                     .then(|| WaiterGuard::enter(&state.active_waiters, &target_sid));
-                match wait_for_session_turn_end(
+                match wait_for_tracked_turn_end(
                     &state.engine,
                     &target_sid,
+                    &submit_out.worker_id,
                     event_rx,
+                    Some(submit_out.message_id),
+                    submit_out.queued,
                     true,
                     initial_turns,
+                    pre.completion_seq,
                     Duration::from_secs(secs),
                 )
                 .await
                 {
-                    Ok(mut snap) => {
+                    Ok(wait_res) => {
+                        let mut snap = wait_res.snap;
                         if caller_is_parent {
                             record_delivered_completion_wakeup(
                                 &state.delivered_wakeup_keys,
@@ -943,7 +1013,11 @@ pub(super) async fn api_send_session_message(
                                 &snap,
                             );
                         }
-                        strip_stale_summary_if_not_fresh(&mut snap, &pre);
+                        let mut effective_pre = pre.clone();
+                        effective_pre.completion_seq = effective_pre
+                            .completion_seq
+                            .max(wait_res.baseline_completion_seq);
+                        strip_stale_summary_if_not_fresh(&mut snap, &effective_pre);
                         if let Some(ref rec) = active_dedup_rec {
                             let eng_fin = state.engine.clone();
                             let sid_fin = target_sid.clone();
@@ -1722,6 +1796,8 @@ pub(super) async fn api_delegate_session(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        source: None,
+        muted_in_sidebar: false,
         background: true,
     };
 

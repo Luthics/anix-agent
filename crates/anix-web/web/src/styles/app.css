@@ -13533,3 +13533,22 @@ body[data-anix-dark] .anix-usage-bar-row-fill {
   font-size: 13px;
   max-width: 420px;
 }
+
+.anix-chip-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--anix-alias-bg-layer-2);
+  color: var(--anix-alias-label-secondary);
+  border: 0.5px solid var(--anix-alias-border-l1);
+}
+
+.anix-automated-group {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--anix-alias-border-l1);
+}

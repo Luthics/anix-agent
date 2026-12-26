@@ -20,7 +20,9 @@ export function parseIsoMs(iso: string | undefined | null): number {
 }
 
 export function isAutomatedSubsession(s: SessionListItem): boolean {
-  return Boolean(s.parent_session_id?.trim() || s.delegated_by?.trim());
+  return Boolean(
+    s.parent_session_id?.trim() || s.delegated_by?.trim() || s.muted_in_sidebar,
+  );
 }
 
 export function isSessionActionableUnread(

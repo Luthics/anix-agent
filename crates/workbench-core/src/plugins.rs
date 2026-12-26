@@ -269,9 +269,15 @@ pub struct PluginManifest {
     #[serde(default)]
     pub bin: Option<String>,
     /// Optional relative path to a Markdown context/skill file (e.g. `SKILL.md`) injected once
-    /// into a session when triggered via `@mention`.
+    /// into a session when triggered via `@mention` (or automatically on session start when
+    /// `auto_context` is `true`).
     #[serde(default)]
     pub context: Option<String>,
+    /// When `true`, automatically inject a bounded excerpt of `context` (`SKILL.md`) once per
+    /// session without requiring an explicit `@mention`. Keep `false` (default) for large guides
+    /// so agents discover the plugin via the compact catalog and read full docs on demand.
+    #[serde(default)]
+    pub auto_context: bool,
     /// Optional `@mention` prefix & PeerStore lookup spec for Composer completion and auto-injection.
     #[serde(default)]
     pub mention: Option<PluginMentionSpec>,
@@ -318,6 +324,80 @@ impl InstalledPlugin {
             "plugin"
         }
     }
+
+    /// Returns `true` when this plugin exposes an agent-actionable surface (CLI, local service,
+    /// context doc, PeerStore namespace, or Hive capability provider). Pure UI theme packs return
+    /// `false` so they add zero prompt overhead.
+    pub fn has_agent_surface(&self) -> bool {
+        self.has_bin
+            || self.has_service
+            || self.manifest.context.is_some()
+            || !self.manifest.provides.is_empty()
+            || !self.manifest.namespaces.is_empty()
+    }
+}
+
+const MAX_PLUGINS_CATALOG_BYTES: usize = 4 * 1024;
+
+/// Build a compact, deterministic catalog of installed actionable POSIX plugins for incremental
+/// `<anix-ctx id="core:anix-plugins">` injection (returns `None` when no actionable plugins exist).
+pub fn build_plugins_catalog_context(plugins: &[InstalledPlugin]) -> Option<String> {
+    let actionable: Vec<&InstalledPlugin> =
+        plugins.iter().filter(|p| p.has_agent_surface()).collect();
+    if actionable.is_empty() {
+        return None;
+    }
+
+    let mut out = String::from(
+        "Installed Anix POSIX Plugins on this host (use `anix-agent plugin info <id>` for full SKILL.md docs, `anix-agent plugin run <id> [args...]` for CLI tools, or `anix-agent hive find --cap <cap>` for cluster capabilities):\n",
+    );
+    for p in actionable {
+        let mut line = format!("- `{}` ({})", p.manifest.id, p.manifest.name);
+        let desc = p.manifest.description.trim();
+        if !desc.is_empty() {
+            let short_desc: String = desc.chars().take(110).collect();
+            line.push_str(": ");
+            line.push_str(&short_desc);
+        }
+        let mut hints: Vec<String> = Vec::new();
+        if p.has_bin {
+            hints.push(format!("cli: `anix-agent plugin run {}`", p.manifest.id));
+        }
+        if p.has_service {
+            hints.push(format!("svc: `/api/plugins/{}/service`", p.manifest.id));
+        }
+        let mut caps: Vec<&str> = Vec::new();
+        for spec in &p.manifest.provides {
+            for cap in &spec.capabilities {
+                if !caps.contains(&cap.as_str()) {
+                    caps.push(cap.as_str());
+                }
+            }
+        }
+        if !caps.is_empty() {
+            hints.push(format!("provides: `{}`", caps.join(",")));
+        }
+        if !p.manifest.namespaces.is_empty() {
+            hints.push(format!("ns: `{}`", p.manifest.namespaces.join(",")));
+        }
+        if let Some(ref m) = p.manifest.mention {
+            hints.push(format!("mention: `@{}`", m.prefix));
+        }
+        if p.manifest.context.is_some() {
+            hints.push(format!("doc: `anix-agent plugin info {}`", p.manifest.id));
+        }
+        if !hints.is_empty() {
+            line.push_str(" | ");
+            line.push_str(&hints.join(" | "));
+        }
+        line.push('\n');
+        if out.len() + line.len() > MAX_PLUGINS_CATALOG_BYTES {
+            out.push_str("- ... (run `anix-agent plugin ls` to list remaining plugins)\n");
+            break;
+        }
+        out.push_str(&line);
+    }
+    Some(out.trim_end().to_owned())
 }
 
 /// Validate a plugin-provided Hive capability tag (`[a-z0-9][a-z0-9._-]{0,63}`).
@@ -1335,6 +1415,15 @@ mod tests {
         assert_eq!(theme_plugin.manifest.themes.len(), 1);
         assert_eq!(theme_plugin.manifest.themes[0].id, "tokyo-night");
         assert_eq!(theme_plugin.manifest.themes[0].base, "dark");
+        // Pure theme pack has no agent surface -> omitted from catalog.
+        assert!(!theme_plugin.has_agent_surface());
+        assert!(build_plugins_catalog_context(std::slice::from_ref(&theme_plugin)).is_none());
+
+        // Actionable plugin appears in compact catalog with CLI/service/provides/doc hints.
+        let catalog = build_plugins_catalog_context(&[theme_plugin, installed]).unwrap();
+        assert!(catalog.contains("`eidren`"));
+        assert!(catalog.contains("/api/plugins/eidren/service"));
+        assert!(!catalog.contains("`tokyo-theme`"));
 
         let _ = fs::remove_dir_all(root);
     }

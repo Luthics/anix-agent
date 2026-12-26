@@ -341,6 +341,8 @@ export function HiveCanvas({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
   const [pickerFilter, setPickerFilter] = useState<'all' | 'online' | 'agents'>('all');
+  const [capFilter, setCapFilter] = useState<string | null>(null);
+  const [capMenuOpen, setCapMenuOpen] = useState(false);
   const [hoveredAgent, setHoveredAgent] = useState<HoveredAgentTooltip | null>(null);
 
   const dragNodeRef = useRef<{
@@ -368,17 +370,26 @@ export function HiveCanvas({
     origY: number;
   } | null>(null);
 
-  // Close picker on outside click; Escape exits picker or focus mode
+  // Close picker/capability menu on outside click; Escape exits menus or focus mode
   useEffect(() => {
     const onDocDown = (e: MouseEvent) => {
-      if (pickerOpen && pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+      if (
+        (pickerOpen || capMenuOpen) &&
+        pickerRef.current &&
+        !pickerRef.current.contains(e.target as Node)
+      ) {
         setPickerOpen(false);
+        setCapMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (pickerOpen) {
+        if (capMenuOpen) {
+          setCapMenuOpen(false);
+        } else if (pickerOpen) {
           setPickerOpen(false);
+        } else if (capFilter) {
+          setCapFilter(null);
         } else if (selectedNodeId) {
           onSelectNode(null);
         }
@@ -390,7 +401,7 @@ export function HiveCanvas({
       document.removeEventListener('mousedown', onDocDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [pickerOpen, selectedNodeId, onSelectNode]);
+  }, [pickerOpen, capMenuOpen, capFilter, selectedNodeId, onSelectNode]);
 
   const didInitialFitRef = useRef(false);
 
@@ -995,6 +1006,40 @@ export function HiveCanvas({
     return { renderedEdges: out, pulsePathMap: pMap };
   }, [mesh, positions, nodeMap, highlightedEdge, selectedNodeId]);
 
+  // Unique capabilities advertised across cluster nodes (plugin/custom capabilities sorted first).
+  const clusterCapabilities = useMemo(() => {
+    const corePrefixes = ['ping', 'exec', 'notify', 'spawn', 'wf', 'describe', 'tool'];
+    const isCore = (cap: string) =>
+      corePrefixes.some((p) => cap === p || cap.startsWith(`${p}.`));
+    const counts = new Map<string, { total: number; online: number; custom: boolean }>();
+    for (const node of mesh?.nodes ?? []) {
+      for (const cap of node.capabilities ?? []) {
+        const entry = counts.get(cap) ?? { total: 0, online: 0, custom: !isCore(cap) };
+        entry.total += 1;
+        if (node.online) entry.online += 1;
+        counts.set(cap, entry);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([cap, info]) => ({ cap, ...info }))
+      .sort((a, b) => {
+        if (a.custom !== b.custom) return a.custom ? -1 : 1;
+        if (a.online !== b.online) return b.online - a.online;
+        return a.cap.localeCompare(b.cap);
+      });
+  }, [mesh]);
+
+  const capMatchedNodeIds = useMemo(() => {
+    if (!capFilter) return null;
+    const set = new Set<string>();
+    for (const node of mesh?.nodes ?? []) {
+      if ((node.capabilities ?? []).includes(capFilter)) {
+        set.add(node.id);
+      }
+    }
+    return set;
+  }, [mesh, capFilter]);
+
   // Scalable searchable gateway list for the Node Picker (handles 5 to 500+ machines)
   const filteredPickerGateways = useMemo(() => {
     const q = pickerQuery.trim().toLowerCase();
@@ -1003,11 +1048,18 @@ export function HiveCanvas({
         const agents = agentsByNode[gw.id] ?? [];
         if (pickerFilter === 'online' && !gw.online) return false;
         if (pickerFilter === 'agents' && agents.length === 0) return false;
+        if (capFilter && !(gw.capabilities ?? []).includes(capFilter)) return false;
         if (!q) return true;
+        const labelHay = Object.entries(gw.labels ?? {})
+          .filter(([k]) => !k.startsWith('cap.provider.'))
+          .map(([k, v]) => `${k}=${v}`)
+          .join(' ');
         return (
           gw.id.toLowerCase().includes(q) ||
           (gw.os || '').toLowerCase().includes(q) ||
           (gw.advertise || '').toLowerCase().includes(q) ||
+          (gw.capabilities ?? []).some((c) => c.toLowerCase().includes(q)) ||
+          labelHay.toLowerCase().includes(q) ||
           agents.some((a) => cleanSessionTitle(a.title, 'Untitled session').toLowerCase().includes(q))
         );
       })
@@ -1349,6 +1401,101 @@ export function HiveCanvas({
             )}
           </div>
 
+          {/* Capability Filter Picker */}
+          {clusterCapabilities.length > 0 && (
+            <div style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className={`anix-hive-picker-trigger${capMenuOpen || capFilter ? ' open' : ''}`}
+                onClick={() => {
+                  setCapMenuOpen((v) => !v);
+                  setPickerOpen(false);
+                }}
+                title="Filter Hive nodes by advertised capability tag"
+              >
+                <Sparkles size={13} />
+                <span>
+                  {capFilter
+                    ? `${capFilter} (${capMatchedNodeIds?.size ?? 0})`
+                    : `Capabilities (${clusterCapabilities.filter((c) => c.custom).length || clusterCapabilities.length})`}
+                </span>
+                {capFilter ? (
+                  <span
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Clear capability filter"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCapFilter(null);
+                      setCapMenuOpen(false);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.stopPropagation();
+                        setCapFilter(null);
+                        setCapMenuOpen(false);
+                      }
+                    }}
+                    style={{ display: 'inline-flex', alignItems: 'center', marginLeft: 2 }}
+                  >
+                    <X size={12} />
+                  </span>
+                ) : (
+                  <ChevronDown size={13} style={{ opacity: 0.7 }} />
+                )}
+              </button>
+
+              {capMenuOpen && (
+                <div className="anix-hive-picker-popover" style={{ minWidth: 230 }}>
+                  <div className="anix-hive-picker-list" style={{ maxHeight: 280 }}>
+                    {capFilter && (
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        className="anix-hive-picker-row"
+                        onClick={() => {
+                          setCapFilter(null);
+                          setCapMenuOpen(false);
+                        }}
+                      >
+                        <span style={{ fontSize: 12, opacity: 0.75 }}>Show all nodes</span>
+                      </div>
+                    )}
+                    {clusterCapabilities.map((item) => (
+                      <div
+                        key={item.cap}
+                        role="button"
+                        tabIndex={0}
+                        className={`anix-hive-picker-row${capFilter === item.cap ? ' selected' : ''}`}
+                        onClick={() => {
+                          setCapFilter((cur) => (cur === item.cap ? null : item.cap));
+                          setCapMenuOpen(false);
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontFamily: 'var(--anix-font-family-code)',
+                            fontSize: 12,
+                            color: item.custom
+                              ? 'var(--anix-alias-brand-primary)'
+                              : 'var(--anix-alias-label-primary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {item.cap}
+                        </span>
+                        <span className="anix-hive-picker-agent-badge" title={`${item.online} online / ${item.total} total`}>
+                          {item.online}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Focused Node Pill (only visible when focusing a single node) */}
           {selectedNode && (
             <div className="anix-hive-focus-pill">
@@ -1557,6 +1704,9 @@ export function HiveCanvas({
                 const isSelected = node.id === selectedNodeId;
                 const isConnectedToFocus =
                   selectedNodeId === null || isSelected || focusedNeighborIds.has(node.id);
+                const matchesCapFilter =
+                  capMatchedNodeIds === null || capMatchedNodeIds.has(node.id);
+                const nodeOpacity = !matchesCapFilter ? 0.2 : isConnectedToFocus ? 1 : 0.28;
                 const isGw = node.kind === 'gateway';
                 const isCh = node.kind === 'channel';
                 const isSp = node.kind === 'spawner';
@@ -1589,7 +1739,7 @@ export function HiveCanvas({
                   <g
                     key={node.id}
                     className="anix-hive-node"
-                    opacity={isConnectedToFocus ? 1 : 0.28}
+                    opacity={nodeOpacity}
                     style={{ transition: 'opacity 180ms ease' }}
                     transform={`translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`}
                     onPointerDown={(e) => {

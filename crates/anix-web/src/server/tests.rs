@@ -407,6 +407,8 @@ mod light_node_tests {
                     worktree_repo_root: None,
                     workflow_run_id: None,
                     workflow_step_key: None,
+                    source: None,
+                    muted_in_sidebar: false,
                     turn_count: 1,
                     is_open: true,
                     is_busy: busy,

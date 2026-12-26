@@ -286,6 +286,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/store/peer/records/{ns}", Method::GET, true),
     ("/api/store/peer/merge", Method::POST, false),
     ("/api/plugins", Method::GET, true),
+    ("/api/plugins/probes/refresh", Method::POST, true),
     ("/api/plugins/{id}/reload", Method::POST, true),
     ("/api/plugins/{id}/events", Method::POST, false),
     ("/api/plugins/{id}/permissions", Method::GET, true),
@@ -3166,4 +3167,148 @@ async fn plugin_static_assets_use_tiered_cache_control_and_etag_304() {
     assert_eq!(html2.status(), StatusCode::OK);
     let html2_body = html2.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&html2_body[..], b"<h1>v2-updated-content</h1>");
+}
+
+#[tokio::test]
+async fn plugin_probes_refresh_and_session_source_and_send_sse_stream_work_end_to_end() {
+    use futures_util::StreamExt;
+    use serde_json::Value;
+    use std::time::Duration;
+
+    let harness = IsolatedHarness::new();
+    let state = harness.state(false, false);
+    let app = build_router(state.clone());
+
+    // 1. `POST /api/plugins/probes/refresh` succeeds locally and rejects remote Hive callers.
+    let local_refresh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/probes/refresh")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_refresh.status(), StatusCode::OK);
+    let refresh_json: Value = serde_json::from_slice(
+        &local_refresh
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(refresh_json["ok"], true);
+
+    let remote_refresh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/probes/refresh")
+                .header("x-anix-verified-caller", "peer-remote")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote_refresh.status(), StatusCode::FORBIDDEN);
+
+    // 2. `POST /api/sessions` persists normalized `source` & `muted_in_sidebar`.
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "cwd": harness.root.display().to_string(),
+                        "title": "External Bot Thread",
+                        "source": "Plugin:IM ",
+                        "muted_in_sidebar": true,
+                        "background": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let snap: Value =
+        serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sid = snap["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(snap["source"], "plugin:im");
+    assert_eq!(snap["muted_in_sidebar"], true);
+
+    // 3. `POST /api/sessions/{id}/send` with `stream: true` materializes the session,
+    //    returns `text/event-stream`, and emits `event: accepted`.
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/send"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "text": "hello streaming",
+                        "stream": true,
+                        "wait_s": 1,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let ct = sse_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.contains("text/event-stream"),
+        "expected text/event-stream, got {ct}"
+    );
+    let mut body_stream = sse_resp.into_body().into_data_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), body_stream.next())
+        .await
+        .expect("SSE accepted event within 3s")
+        .expect("chunk present")
+        .expect("chunk ok");
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("event: accepted"),
+        "expected accepted SSE event, got: {first_text}"
+    );
+    assert!(first_text.contains(&sid));
+
+    // 4. Materialized session appears in `GET /api/sessions` with `source` & `muted_in_sidebar`.
+    let listed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    let list_json: Vec<Value> =
+        serde_json::from_slice(&listed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let row = list_json
+        .iter()
+        .find(|s| s["id"].as_str() == Some(sid.as_str()))
+        .expect("created session in list");
+    assert_eq!(row["source"], "plugin:im");
+    assert_eq!(row["muted_in_sidebar"], true);
 }

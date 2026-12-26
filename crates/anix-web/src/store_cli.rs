@@ -131,6 +131,11 @@ pub enum PluginAction {
     /// List installed plugins discovered under `${XDG_DATA_HOME}/anix-agent/plugins/`.
     #[command(alias = "list")]
     Ls,
+    /// Show detailed metadata, permissions, capabilities, and full SKILL.md context for a plugin.
+    Info {
+        /// Installed plugin ID.
+        id: String,
+    },
     /// Install (or update) a plugin directory containing `manifest.json`.
     Install {
         /// Path to the plugin source directory.
@@ -769,6 +774,83 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
                 println!(
                     "  {:<18} v{:<8} [{:<10}] perms={:<14} ns={:<14} {}{provides_suffix}",
                     p.manifest.id, p.manifest.version, caps, perms_str, ns, p.manifest.name
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        PluginAction::Info { id } => {
+            let plugin = match load_plugin(&plugins_dir, &id) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("anix-agent plugin info: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let perm_store = PluginPermissionStore::open_default().ok();
+            let granted = perm_store
+                .as_ref()
+                .map(|s| s.effective_scopes(&plugin.manifest))
+                .unwrap_or_default();
+            let context_doc = plugin
+                .manifest
+                .context
+                .as_deref()
+                .and_then(|rel| {
+                    workbench_core::plugins::resolve_contained_plugin_path(&plugin.dir, rel).ok()
+                })
+                .and_then(|path| fs::read_to_string(path).ok());
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "plugin": plugin,
+                        "granted_scopes": granted,
+                        "context_doc": context_doc,
+                    }))
+                    .unwrap_or_default()
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "◈ plugin `{}` — {} v{}",
+                plugin.manifest.id, plugin.manifest.name, plugin.manifest.version
+            );
+            if !plugin.manifest.description.trim().is_empty() {
+                println!("  description: {}", plugin.manifest.description.trim());
+            }
+            println!("  dir:         {}", plugin.dir.display());
+            if let Some(ref bin) = plugin.manifest.bin {
+                println!(
+                    "  cli:         anix-agent plugin run {}  ({})",
+                    plugin.manifest.id, bin
+                );
+            }
+            if !plugin.manifest.namespaces.is_empty() {
+                println!("  namespaces:  {}", plugin.manifest.namespaces.join(", "));
+            }
+            if !plugin.manifest.provides.is_empty() {
+                let caps: Vec<String> = plugin
+                    .manifest
+                    .provides
+                    .iter()
+                    .flat_map(|s| s.capabilities.iter().cloned())
+                    .collect();
+                println!("  provides:    {}", caps.join(", "));
+            }
+            if !plugin.manifest.permissions.is_empty() {
+                let granted_str = if granted.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    granted.join(", ")
+                };
+                println!("  granted:     {granted_str}");
+            }
+            if let Some(doc) = context_doc {
+                println!(
+                    "\n--- {} ---\n{}",
+                    plugin.manifest.context.as_deref().unwrap_or("SKILL.md"),
+                    doc.trim()
                 );
             }
             ExitCode::SUCCESS

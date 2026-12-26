@@ -378,6 +378,8 @@ export interface SessionSnapshot {
   worktree_branch?: string | null;
   workflow_run_id?: string | null;
   workflow_step_key?: string | null;
+  source?: string | null;
+  muted_in_sidebar?: boolean;
   workers: WorkerSnapshot[];
   pending_approvals: ApprovalSummary[];
   pending_elicitations?: ElicitationSummary[];
@@ -406,6 +408,8 @@ export interface SessionListItem {
   worktree_repo_root?: string | null;
   workflow_run_id?: string | null;
   workflow_step_key?: string | null;
+  source?: string | null;
+  muted_in_sidebar?: boolean;
   turn_count: number;
   is_open: boolean;
   is_busy: boolean;
@@ -472,6 +476,9 @@ export interface CreateSessionRequest {
   cwd?: string;
   policy?: ApprovalPolicy;
   title?: string;
+  source?: string;
+  muted_in_sidebar?: boolean;
+  background?: boolean;
 }
 
 export interface ExternalSessionDto {
@@ -1267,6 +1274,24 @@ export interface PluginProvidesStatusDto {
   reasons?: string[];
 }
 
+export interface HiveCapabilityMatchDto {
+  node_id: string;
+  is_local: boolean;
+  online: boolean;
+  matched_capabilities: string[];
+  labels: Record<string, string>;
+  provider_plugin_id?: string | null;
+  provider_kind?: string | null;
+  service_url?: string | null;
+  ewma_latency_ms?: number | null;
+  transport?: string | null;
+}
+
+export interface HiveFindResponseDto {
+  ok: boolean;
+  matches: HiveCapabilityMatchDto[];
+}
+
 export type ThemeBaseKind = 'dark' | 'light' | 'both' | 'common';
 
 export interface ColorThemeDto {
@@ -1301,6 +1326,7 @@ export interface InstalledPluginDto {
   status?: PluginStatusSpecDto | null;
   bin?: string | null;
   context?: string | null;
+  auto_context?: boolean;
   mention?: PluginMentionSpecDto | null;
   namespaces: string[];
   synced_namespaces?: string[];
@@ -1311,9 +1337,11 @@ export interface InstalledPluginDto {
     labels?: Record<string, string>;
     required_scope?: string | null;
   }>;
+  provides_allowed?: boolean;
   provides_status?: PluginProvidesStatusDto | null;
   badges?: Record<string, PluginBadgeDto> | null;
   service_autostart?: boolean;
+  service_autostart_allowed?: boolean;
   has_ui: boolean;
   has_bin?: boolean;
   has_service?: boolean;
@@ -1323,6 +1351,7 @@ export interface InstalledPluginDto {
 export interface PluginsListResponseDto {
   ok: boolean;
   plugins_dir: string;
+  local_can_edit_permissions?: boolean;
   plugins: InstalledPluginDto[];
 }
 

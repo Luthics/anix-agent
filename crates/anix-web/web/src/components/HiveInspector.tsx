@@ -314,17 +314,59 @@ export function HiveInspector({
               )}
             </div>
 
+            {/* Node Labels (hiding internal cap.provider.* routing keys) */}
+            {(() => {
+              const visibleLabels = Object.entries(selectedNode.labels ?? {}).filter(
+                ([k]) => !k.startsWith('cap.provider.'),
+              );
+              if (visibleLabels.length === 0) return null;
+              return (
+                <div className="anix-hive-caps" style={{ marginTop: 4 }}>
+                  {visibleLabels.map(([k, v]) => (
+                    <span
+                      key={k}
+                      className="anix-hive-cap-pill"
+                      style={{ cursor: 'default', opacity: 0.85 }}
+                      title={`Label ${k}=${v}`}
+                    >
+                      {k}={v}
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
+
             {/* Capabilities pills */}
             {selectedNode.capabilities.length > 0 && (
               <div className="anix-hive-caps">
                 {selectedNode.capabilities.map((cap) => {
                   const isNotify = cap.startsWith('notify.') || cap.startsWith('im.');
+                  const provider = selectedNode.labels?.[`cap.provider.${cap}`];
+                  const isCore = ['ping', 'exec', 'notify', 'spawn', 'wf', 'describe', 'tool'].some(
+                    (p) => cap === p || cap.startsWith(`${p}.`),
+                  );
+                  const isPluginCap = Boolean(provider) || !isCore;
                   return (
                     <button
                       key={cap}
                       type="button"
                       className={`anix-hive-cap-pill${isNotify ? ' notify' : ''}`}
-                      title={`Click to target cap://${cap}`}
+                      style={
+                        isPluginCap && !isNotify
+                          ? {
+                              borderColor:
+                                'color-mix(in srgb, var(--anix-alias-brand-primary) 50%, transparent)',
+                              background:
+                                'color-mix(in srgb, var(--anix-alias-brand-primary) 12%, transparent)',
+                              color: 'var(--anix-alias-brand-primary)',
+                            }
+                          : undefined
+                      }
+                      title={
+                        provider
+                          ? `Provided by ${provider} — click to target cap://${cap}`
+                          : `Click to target cap://${cap}`
+                      }
                       onClick={() => setSendTarget(`cap://${cap}`)}
                     >
                       {cap}

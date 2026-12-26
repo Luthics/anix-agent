@@ -697,6 +697,10 @@ pub struct SessionSnapshot {
     pub workflow_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_step_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted_in_sidebar: bool,
     pub workers: Vec<WorkerSnapshot>,
     pub pending_approvals: Vec<ApprovalSummary>,
     #[serde(default)]
@@ -741,6 +745,10 @@ pub struct SessionListItem {
     pub workflow_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_step_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted_in_sidebar: bool,
     pub turn_count: usize,
     pub is_open: bool,
     pub is_busy: bool,
@@ -1063,6 +1071,12 @@ pub struct CreateSessionRequest {
     pub workflow_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_step_key: Option<String>,
+    /// Optional caller/source tag for external or automated sessions (e.g. `"plugin:im"`, `"webhook"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// When `true`, fold this session into the collapsible Automated / External sidebar group.
+    #[serde(default)]
+    pub muted_in_sidebar: bool,
     /// When `true`, open the session in the background without changing the host's focused session.
     #[serde(default)]
     pub background: bool,
@@ -1593,6 +1607,8 @@ mod tests {
             worktree_repo_root: None,
             workflow_run_id: None,
             workflow_step_key: None,
+            source: None,
+            muted_in_sidebar: false,
             turn_count: 1,
             is_open: true,
             is_busy,

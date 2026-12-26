@@ -41,6 +41,8 @@ export interface SidebarTreeModel {
   workspaceGroups: SidebarWorkspaceGroup[];
   /** Direct 1-level flattened subagents keyed by root composite ID (`${nodeId}:${id}`). */
   childrenByRoot: Map<string, ClusterSessionEntry[]>;
+  /** Root sessions marked `muted_in_sidebar` (external/bot/automation), folded separately. */
+  automatedEntries: ClusterSessionEntry[];
 }
 
 export function effectiveCreatedAt(session: ClusterSessionEntry['session']): string {
@@ -204,6 +206,7 @@ export function buildSidebarTree(options: BuildSidebarTreeOptions): SidebarTreeM
   }
 
   const map = new Map<string, SidebarWorkspaceGroup>();
+  const automatedEntries: ClusterSessionEntry[] = [];
   const pinnedProjectIndex = (pinKey: string, cwd: string) =>
     resolveKeyIndex(pinnedProjects, pinKey, cwd);
   const pinnedSessionIndex = new Map<string, number>();
@@ -213,6 +216,11 @@ export function buildSidebarTree(options: BuildSidebarTreeOptions): SidebarTreeM
 
   for (const entry of roots) {
     const s = entry.session;
+    const cid = sessionCompositeId(entry);
+    if (s.muted_in_sidebar && !pinnedSessionIndex.has(cid)) {
+      automatedEntries.push(entry);
+      continue;
+    }
     const { cwd, name, isWorktreeFallback } = resolveRootGroupDir(entry, localFallbackCwd);
     const groupKey = isAllNodesScope ? `${entry.nodeId}::${cwd}` : cwd;
     const pinKey = `${entry.nodeId}::${cwd}`;
@@ -325,7 +333,18 @@ export function buildSidebarTree(options: BuildSidebarTreeOptions): SidebarTreeM
     );
   });
 
-  return { workspaceGroups: sorted, childrenByRoot };
+  automatedEntries.sort((a, b) => {
+    const ar = sessionPriorityRank(a.session);
+    const br = sessionPriorityRank(b.session);
+    if (ar !== br) return br - ar;
+    return (
+      parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at) ||
+      effectiveCreatedMs(b.session) - effectiveCreatedMs(a.session) ||
+      a.session.id.localeCompare(b.session.id)
+    );
+  });
+
+  return { workspaceGroups: sorted, childrenByRoot, automatedEntries };
 }
 
 export interface ReorderProjectsParams {

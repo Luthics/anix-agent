@@ -26,6 +26,8 @@ fn cold_subagent_filter_protects_active_items_and_collect_git_diff_handles_binar
         worktree_repo_root: None,
         workflow_run_id: None,
         workflow_step_key: None,
+        source: None,
+        muted_in_sidebar: false,
         turn_count: 1,
         is_open: false,
         is_busy: false,
@@ -144,6 +146,8 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         worktree_repo_root: None,
         workflow_run_id: None,
         workflow_step_key: None,
+        source: None,
+        muted_in_sidebar: false,
         remote_children: Vec::new(),
         visual_ui_spec_version: 0,
         injected_contexts: std::collections::BTreeMap::new(),
@@ -1214,7 +1218,8 @@ fn incremental_mention_injects_plugin_and_skill_once_with_per_turn_refs() {
         .expect("create root");
     let sid = created.session_id;
 
-    // Turn 1: No mention -> 0 plugin context injected!
+    // Turn 1: No mention -> compact `core:anix-plugins` catalog IS injected once so agents
+    // passively discover installed plugins, while heavy SKILL.md (`plugin:demo-tree`) stays deferred.
     engine
         .submit_prompt(
             PromptSubmission {
@@ -1238,10 +1243,14 @@ fn incremental_mention_injects_plugin_and_skill_once_with_per_turn_refs() {
         .into_iter()
         .find(|s| s.contains("Hello plain chat"))
         .unwrap();
-    assert!(!e1.contains("<anix-ctx"));
+    assert!(e1.contains("<anix-ctx id=\"core:anix-plugins\""));
+    assert!(e1.contains("`demo-tree`"));
+    assert!(e1.contains("anix-agent plugin info demo-tree"));
+    assert!(!e1.contains("<anix-ctx id=\"plugin:demo-tree\""));
     assert!(!e1.contains("<anix-ref"));
 
-    // Turn 2: First `@dtree:anix/feat-a` injects plugin SKILL.md ONCE + attaches feat-a `<anix-ref>`.
+    // Turn 2: First `@dtree:anix/feat-a` injects plugin SKILL.md ONCE + attaches feat-a `<anix-ref>`
+    // without re-injecting the unchanged `core:anix-plugins` catalog.
     engine
         .submit_prompt(
             PromptSubmission {
@@ -1261,6 +1270,7 @@ fn incremental_mention_injects_plugin_and_skill_once_with_per_turn_refs() {
         .into_iter()
         .find(|s| s.contains("Finish @dtree:anix/feat-a please"))
         .unwrap();
+    assert!(!e2.contains("<anix-ctx id=\"core:anix-plugins\""));
     assert!(e2.contains("<anix-ctx id=\"plugin:demo-tree\""));
     assert!(e2.contains("Use `anix-agent store put demo_tree`"));
     assert!(e2.contains("<anix-ref id=\"dtree:anix/feat-a\">"));
@@ -1309,6 +1319,61 @@ fn incremental_mention_injects_plugin_and_skill_once_with_per_turn_refs() {
     assert!(e3.contains("<anix-ref id=\"dtree:anix/feat-b\">"));
     assert!(e3.contains("Feature B"));
 
+    // Opt-in `auto_context: true` injects bounded SKILL.md automatically on Turn 1 of a fresh session.
+    let auto_dir = engine.plugins_dir().join("auto-helper");
+    std::fs::create_dir_all(&auto_dir).unwrap();
+    std::fs::write(
+        auto_dir.join("manifest.json"),
+        r#"{
+          "id": "auto-helper",
+          "name": "Auto Helper",
+          "version": "1.0.0",
+          "context": "SKILL.md",
+          "auto_context": true
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        auto_dir.join("SKILL.md"),
+        "Auto-injected plugin rule: run `anix-agent plugin run auto-helper`.",
+    )
+    .unwrap();
+
+    let created2 = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            ..Default::default()
+        })
+        .expect("create second root");
+    let sid2 = created2.session_id;
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid2.clone(),
+                worker_id: Some("main".into()),
+                text: "Do something without mention".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .unwrap();
+    let inbox2 = {
+        let g = engine.lock_inner();
+        g.host.session(&sid2).unwrap().main_inbox_dir()
+    };
+    let e_auto = read_envelopes(&inbox2)
+        .into_iter()
+        .find(|s| s.contains("Do something without mention"))
+        .unwrap();
+    assert!(e_auto.contains("<anix-ctx id=\"core:anix-plugins\""));
+    assert!(e_auto.contains("<anix-ctx id=\"plugin:auto-helper\""));
+    assert!(e_auto.contains("Auto-injected plugin rule"));
+
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&plug_dir);
+    let _ = std::fs::remove_dir_all(&auto_dir);
 }

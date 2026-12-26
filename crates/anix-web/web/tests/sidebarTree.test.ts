@@ -329,6 +329,42 @@ describe('buildSidebarTree', () => {
       'sub-older',
     ]);
   });
+
+  test('folds muted_in_sidebar external/automated sessions out of project folders unless pinned', () => {
+    const entries = [
+      makeEntry('human-chat', {
+        cwd: '/work/app',
+        updated_at: '2026-12-15T10:00:00Z',
+      }),
+      makeEntry('ext-bot', {
+        cwd: '/work/app',
+        source: 'plugin:im',
+        muted_in_sidebar: true,
+        updated_at: '2026-12-15T11:00:00Z',
+      }),
+      makeEntry('ext-pinned', {
+        cwd: '/work/app',
+        source: 'webhook:ci',
+        muted_in_sidebar: true,
+        updated_at: '2026-12-15T09:00:00Z',
+      }),
+    ];
+
+    const tree = buildSidebarTree({
+      entries,
+      pinnedProjects: [],
+      pinnedSessions: ['mac-local:ext-pinned'],
+      isAllNodesScope: false,
+      activeNodeId: null,
+    });
+
+    expect(tree.workspaceGroups).toHaveLength(1);
+    expect(tree.workspaceGroups[0].items.map((e) => e.session.id)).toEqual([
+      'ext-pinned',
+      'human-chat',
+    ]);
+    expect(tree.automatedEntries.map((e) => e.session.id)).toEqual(['ext-bot']);
+  });
 });
 
 describe('partitionSubagents', () => {

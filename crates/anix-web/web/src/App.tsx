@@ -2369,6 +2369,14 @@ export function App() {
           setSecurityInitialTab('nodes');
           setSecurityModalOpen(true);
         }}
+        onOpenPlugin={(pluginId, menuId) => {
+          handleSelectPlugin(pluginId, menuId ?? null, null);
+        }}
+        onPluginsChanged={() => {
+          void refreshPlugins();
+          void refreshThemes();
+          void hiveMesh.refresh();
+        }}
         onConfigChanged={() => {
           void refreshHost();
           void hiveMesh.refresh();

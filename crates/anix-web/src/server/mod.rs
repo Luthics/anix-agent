@@ -471,6 +471,7 @@ pub fn build_router(state: AppState) -> Router {
             post(api_store_peer_merge).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/api/plugins", get(api_list_plugins))
+        .route("/api/plugins/probes/refresh", post(api_refresh_plugin_probes))
         .route("/api/plugins/{id}/reload", post(api_reload_plugin))
         .route("/api/plugins/{id}/events", post(api_post_plugin_events))
         .route(
@@ -695,6 +696,7 @@ mod node_proxy;
 mod plugin_service;
 mod plugins;
 mod remote_transport;
+mod session_stream;
 mod sessions;
 mod store;
 mod tasks;
@@ -719,6 +721,7 @@ use plugin_service::*;
 pub use plugin_service::{PluginServiceManager, run_plugin_service_reaper_loop};
 use plugins::*;
 use remote_transport::*;
+use session_stream::*;
 use sessions::*;
 use store::*;
 use tasks::*;

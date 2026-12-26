@@ -2290,6 +2290,8 @@ impl WorkbenchEngine {
                             .map(|p| p.display().to_string()),
                         workflow_run_id: sess.meta.workflow_run_id.clone(),
                         workflow_step_key: sess.meta.workflow_step_key.clone(),
+                        source: sess.meta.source.clone(),
+                        muted_in_sidebar: sess.meta.muted_in_sidebar,
                         turn_count: if sess.persisted {
                             sess.effective_turn_count()
                         } else {
@@ -2341,6 +2343,8 @@ impl WorkbenchEngine {
                     .map(|p| p.display().to_string()),
                 workflow_run_id: item.meta.workflow_run_id,
                 workflow_step_key: item.meta.workflow_step_key,
+                source: item.meta.source,
+                muted_in_sidebar: item.meta.muted_in_sidebar,
                 turn_count: item.turn_count,
                 is_open: false,
                 is_busy: false,
@@ -2986,6 +2990,8 @@ impl WorkbenchEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        meta.source = workbench_core::session::normalize_session_source(req.source.as_deref());
+        meta.muted_in_sidebar = req.muted_in_sidebar;
         if let Some(t) = req.title.filter(|s| !s.trim().is_empty()) {
             meta.title = t;
         }
@@ -5922,7 +5928,7 @@ mod hydration;
 #[path = "engine/prompt.rs"]
 mod prompt;
 
-pub use prompt::PromptSubmission;
+pub use prompt::{PromptSubmission, PromptSubmitOutcome};
 
 #[cfg(test)]
 #[path = "engine_tests.rs"]

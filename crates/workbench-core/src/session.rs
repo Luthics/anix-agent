@@ -155,6 +155,14 @@ pub struct SessionMeta {
     /// Optional workflow step key that created or last drove this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_step_key: Option<String>,
+    /// Optional normalized caller/source identifier for externally created or automated sessions
+    /// (e.g. `"plugin:im"`, `"webhook:github"`, `"automation"`, `"bot"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// When `true`, fold this session under the collapsible Automated / External section in the
+    /// sidebar instead of cluttering the human project tree (still searchable & directly linkable).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted_in_sidebar: bool,
     /// Remote delegated child subagents owned by this parent session (watched via Admin->Worker pull).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChildRef>,
@@ -180,6 +188,19 @@ fn is_zero_u8(v: &u8) -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+pub fn normalize_session_source(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+        .take(48)
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 impl SessionMeta {
@@ -874,6 +895,8 @@ impl SessionStore {
             worktree_repo_root: None,
             workflow_run_id: None,
             workflow_step_key: None,
+            source: None,
+            muted_in_sidebar: false,
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
@@ -2271,6 +2294,8 @@ mod tests {
             worktree_repo_root: None,
             workflow_run_id: None,
             workflow_step_key: None,
+            source: None,
+            muted_in_sidebar: false,
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),

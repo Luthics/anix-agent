@@ -406,6 +406,7 @@ export function Sidebar({
     return () => window.clearInterval(id);
   }, []);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [automatedExpanded, setAutomatedExpanded] = useState(false);
   const [parentExpandOverrides, setParentExpandOverrides] = useState<Record<string, boolean>>({});
   const [expandedIdleParents, setExpandedIdleParents] = useState<Record<string, boolean>>({});
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
@@ -557,6 +558,7 @@ export function Sidebar({
         s.acp_profile ?? '',
         s.model ?? '',
         s.worktree_branch ?? '',
+        s.source ?? '',
       ]
         .join(' ')
         .toLowerCase();
@@ -577,7 +579,7 @@ export function Sidebar({
   );
 
   // Project Tree grouping (projects by max(created_at) + manual drag order; sessions by updated_at + pin).
-  const { workspaceGroups, childrenByRoot } = useMemo(
+  const { workspaceGroups, childrenByRoot, automatedEntries } = useMemo(
     () =>
       buildSidebarTree({
         entries: filteredEntries,
@@ -719,6 +721,7 @@ export function Sidebar({
             .join(' · ')
         : null,
       s.worktree_branch ? `Branch: ${s.worktree_branch}` : null,
+      s.source ? `Source: ${s.source}` : null,
       s.model ? `Model: ${s.model}` : null,
       s.import_source ? `Imported static WAL (${s.import_source})` : null,
       s.cwd,
@@ -808,6 +811,12 @@ export function Sidebar({
               }
             >
               {s.workspace_mode === 'worktree' ? 'wt' : 'sub'}
+            </span>
+          )}
+
+          {!showSubBadge && s.source && (
+            <span className="anix-sub-chip" title={`Source: ${s.source}`}>
+              {s.source.length > 14 ? `${s.source.slice(0, 13)}…` : s.source}
             </span>
           )}
 
@@ -1841,7 +1850,7 @@ export function Sidebar({
                 </>
               )}
             </div>
-          ) : workspaceGroups.length === 0 && visibleIotNodes.length === 0 ? (
+          ) : workspaceGroups.length === 0 && visibleIotNodes.length === 0 && automatedEntries.length === 0 ? (
             <div
               style={{
                 padding: '28px 12px',
@@ -2244,6 +2253,55 @@ export function Sidebar({
                   </div>
                 );
               })}
+
+              {automatedEntries.length > 0 && (() => {
+                const hasQuery = Boolean(query.trim());
+                const hasSelectedAutomated = automatedEntries.some((it) => isEntryActive(it));
+                const approvalAutomatedCount = automatedEntries.filter(
+                  (it) => it.session.has_pending_approval || it.session.has_pending_elicitation,
+                ).length;
+                const busyAutomatedCount = automatedEntries.filter((it) => it.session.is_busy).length;
+                const isAutoOpen =
+                  automatedExpanded ||
+                  hasQuery ||
+                  hasSelectedAutomated ||
+                  approvalAutomatedCount > 0;
+                return (
+                  <div className="anix-project-group anix-automated-group">
+                    <div
+                      className={`anix-project-row${hasSelectedAutomated ? ' has-active' : ''}`}
+                      title={t('sidebar.automated_group_tip', { count: automatedEntries.length })}
+                      onClick={() => setAutomatedExpanded((v) => !v)}
+                    >
+                      <span className={`anix-project-slot${hasSelectedAutomated ? ' active-folder' : ''}`}>
+                        <Bot size={13.5} className="anix-project-folder" />
+                        <ChevronRight
+                          size={13.5}
+                          className="anix-project-chevron"
+                          style={{
+                            transform: isAutoOpen ? 'rotate(90deg)' : undefined,
+                            transition: 'transform 150ms ease',
+                          }}
+                        />
+                      </span>
+                      <span className="anix-project-name">{t('sidebar.automated_group')}</span>
+                      {approvalAutomatedCount > 0 ? (
+                        <span className="anix-folder-unread-badge" style={{ background: 'var(--anix-alias-state-error-primary)' }}>
+                          {approvalAutomatedCount}
+                        </span>
+                      ) : busyAutomatedCount > 0 ? (
+                        <span className="anix-folder-unread-badge">
+                          {busyAutomatedCount}/{automatedEntries.length}
+                        </span>
+                      ) : (
+                        <span className="anix-folder-node-pill">{automatedEntries.length}</span>
+                      )}
+                    </div>
+                    {isAutoOpen &&
+                      automatedEntries.map((entry) => renderSessionNode(entry, false))}
+                  </div>
+                );
+              })()}
             </>
           )}
         </div>

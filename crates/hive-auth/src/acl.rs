@@ -109,6 +109,9 @@ impl Action {
         {
             return Self::InternalAdmin;
         }
+        if clean == "api/plugins/probes/refresh" {
+            return Self::InternalAdmin;
+        }
         if let Some(after_plugins) = clean.strip_prefix("api/plugins/") {
             let mut segs = after_plugins.split('/');
             if let (Some(plugin_id), Some(sub)) = (segs.next(), segs.next())

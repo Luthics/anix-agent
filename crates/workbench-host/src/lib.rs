@@ -11,5 +11,6 @@ pub use anix_acp::mux::MuxServerProcessInfo;
 pub use attach::{HostSocket, serve};
 pub use engine::{
     EngineConfig, EngineRuntimeInventory, EngineSessionRuntimeInfo, EngineWorkerRuntimeInfo,
-    IdempotentMessageBegin, PromptSubmission, SessionDeliveryProbe, StoredMedia, WorkbenchEngine,
+    IdempotentMessageBegin, PromptSubmission, PromptSubmitOutcome, SessionDeliveryProbe,
+    StoredMedia, WorkbenchEngine,
 };

@@ -18,6 +18,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -33,6 +34,7 @@ import { useI18n } from '../lib/i18n';
 import { playNotificationChime } from '../lib/notifySound';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import { LocaleSection } from './LocaleSection';
+import { PluginsSection } from './PluginsSection';
 import { ThemeSection, type ThemeController } from './ThemeSection';
 import {
   applyClusterBaselineToNode,
@@ -66,7 +68,7 @@ import {
 import type { ThemePref } from '../hooks/useTheme';
 import type { GlobalMeshNode } from '../types';
 
-export type SettingsTab = 'display' | 'providers' | 'anix' | 'agent' | 'cluster';
+export type SettingsTab = 'display' | 'plugins' | 'providers' | 'anix' | 'agent' | 'cluster';
 
 interface SettingsModalProps {
   open: boolean;
@@ -83,6 +85,8 @@ interface SettingsModalProps {
   themeController?: ThemeController;
   onClose: () => void;
   onOpenSecurity?: () => void;
+  onOpenPlugin?: (pluginId: string, menuId?: string | null) => void;
+  onPluginsChanged?: () => void;
   onConfigChanged?: (nodeId: string | null) => void;
   onToast: (msg: string, kind?: 'info' | 'error' | 'success') => void;
 }
@@ -167,6 +171,8 @@ export function SettingsModal({
   themeController,
   onClose,
   onOpenSecurity,
+  onOpenPlugin,
+  onPluginsChanged,
   onConfigChanged,
   onToast,
 }: SettingsModalProps) {
@@ -704,6 +710,12 @@ export function SettingsModal({
       nodeScoped: false,
       keywords: t('settings.kw_display').toLowerCase(),
     },
+    plugins: {
+      label: t('settings.tab_plugins'),
+      sub: t('settings.sub_plugins'),
+      nodeScoped: true,
+      keywords: t('settings.kw_plugins').toLowerCase(),
+    },
     providers: {
       label: t('settings.tab_providers'),
       sub: t('settings.sub_providers'),
@@ -742,7 +754,7 @@ export function SettingsModal({
     setNavQuery(nextVal);
     const q = nextVal.trim().toLowerCase();
     if (!q) return;
-    const order: SettingsTab[] = ['display', 'providers', 'anix', 'agent', 'cluster'];
+    const order: SettingsTab[] = ['display', 'plugins', 'providers', 'anix', 'agent', 'cluster'];
     const hits = order.filter((id) => {
       const m = tabMeta[id];
       return (
@@ -781,6 +793,7 @@ export function SettingsModal({
 
   const showGeneralGroup = matchesNav('display', t('settings.tab_display'));
   const showNodeGroup =
+    matchesNav('plugins', t('settings.tab_plugins')) ||
     matchesNav('providers', t('settings.tab_providers')) ||
     matchesNav('anix', t('settings.tab_anix')) ||
     matchesNav('agent', t('settings.tab_agent'));
@@ -867,6 +880,7 @@ export function SettingsModal({
                 </select>
                 <ChevronDown size={12} className="anix-settings-node-caret" aria-hidden="true" />
               </div>
+              {renderNavBtn('plugins', t('settings.tab_plugins'), Puzzle)}
               {renderNavBtn(
                 'providers',
                 t('settings.tab_providers'),
@@ -919,7 +933,7 @@ export function SettingsModal({
                 </div>
                 <p className="anix-settings-page-sub">{currentTabMeta.sub}</p>
               </div>
-              {tab !== 'display' && (
+              {tab !== 'display' && tab !== 'plugins' && (
                 <button
                   type="button"
                   className="anix-icon-btn quiet"
@@ -1528,6 +1542,21 @@ export function SettingsModal({
                 </div>
               </div>
             </div>
+          ) : tab === 'plugins' ? (
+            <PluginsSection
+              targetNodeId={targetNodeId}
+              nodeLabel={activeNodeDisplay}
+              onOpenPlugin={
+                onOpenPlugin
+                  ? (pid, mid) => {
+                      onClose();
+                      onOpenPlugin(pid, mid ?? null);
+                    }
+                  : undefined
+              }
+              onPluginsChanged={onPluginsChanged}
+              onToast={onToast}
+            />
           ) : loading && !snap ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 24, color: 'var(--anix-alias-label-secondary)' }}>
               <Loader2 size={16} className="anix-spin" />

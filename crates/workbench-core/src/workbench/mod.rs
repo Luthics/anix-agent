@@ -589,6 +589,8 @@ mod tests {
             worktree_repo_root: None,
             workflow_run_id: None,
             workflow_step_key: None,
+            source: None,
+            muted_in_sidebar: false,
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
