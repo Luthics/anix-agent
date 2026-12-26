@@ -27,9 +27,9 @@ pub use hive_router::{
     RankedCandidate, ReplyAction, RouteAction, RouterConfig, RoutingMeta,
 };
 pub use mesh_http::{
-    KnownPeerHint, LocalPeerCmd, MeshHttpServer, MeshSharedState, NetworkReloadConfig,
-    PeerAnnouncement, RegisterPeerPayload, RouteEventRecord, TopologyPeerView, TopologySnapshot,
-    WakeSignal, build_mesh_router, is_hop_by_hop_header,
+    KnownPeerHint, LocalPeerCmd, MeshHttpServer, MeshSharedState, MeshTransportKind,
+    NetworkReloadConfig, PeerAnnouncement, RegisterPeerPayload, RouteEventRecord,
+    TopologyPeerView, TopologySnapshot, WakeSignal, build_mesh_router, is_hop_by_hop_header,
 };
 pub use notifications::{NotificationRecord, NotificationStore, NotifyPayload};
 pub use reconciler::{

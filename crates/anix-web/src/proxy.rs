@@ -149,6 +149,11 @@ fn is_local_only_path(path: &str) -> bool {
         || path == "/api/auth/login-ticket"
         || path.starts_with("/api/hive/register")
         || (path.starts_with("/api/plugins/") && path.ends_with("/reload"))
+        // CRITICAL: Never proxy Hive Mesh IPC routes (`/v1/*`, `/join.md`) from public `anix-agent web`
+        // onto `host.web.sock` (`LocalIpc` / `VerifiedCaller::LocalAdmin`).
+        || path.starts_with("/v1/")
+        || path == "/v1"
+        || path == "/join.md"
 }
 
 fn check_proxy_auth(state: &ProxyState, headers: &HeaderMap) -> Result<(), Response> {
@@ -432,8 +437,8 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
     {
         return crate::server::serve_ui_index(state.dev_ui_dir.as_deref(), req.headers());
     }
-    if (path.starts_with("/api/") || path.starts_with("/plugins/"))
-        && !is_public_auth_path(path)
+    // Default-deny: EVERY non-public path forwarded to `host.web.sock` MUST pass human auth.
+    if !is_public_auth_path(path)
         && let Err(resp) = check_proxy_auth(&state, req.headers())
     {
         return resp;
@@ -598,22 +603,28 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "unexpected resp: {resp}");
         assert!(resp.ends_with("pong"), "unexpected body: {resp}");
 
-        // Public proxy must block `/api/internal/*` endpoints (never forward daemon shutdown).
-        let mut client2 = tokio::net::TcpStream::connect(proxy_addr)
-            .await
-            .expect("connect proxy for internal block");
-        client2
-            .write_all(
-                b"POST /api/internal/shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let mut resp2 = String::new();
-        client2.read_to_string(&mut resp2).await.unwrap();
-        assert!(
-            resp2.starts_with("HTTP/1.1 404"),
-            "proxy must reject /api/internal/*, got: {resp2}"
-        );
+        // Public proxy must block `/api/internal/*` and Hive Mesh `/v1/*` + `/join.md` endpoints
+        // so external HTTP callers can NEVER reach `host.web.sock` (`LocalIpc` / `LocalAdmin`).
+        for (req_line, expected_status) in [
+            ("POST /api/internal/shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "HTTP/1.1 404"),
+            ("GET /v1/topology HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HTTP/1.1 403"),
+            ("GET /v1/peers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HTTP/1.1 403"),
+            ("POST /v1/envelope HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "HTTP/1.1 403"),
+            ("GET /join.md HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HTTP/1.1 403"),
+        ] {
+            let mut client2 = tokio::net::TcpStream::connect(proxy_addr)
+                .await
+                .expect("connect proxy for blocked route");
+            client2.write_all(req_line.as_bytes()).await.unwrap();
+            let mut resp2 = String::new();
+            client2.read_to_string(&mut resp2).await.unwrap();
+            assert!(
+                resp2.starts_with(expected_status),
+                "proxy must reject `{}` with {}, got: {resp2}",
+                req_line.lines().next().unwrap_or(""),
+                expected_status,
+            );
+        }
 
         proxy_task.abort();
         upstream_task.abort();

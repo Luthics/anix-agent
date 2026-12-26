@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use anix_hive::{MeshSharedState, build_mesh_router};
+use anix_hive::{MeshSharedState, MeshTransportKind, build_mesh_router};
 use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
@@ -323,10 +323,16 @@ fn check_auth(
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let mesh_router = state
-        .hive
-        .as_ref()
-        .map(|h| build_mesh_router(Arc::clone(&h.mesh_shared)));
+    // SECURITY INVARIANT: Hive Mesh HTTP endpoints (`/v1/*`, `/join.md`) MUST ONLY be mounted on
+    // the private `0600` local IPC socket (`host.web.sock`), NEVER on public human WebUI TCP listeners.
+    let mesh_router = if state.local_ipc {
+        state.hive.as_ref().map(|h| {
+            build_mesh_router(Arc::clone(&h.mesh_shared))
+                .layer(axum::Extension(MeshTransportKind::LocalIpc))
+        })
+    } else {
+        None
+    };
 
     let base = Router::new()
         .route("/", get(serve_index))

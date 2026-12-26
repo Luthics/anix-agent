@@ -834,10 +834,10 @@ fn authenticate_and_authorize(
     state: &MeshSharedState,
     action: &Action,
 ) -> Result<VerifiedCaller, Response> {
-    let transport = transport_ext.unwrap_or(MeshTransportKind::LocalIpc);
+    let transport = transport_ext.unwrap_or(MeshTransportKind::PlaintextNetwork);
 
-    // 1. Cryptographically verified caller from `APQT/1` mutual-auth handshake (or local IPC).
-    // Plaintext network connections are NEVER accepted on authenticated `/v1/*` endpoints.
+    // 1. Cryptographically verified caller from `APQT/1` mutual-auth handshake (or explicit LocalIpc).
+    // Plaintext network connections and missing transport metadata are NEVER accepted.
     let caller = if let Some(c) = caller_ext {
         c.clone()
     } else if transport == MeshTransportKind::LocalIpc {
@@ -1157,7 +1157,14 @@ async fn handle_join_md(
     State(state): State<Arc<MeshSharedState>>,
     transport: Option<Extension<MeshTransportKind>>,
 ) -> Response {
-    if matches!(transport, Some(Extension(MeshTransportKind::PlaintextNetwork))) {
+    if !matches!(
+        transport,
+        Some(Extension(
+            MeshTransportKind::PqEncrypted
+                | MeshTransportKind::LocalIpc
+                | MeshTransportKind::PlaintextLoopback
+        ))
+    ) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     let md = state
@@ -1177,7 +1184,14 @@ async fn handle_health(
     State(state): State<Arc<MeshSharedState>>,
     transport: Option<Extension<MeshTransportKind>>,
 ) -> Response {
-    if matches!(transport, Some(Extension(MeshTransportKind::PlaintextNetwork))) {
+    if !matches!(
+        transport,
+        Some(Extension(
+            MeshTransportKind::PqEncrypted
+                | MeshTransportKind::LocalIpc
+                | MeshTransportKind::PlaintextLoopback
+        ))
+    ) {
         let payload = serde_json::json!({ "ok": true });
         return (
             StatusCode::OK,
