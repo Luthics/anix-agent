@@ -600,7 +600,7 @@ async fn api_internal_shutdown(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if !state.local_ipc {
+    if !state.local_ipc || is_proxied_human_ingress(&state, &headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(ref notify) = state.shutdown_notify else {
@@ -685,6 +685,7 @@ mod authz;
 mod bots;
 mod cluster_events;
 mod config;
+mod files;
 mod files_ws;
 mod hive;
 mod light_node;
@@ -693,6 +694,7 @@ mod node_proxy;
 mod plugin_service;
 mod plugins;
 mod remote_transport;
+mod session_delegate;
 mod session_stream;
 mod sessions;
 mod store;
@@ -714,6 +716,7 @@ use bots::*;
 pub use cluster_events::ClusterEventHub;
 use cluster_events::*;
 use config::*;
+use files::*;
 use files_ws::*;
 use hive::*;
 use light_node::*;
@@ -723,6 +726,7 @@ use plugin_service::*;
 pub use plugin_service::{PluginServiceManager, run_plugin_service_reaper_loop};
 use plugins::*;
 use remote_transport::*;
+use session_delegate::*;
 use session_stream::*;
 use sessions::*;
 use store::*;

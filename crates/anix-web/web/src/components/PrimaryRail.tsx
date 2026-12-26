@@ -10,6 +10,7 @@ import {
   Cpu,
   KeyRound,
   LayoutGrid,
+  LogOut,
   MessageSquare,
   Moon,
   Network,
@@ -44,7 +45,7 @@ import {
 } from '../lib/sidebarNav';
 import type { SettingsTab } from './SettingsModal';
 import type { ThemePref } from '../hooks/useTheme';
-import type { BotListItemDto, InstalledPluginDto, PluginBadgeDto } from '../types';
+import type { BotListItemDto, InstalledPluginDto, PluginBadgeDto, PrincipalDto } from '../types';
 
 export interface PrimaryRailProps {
   expanded: boolean;
@@ -81,6 +82,9 @@ export interface PrimaryRailProps {
   onDismissRecent: (id: string) => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
+  authPrincipal?: PrincipalDto | null;
+  canSignOut?: boolean;
+  onSignOut?: () => void;
 }
 
 export function PrimaryRail({
@@ -118,6 +122,9 @@ export function PrimaryRail({
   onDismissRecent,
   themePref,
   onChangeTheme,
+  authPrincipal = null,
+  canSignOut = false,
+  onSignOut,
 }: PrimaryRailProps) {
   const { t } = useI18n();
   const [moreOpen, setMoreOpen] = useState(false);
@@ -771,6 +778,35 @@ export function PrimaryRail({
         </div>
       )}
 
+      {/* Authenticated User Identity Chip (shown for multi-user User principals) */}
+      {authPrincipal?.kind === 'user' && (() => {
+        const displayName =
+          authPrincipal.display_name || authPrincipal.email || authPrincipal.subject;
+        const initial = displayName.trim().slice(0, 1).toUpperCase() || 'U';
+        const roleTag = (authPrincipal.roles ?? []).join(', ');
+        const provTag =
+          authPrincipal.provider === 'signed-proxy'
+            ? t('auth.provider_proxy')
+            : authPrincipal.provider || '';
+        const metaParts = [roleTag, provTag].filter(Boolean).join(' · ');
+        const tip = metaParts
+          ? `${t('auth.signed_in_as', { name: displayName })} (${metaParts})`
+          : t('auth.signed_in_as', { name: displayName });
+        return (
+          <div className="anix-lark-user" title={tip}>
+            <span className="anix-lark-user-avatar" aria-hidden="true">
+              {initial}
+            </span>
+            {expanded && (
+              <span className="anix-lark-user-meta">
+                <span className="anix-lark-user-name">{displayName}</span>
+                {metaParts && <span className="anix-lark-user-role">{metaParts}</span>}
+              </span>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Bottom Utility Cluster */}
       <div className="anix-lark-footer">
         {!expanded && (
@@ -819,6 +855,18 @@ export function PrimaryRail({
         >
           <Settings size={16} strokeWidth={1.75} />
         </button>
+
+        {canSignOut && onSignOut && (
+          <button
+            type="button"
+            className="anix-lark-util-btn"
+            title={t('auth.sign_out_tip')}
+            aria-label={t('auth.sign_out')}
+            onClick={onSignOut}
+          >
+            <LogOut size={15} strokeWidth={1.75} />
+          </button>
+        )}
       </div>
     </aside>
   );

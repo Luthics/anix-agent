@@ -1039,6 +1039,11 @@ export const EN_MESSAGES = {
   'schedules.err_wf_required': 'Enter a workflow script path',
   'schedules.toast_saved': 'Saved schedule "{name}"',
   'schedules.toast_triggered': 'Triggered "{name}"',
+  'auth.signed_in_as': 'Signed in as {name}',
+  'auth.sign_out': 'Sign out',
+  'auth.sign_out_tip': 'Sign out and revoke this browser session',
+  'auth.provider_proxy': 'Signed proxy',
+  'auth.local_owner': 'Local owner',
 } as const;
 
 export type MsgKey = keyof typeof EN_MESSAGES;

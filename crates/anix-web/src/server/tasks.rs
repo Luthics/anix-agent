@@ -746,7 +746,11 @@ pub(super) async fn api_session_tasks(
     Path(session_id): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_session_view(&state.engine, &principal, &session_id) {
         return resp;
     }
     let st = state.clone();
@@ -823,7 +827,23 @@ pub(super) async fn api_session_task_cancel(
     Query(q): Query<TokenQuery>,
     Json(req): Json<CancelSessionTaskRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_session_view(&state.engine, &principal, &session_id) {
+        return resp;
+    }
+    if req.kind.trim().eq_ignore_ascii_case("subagent")
+        && req.pid.is_some()
+        && let Err(resp) = require_admin(&principal, "terminate host OS subagent processes")
+    {
+        return resp;
+    }
+    if req.kind.trim().eq_ignore_ascii_case("subagent")
+        && let Some(child_sid) = req.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Err(resp) = ensure_session_view(&state.engine, &principal, child_sid)
+    {
         return resp;
     }
     let kind = req.kind.trim().to_ascii_lowercase();
@@ -952,7 +972,11 @@ pub(super) async fn api_runtime_tasks(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "inspect host runtime tasks") {
         return resp;
     }
     let st = state.clone();
@@ -968,7 +992,11 @@ pub(super) async fn api_runtime_task_kill(
     Query(q): Query<TokenQuery>,
     Json(req): Json<KillRuntimeTaskRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "terminate host runtime tasks") {
         return resp;
     }
     let target_type = req.target_type.trim().to_ascii_lowercase();
@@ -1102,7 +1130,11 @@ pub(super) async fn api_cluster_tasks(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "inspect cluster runtime tasks") {
         return resp;
     }
 

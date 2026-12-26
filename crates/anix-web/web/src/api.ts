@@ -207,6 +207,13 @@ export async function pollDevicePairing(
   return (await res.json()) as { status: 'pending' | 'approved' | 'denied' | 'expired' };
 }
 
+export async function logoutSession(): Promise<void> {
+  await fetch('/api/auth/logout', {
+    method: 'POST',
+    credentials: 'same-origin',
+  });
+}
+
 async function fetchWithTimeout(
   url: string,
   init?: RequestInit & { timeoutMs?: number },
@@ -736,6 +743,8 @@ export interface WebSessionRecordDto {
   created_at: number;
   expires_at: number;
   last_used_at?: number;
+  principal?: import('./types').PrincipalDto;
+  provider?: string;
 }
 
 export interface AuthSessionsResponseDto {

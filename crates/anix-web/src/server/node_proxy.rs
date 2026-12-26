@@ -21,7 +21,11 @@ pub(super) async fn api_node_http_proxy(
     Path((node_id, rest)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, req.headers(), query_token_str(req.uri().query())) {
+    let principal = match resolve_principal(&state, req.headers(), query_token_str(req.uri().query())) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "proxy requests to remote Hive nodes") {
         return resp;
     }
     let Some(ref hive) = state.hive else {
@@ -346,7 +350,11 @@ pub(super) async fn ws_node_proxy_handler(
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, query_token_str(uri.query())) {
+    let principal = match resolve_principal(&state, &headers, query_token_str(uri.query())) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "open remote Hive node websockets") {
         return resp;
     }
     let Some(ref hive) = state.hive else {
@@ -577,7 +585,11 @@ async fn ws_node_plugin_service_proxy_inner(
 ) -> Response {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    if let Err(resp) = check_auth(&state, &headers, query_token_str(uri.query())) {
+    let principal = match resolve_principal(&state, &headers, query_token_str(uri.query())) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "open remote Hive plugin websockets") {
         return resp;
     }
     let clean_plugin_id = match workbench_core::plugins::validate_plugin_id(&plugin_id) {

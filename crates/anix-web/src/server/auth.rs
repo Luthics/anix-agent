@@ -44,7 +44,7 @@ pub(super) async fn api_auth_status(State(state): State<AppState>, headers: Head
         ],
         serde_json::to_vec(&serde_json::json!({
             "ok": true,
-            "auth_required": state.auth_required || cfg.enforces_strict_auth(),
+            "auth_required": effective_auth_required(&state, &headers) || cfg.enforces_strict_auth(),
             "authenticated": authenticated,
             "principal": resolved,
             "pairing_enabled": cfg.local_pairing,
@@ -136,7 +136,15 @@ pub(super) async fn auth_redeem_one_time(
     }
 }
 
-pub(super) async fn api_auth_logout() -> Response {
+pub(super) async fn api_auth_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && let Some((sid, _)) = state.web_auth.verify_cookie_header_principal(cookie_hdr)
+    {
+        let _ = state.web_auth.revoke_session(&sid);
+    }
     let clear = WebAuthManager::build_clear_cookie_header();
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear) {
@@ -151,7 +159,7 @@ pub(super) async fn api_auth_approve(
     Query(q): Query<TokenQuery>,
     Json(req): Json<ApprovePairingRequest>,
 ) -> Response {
-    if !state.local_ipc {
+    if !state.local_ipc || is_proxied_human_ingress(&state, &headers) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -187,7 +195,7 @@ pub(super) async fn api_auth_login_ticket(
     Query(q): Query<TokenQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !state.local_ipc {
+    if !state.local_ipc || is_proxied_human_ingress(&state, &headers) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -219,11 +227,16 @@ pub(super) async fn api_auth_list_sessions(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let mut sessions = state.web_auth.list_sessions();
+    if !principal.is_admin() {
+        let my_id = principal.canonical_id();
+        sessions.retain(|s| s.principal.canonical_id() == my_id);
     }
-    let sessions = state.web_auth.list_sessions();
-    let pending = if state.local_ipc {
+    let pending = if state.local_ipc && !is_proxied_human_ingress(&state, &headers) {
         state.web_auth.list_pending_pairings()
     } else {
         Vec::new()
@@ -242,8 +255,24 @@ pub(super) async fn api_auth_revoke_session(
     Query(q): Query<TokenQuery>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if !principal.is_admin() {
+        let my_id = principal.canonical_id();
+        let owns_target = id != "all"
+            && state
+                .web_auth
+                .list_sessions()
+                .into_iter()
+                .any(|s| s.session_id == id && s.principal.canonical_id() == my_id);
+        if !owns_target {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "non-admin users may only revoke their own browser sessions",
+            );
+        }
     }
     match state.web_auth.revoke_session(&id) {
         Ok(removed) => Json(serde_json::json!({

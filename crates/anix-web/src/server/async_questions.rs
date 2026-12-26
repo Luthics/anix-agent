@@ -18,10 +18,11 @@ use workbench_host::engine::PromptSubmission;
 use workbench_proto::{PromptDelivery, PromptOrigin};
 
 use super::authz::{
-    authoritative_resolved_by, can_approve_session, can_view_session, resolve_principal,
+    authoritative_resolved_by, can_approve_session, can_view_session, ensure_session_view,
+    resolve_principal, resolve_session_source,
 };
 use super::bots::push_bot_notification;
-use super::{AppState, TokenQuery, check_auth, json_err};
+use super::{AppState, TokenQuery, json_err};
 
 static QUESTION_CAS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -65,18 +66,6 @@ fn find_owning_bot_id(session_id: &str) -> Option<String> {
         .map(|b| b.id)
 }
 
-fn resolve_session_source(state: &AppState, session_id: &str) -> Option<String> {
-    if let Some(bot_id) = find_owning_bot_id(session_id) {
-        return Some(format!("bot:{bot_id}"));
-    }
-    state
-        .engine
-        .list_sessions_filtered(true)
-        .into_iter()
-        .find(|s| s.id == session_id)
-        .and_then(|s| s.source)
-}
-
 pub(super) async fn api_list_session_questions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -88,7 +77,7 @@ pub(super) async fn api_list_session_questions(
         Err(resp) => return resp,
     };
     let bot_store = BotStore::open_default();
-    let source = resolve_session_source(&state, &session_id);
+    let source = resolve_session_source(&state.engine, &session_id, &bot_store);
     if !can_view_session(&principal, source.as_deref(), &bot_store) {
         return json_err(StatusCode::NOT_FOUND, format!("session `{session_id}` not found"));
     }
@@ -123,7 +112,11 @@ pub(super) async fn api_create_session_question(
     Query(q): Query<TokenQuery>,
     Json(body): Json<CreateAsyncQuestionBody>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_session_view(&state.engine, &principal, &session_id) {
         return resp;
     }
     if state.engine.ensure_session_loaded(&session_id).is_err() {
@@ -202,7 +195,7 @@ pub(super) async fn api_respond_session_question(
         Err(resp) => return resp,
     };
     let bot_store = BotStore::open_default();
-    let source = resolve_session_source(&state, &session_id);
+    let source = resolve_session_source(&state.engine, &session_id, &bot_store);
     if !can_approve_session(&principal, source.as_deref(), &bot_store) {
         return json_err(
             StatusCode::FORBIDDEN,

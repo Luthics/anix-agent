@@ -873,8 +873,49 @@ export function SecurityModal({
                     }}
                   >
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontWeight: 600, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span
+                        style={{
+                          fontWeight: 600,
+                          fontSize: 13,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                        }}
+                      >
                         <span>{s.label}</span>
+                        {s.principal?.kind === 'user' && (
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 500,
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              background: 'var(--anix-alias-accent-bg-subtle, var(--anix-alias-bg-layer-2))',
+                              color: 'var(--anix-alias-accent-primary, var(--anix-alias-label-primary))',
+                            }}
+                            title={`${s.principal.issuer} · ${s.principal.subject}`}
+                          >
+                            {s.principal.display_name || s.principal.email || s.principal.subject}
+                            {s.principal.roles && s.principal.roles.length > 0
+                              ? ` (${s.principal.roles.join(',')})`
+                              : ''}
+                          </span>
+                        )}
+                        {s.provider && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              border: '1px solid var(--anix-alias-border-l3)',
+                              color: 'var(--anix-alias-label-tertiary)',
+                            }}
+                          >
+                            {s.provider}
+                          </span>
+                        )}
                         {parseDeviceOs(s.user_agent) && (
                           <span
                             style={{

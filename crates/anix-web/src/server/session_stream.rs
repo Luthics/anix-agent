@@ -17,8 +17,9 @@ use tokio::sync::{broadcast, mpsc};
 use workbench_host::{SessionDeliveryProbe, WorkbenchEngine};
 use workbench_proto::{DeltaField, ServerEvent, TimelineItemKind, TimelinePatch};
 
+use super::session_delegate::WaiterGuard;
 use super::sessions::{
-    SendDeliveryReport, WaiterGuard, build_send_delivery_report, strip_stale_summary_if_not_fresh,
+    SendDeliveryReport, build_send_delivery_report, strip_stale_summary_if_not_fresh,
 };
 use super::{AppState, record_delivered_completion_wakeup};
 

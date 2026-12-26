@@ -4520,3 +4520,479 @@ async fn store_bot_trigger_debounces_burst_writes_and_formats_concise_prompt() {
     }
 }
 
+
+#[tokio::test]
+async fn split_process_proxy_to_daemon_enforces_signed_proxy_http_and_ws_end_to_end() {
+    use anix_web::proxy::{ProxyState, bind_internal_web_socket, build_proxy_router};
+    use futures_util::{SinkExt, StreamExt};
+    use hive_auth::{
+        HEADER_PROXY_PRINCIPAL, HEADER_PROXY_PRINCIPAL_SIG, ProxyPrincipalClaim, now_unix_secs,
+        sign_proxy_principal,
+    };
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let harness = IsolatedHarness::new();
+    let _guard = env_lock().lock().expect("env lock");
+    let bots_dir = harness.root.join("bots-split-e2e");
+    fs::create_dir_all(&bots_dir).unwrap();
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    unsafe {
+        std::env::set_var("ANIX_BOTS_DIR", &bots_dir);
+    }
+
+    // Configure host `auth.toml` matching Eidren hosted container settings:
+    // `signed-proxy` strict + `local_pairing = false` (`ANIX_AUTH_DISABLE_PAIRING=1`).
+    let secret = "split-process-e2e-hmac-secret-32b";
+    let auth_toml = harness
+        .engine
+        .plugin_permissions_path()
+        .parent()
+        .unwrap()
+        .join("auth.toml");
+    fs::write(
+        &auth_toml,
+        format!(
+            r#"
+local_pairing = false
+
+[signed_proxy]
+enabled = true
+secret = "{secret}"
+trust_domain = "org:luthics"
+allowed_roles = ["member", "admin"]
+strict = true
+"#
+        ),
+    )
+    .unwrap();
+
+    // Seed an owner local session + two bots (one federated with Alice approver, one private).
+    let owner_sess = harness
+        .engine
+        .create_session(workbench_proto::CreateSessionRequest {
+            model: None,
+            provider: None,
+            effort: None,
+            acp_profile: None,
+            acp_resume_session: None,
+            cwd: None,
+            policy: Some(ApprovalPolicy::Ask),
+            acp_mode: None,
+            title: Some("Owner Secret Session".into()),
+            parent_session_id: None,
+            parent_node: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
+            source: None,
+            muted_in_sidebar: false,
+            background: true,
+        })
+        .expect("create owner session");
+
+    let bot_store = workbench_core::bots::BotStore::open(bots_dir.clone());
+    let mut team_bot = workbench_core::bots::BotSpec::new("curator", "Curator").unwrap();
+    team_bot.export = workbench_core::bots::BotExportScope::Federated;
+    team_bot.approvers = vec!["user:alice".to_owned(), "role:admin".to_owned()];
+    bot_store.save(&team_bot).unwrap();
+
+    let mut priv_bot = workbench_core::bots::BotSpec::new("vault", "Private Vault").unwrap();
+    priv_bot.export = workbench_core::bots::BotExportScope::Private;
+    bot_store.save(&priv_bot).unwrap();
+
+    // Start REAL `daemon` router on `host.web.sock` (`local_ipc = true, auth_required = false`)!
+    let short = &Uuid::new_v4().simple().to_string()[..8];
+    #[cfg(unix)]
+    let sock_dir = PathBuf::from(format!("/tmp/ax-split-{short}"));
+    #[cfg(not(unix))]
+    let sock_dir = harness.root.join("sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let web_sock = sock_dir.join("host.web.sock");
+    let (daemon_listener, internal_tok) =
+        bind_internal_web_socket(&web_sock).expect("bind host.web.sock");
+    let mut daemon_state = harness.state(false, true);
+    daemon_state.internal_ipc_token = internal_tok.map(Arc::new);
+    let daemon_app = build_router(daemon_state);
+    let daemon_task = tokio::spawn(async move {
+        let _ = axum::serve(daemon_listener, daemon_app).await;
+    });
+
+    // Start REAL `anix-agent web` proxy (`auth_required = true` as on `--bind 0.0.0.0:3777`)!
+    let proxy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_app = build_proxy_router(ProxyState {
+        web_sock: web_sock.clone(),
+        auth_required: true,
+        dev_ui_dir: None,
+        default_pinned_nav: None,
+    });
+    let proxy_task = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+
+    async fn raw_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            workbench_proto::decode_chunked_body(body)
+        } else {
+            body.to_owned()
+        };
+        (status, decoded)
+    }
+
+    let make_sig = |sub: &str, roles: &[&str]| -> (String, String) {
+        let claim = ProxyPrincipalClaim {
+            issuer: "https://eidren.internal".to_owned(),
+            subject: sub.to_owned(),
+            display_name: sub.to_owned(),
+            email: Some(format!("{sub}@luthics.io")),
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            org: Some("luthics".to_owned()),
+            trust_domain: Some("org:luthics".to_owned()),
+        };
+        sign_proxy_principal(secret.as_bytes(), &claim, now_unix_secs()).unwrap()
+    };
+
+    // 1. Bare unauthenticated requests through proxy MUST fail closed!
+    let (st_status, body_status) = raw_http(proxy_addr, "GET", "/api/auth/status", &[]).await;
+    assert_eq!(st_status, 200);
+    let v_status: Value = serde_json::from_str(&body_status).unwrap();
+    assert_eq!(v_status["auth_required"], true);
+    assert_eq!(v_status["authenticated"], false);
+    assert_eq!(v_status["pairing_enabled"], false);
+    assert!(v_status["principal"].is_null());
+    let providers = v_status["providers"].as_array().unwrap();
+    assert!(providers.iter().any(|p| p["id"] == "signed-proxy"));
+    assert!(!providers.iter().any(|p| p["id"] == "local-pairing"));
+
+    // Protected routes + header-spoofing attempts MUST return 401!
+    for path in ["/api/host", "/api/bots", "/api/sessions"] {
+        let (st, _) = raw_http(
+            proxy_addr,
+            "GET",
+            path,
+            &[
+                ("X-Anix-Verified-Caller", "local:admin"),
+                ("X-Anix-Ingress", "cli"),
+                ("X-Anix-External-Auth-Required", "0"),
+            ],
+        )
+        .await;
+        assert_eq!(st, 401, "bare {path} via split proxy must return 401");
+    }
+
+    // Bare WebSocket upgrade MUST fail BEFORE 101 with HTTP 401!
+    let bare_ws_res = tokio_tungstenite::connect_async(format!("ws://{proxy_addr}/ws")).await;
+    match bare_ws_res {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 for unauthenticated WS via proxy, got {other:?}"),
+    }
+
+    // 2. Signed Bob (`role: member`, NOT approver) over HTTP + WS through split proxy!
+    let (bob_p, bob_s) = make_sig("bob", &["member"]);
+    let bob_hdrs = [
+        (HEADER_PROXY_PRINCIPAL, bob_p.as_str()),
+        (HEADER_PROXY_PRINCIPAL_SIG, bob_s.as_str()),
+    ];
+    let (st_bob_status, body_bob_status) =
+        raw_http(proxy_addr, "GET", "/api/auth/status", &bob_hdrs).await;
+    assert_eq!(st_bob_status, 200);
+    let v_bob_status: Value = serde_json::from_str(&body_bob_status).unwrap();
+    assert_eq!(v_bob_status["authenticated"], true);
+    assert_eq!(v_bob_status["pairing_enabled"], false);
+    assert_eq!(v_bob_status["principal"]["kind"], "user");
+    assert_eq!(v_bob_status["principal"]["subject"], "bob");
+    assert_eq!(v_bob_status["principal"]["provider"], "signed-proxy");
+
+    let (st_bob_host, _) = raw_http(proxy_addr, "GET", "/api/host", &bob_hdrs).await;
+    assert_eq!(st_bob_host, 200);
+
+    let (st_bob_bots, body_bob_bots) = raw_http(proxy_addr, "GET", "/api/bots", &bob_hdrs).await;
+    assert_eq!(st_bob_bots, 200);
+    let v_bob_bots: Value = serde_json::from_str(&body_bob_bots).unwrap();
+    let bob_bots = v_bob_bots["bots"].as_array().unwrap();
+    assert_eq!(bob_bots.len(), 1, "private vault bot must be hidden from Bob");
+    assert_eq!(bob_bots[0]["bot"]["id"], "curator");
+    assert_eq!(bob_bots[0]["can_approve"], false);
+    assert_eq!(bob_bots[0]["can_manage"], false);
+
+    // P1 Fog-of-War & admin-only checks for Bob through split proxy!
+    let (st_hist, _) = raw_http(
+        proxy_addr,
+        "GET",
+        &format!("/api/sessions/{}/history", owner_sess.session_id),
+        &bob_hdrs,
+    )
+    .await;
+    assert_eq!(st_hist, 404, "Bob must not read foreign owner session history");
+
+    let (st_del, _) = raw_http(
+        proxy_addr,
+        "DELETE",
+        &format!("/api/sessions/{}", owner_sess.session_id),
+        &bob_hdrs,
+    )
+    .await;
+    assert_eq!(st_del, 404, "Bob must not delete foreign owner session");
+
+    for (method, admin_path) in [
+        ("GET", "/api/config/node"),
+        ("GET", "/api/runtime/tasks"),
+        ("POST", "/api/workflows/gc"),
+        ("GET", "/api/external-sessions"),
+    ] {
+        let (st, _) = raw_http(proxy_addr, method, admin_path, &bob_hdrs).await;
+        assert_eq!(st, 403, "Bob must get 403 on admin endpoint {method} {admin_path}");
+    }
+
+    // Signed Bob WebSocket handshake MUST succeed AND enforce Fog-of-War on Subscribe!
+    let mut ws_req = format!("ws://{proxy_addr}/ws")
+        .into_client_request()
+        .unwrap();
+    ws_req.headers_mut().insert(
+        axum::http::HeaderName::from_static(HEADER_PROXY_PRINCIPAL),
+        axum::http::HeaderValue::from_str(&bob_p).unwrap(),
+    );
+    ws_req.headers_mut().insert(
+        axum::http::HeaderName::from_static(HEADER_PROXY_PRINCIPAL_SIG),
+        axum::http::HeaderValue::from_str(&bob_s).unwrap(),
+    );
+    let (mut bob_ws, ws_resp) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("signed Bob WS via split proxy should upgrade cleanly");
+    assert_eq!(ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    bob_ws
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "type": "subscribe",
+                "session_id": owner_sess.session_id,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), bob_ws.next())
+        .await
+        .expect("ws frame timeout")
+        .expect("ws frame")
+        .expect("ws ok");
+    let frame_txt = frame.into_text().unwrap();
+    let frame_json: Value = serde_json::from_str(&frame_txt).unwrap();
+    assert_eq!(
+        frame_json["type"], "error",
+        "Bob WS subscribing to owner session must receive error, not snapshot: {frame_txt}"
+    );
+    let _ = bob_ws.close(None).await;
+
+    // 3. Signed Alice (`role: member`, listed in curator.approvers) -> can_approve=true, can_manage=false!
+    let (alice_p, alice_s) = make_sig("alice", &["member"]);
+    let (st_alice_bots, body_alice_bots) = raw_http(
+        proxy_addr,
+        "GET",
+        "/api/bots",
+        &[
+            (HEADER_PROXY_PRINCIPAL, alice_p.as_str()),
+            (HEADER_PROXY_PRINCIPAL_SIG, alice_s.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(st_alice_bots, 200);
+    let v_alice_bots: Value = serde_json::from_str(&body_alice_bots).unwrap();
+    assert_eq!(v_alice_bots["bots"][0]["can_approve"], true);
+    assert_eq!(v_alice_bots["bots"][0]["can_manage"], false);
+
+    // 4. Signed Admin (`role: admin`) -> sees private vault bot, can_manage=true, /api/config/node=200!
+    let (adm_p, adm_s) = make_sig("luthics", &["admin"]);
+    let adm_hdrs = [
+        (HEADER_PROXY_PRINCIPAL, adm_p.as_str()),
+        (HEADER_PROXY_PRINCIPAL_SIG, adm_s.as_str()),
+    ];
+    let (st_adm_bots, body_adm_bots) = raw_http(proxy_addr, "GET", "/api/bots", &adm_hdrs).await;
+    assert_eq!(st_adm_bots, 200);
+    let v_adm_bots: Value = serde_json::from_str(&body_adm_bots).unwrap();
+    assert_eq!(v_adm_bots["bots"].as_array().unwrap().len(), 2);
+    assert_eq!(v_adm_bots["bots"][0]["can_manage"], true);
+    let (st_adm_cfg, _) = raw_http(proxy_addr, "GET", "/api/config/node", &adm_hdrs).await;
+    assert_eq!(st_adm_cfg, 200);
+
+    // 5. Direct local IPC (`host.web.sock` WITHOUT `x-anix-ingress: human`) remains LocalOwner!
+    let sock_for_ipc = web_sock.clone();
+    let (ipc_st, _) = tokio::task::spawn_blocking(move || {
+        workbench_proto::local_http_ipc_json(
+            &sock_for_ipc,
+            "GET",
+            "/api/config/node",
+            None,
+            std::time::Duration::from_secs(5),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("direct local IPC must remain zero-friction LocalOwner");
+    assert_eq!(ipc_st, 200);
+
+    proxy_task.abort();
+    daemon_task.abort();
+    let _ = fs::remove_dir_all(&sock_dir);
+    unsafe {
+        restore_env("ANIX_BOTS_DIR", prev_bots);
+    }
+}
+
+#[tokio::test]
+async fn logout_revokes_session_server_side_and_non_admin_session_management_is_scoped() {
+    use hive_auth::Principal;
+    use serde_json::Value;
+
+    let harness = IsolatedHarness::new();
+    let state = harness.state(true, false);
+    let web_auth = Arc::clone(&state.web_auth);
+    let app = build_router(state);
+
+    let alice_principal = Principal::User {
+        issuer: "https://idp.acme.io".to_owned(),
+        subject: "alice".to_owned(),
+        display_name: "Alice".to_owned(),
+        email: Some("alice@acme.io".to_owned()),
+        roles: vec!["member".to_owned()],
+        org: Some("acme".to_owned()),
+        trust_domain: "org:acme".to_owned(),
+        provider: "oidc".to_owned(),
+    };
+    let bob_principal = Principal::User {
+        issuer: "https://idp.acme.io".to_owned(),
+        subject: "bob".to_owned(),
+        display_name: "Bob".to_owned(),
+        email: Some("bob@acme.io".to_owned()),
+        roles: vec!["member".to_owned()],
+        org: Some("acme".to_owned()),
+        trust_domain: "org:acme".to_owned(),
+        provider: "oidc".to_owned(),
+    };
+
+    let (alice_secret, alice_view) = web_auth
+        .issue_session_for_principal(alice_principal, "oidc", None, "Chrome", Some(3600))
+        .unwrap();
+    let (bob_secret, bob_view) = web_auth
+        .issue_session_for_principal(bob_principal, "oidc", None, "Safari", Some(3600))
+        .unwrap();
+    let bob_cookie = format!("anix_session={bob_secret}");
+    let alice_cookie = format!("anix_session={alice_secret}");
+
+    // 1. Bob listing `/api/auth/sessions` ONLY sees Bob's own session (never Alice's).
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/auth/sessions")
+                .header(header::COOKIE, &bob_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sess_arr = list_json["sessions"].as_array().unwrap();
+    assert_eq!(sess_arr.len(), 1);
+    assert_eq!(sess_arr[0]["session_id"], bob_view.session_id);
+    assert_eq!(sess_arr[0]["provider"], "oidc");
+
+    // 2. Bob CANNOT revoke `all` or Alice's session (`403 Forbidden`).
+    for target in ["all", alice_view.session_id.as_str()] {
+        let rev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/auth/sessions/{target}"))
+                    .header(header::COOKIE, &bob_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rev.status(),
+            StatusCode::FORBIDDEN,
+            "non-admin Bob must not revoke `{target}`"
+        );
+    }
+
+    // 3. `POST /api/auth/logout` with Bob's cookie revokes Bob's session SERVER-SIDE!
+    let logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/logout")
+                .header(header::COOKIE, &bob_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::OK);
+
+    // Replaying Bob's logged-out cookie MUST immediately fail with 401!
+    let replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/host")
+                .header(header::COOKIE, &bob_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    // Alice's session remains untouched & valid!
+    let alice_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/host")
+                .header(header::COOKIE, &alice_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_ok.status(), StatusCode::OK);
+}

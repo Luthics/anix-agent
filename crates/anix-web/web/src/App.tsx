@@ -35,15 +35,18 @@ import {
   deleteHiveNotification,
   deleteSession,
   detachSession,
+  fetchAuthStatus,
   fetchBots,
   fetchHiveNotifications,
   fetchInstalledPlugins,
   fetchSessionQuestions,
   fetchWalTree,
+  logoutSession,
   markSessionRead,
   markSessionUnread,
   respondSessionQuestion,
   testNodeProviders,
+  type AuthStatusDto,
   type NotificationRecordDto,
 } from './api';
 import { useAttentionTracker } from './hooks/useAttentionTracker';
@@ -167,6 +170,7 @@ export function App() {
     initialRoute.view === 'plugin' ? initialRoute.subpath : null,
   );
   const [installedPlugins, setInstalledPlugins] = useState<InstalledPluginDto[]>([]);
+  const [authStatus, setAuthStatus] = useState<AuthStatusDto | null>(null);
   const [workflowRunId, setWorkflowRunId] = useState<string | null>(() => {
     if (initialRoute.view === 'workflows') {
       if (initialRoute.workflowRunId) return initialRoute.workflowRunId;
@@ -793,6 +797,36 @@ export function App() {
     activeLightNodeId,
     snapshot?.title,
   ]);
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const st = await fetchAuthStatus();
+      setAuthStatus(st);
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authRequired) {
+      setAuthStatus(null);
+      return;
+    }
+    void refreshAuthStatus();
+  }, [authRequired, refreshAuthStatus]);
+
+  const canSignOut = Boolean(
+    authStatus?.authenticated &&
+      ((authStatus.principal?.kind === 'user' && authStatus.principal.provider !== 'signed-proxy') ||
+        (authStatus.auth_required && authStatus.principal?.kind === 'local_owner')),
+  );
+
+  const handleSignOut = useCallback(() => {
+    void logoutSession().finally(() => {
+      setAuthStatus(null);
+      window.location.reload();
+    });
+  }, []);
 
   const refreshPlugins = useCallback(async () => {
     if (authRequired) return;
@@ -2232,6 +2266,9 @@ export function App() {
           onDismissRecent={dismissRecent}
           themePref={themePref}
           onChangeTheme={setThemePref}
+          authPrincipal={authStatus?.principal ?? null}
+          canSignOut={canSignOut}
+          onSignOut={handleSignOut}
         />
         <div
           className={`anix-rail-sash${railDragging ? ' dragging' : ''}`}

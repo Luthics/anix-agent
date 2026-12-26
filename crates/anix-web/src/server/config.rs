@@ -135,7 +135,11 @@ pub(super) async fn api_config_get_node(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "inspect node configuration") {
         return resp;
     }
     let st = state.clone();
@@ -183,7 +187,11 @@ pub(super) async fn api_config_test_providers(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "test node providers") {
         return resp;
     }
     let eng = state.engine.clone();
@@ -424,7 +432,11 @@ pub(super) async fn api_config_cluster_meta(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "inspect cluster configuration metadata") {
         return resp;
     }
     let st = state.clone();
@@ -609,7 +621,11 @@ pub(super) async fn api_config_cluster_promote(
     Query(q): Query<TokenQuery>,
     Json(req): Json<ClusterPromoteRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "promote cluster configuration baseline") {
         return resp;
     }
     if !req.sections.any() {
@@ -973,7 +989,11 @@ pub(super) async fn api_config_cluster_apply(
     Query(q): Query<TokenQuery>,
     Json(req): Json<ClusterApplyRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "apply cluster configuration baseline") {
         return resp;
     }
     if !req.sections.any() {

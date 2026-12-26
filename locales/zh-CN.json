@@ -993,6 +993,11 @@
     "schedules.err_bot_required": "请选择或输入目标 Bot ID",
     "schedules.err_wf_required": "请填写工作流脚本路径",
     "schedules.toast_saved": "已保存调度「{name}」",
-    "schedules.toast_triggered": "已手动触发「{name}」"
+    "schedules.toast_triggered": "已手动触发「{name}」",
+    "auth.signed_in_as": "当前登录：{name}",
+    "auth.sign_out": "退出登录",
+    "auth.sign_out_tip": "退出登录并吊销当前浏览器会话",
+    "auth.provider_proxy": "网关认证",
+    "auth.local_owner": "本机管理员"
   }
 }

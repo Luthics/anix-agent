@@ -127,9 +127,10 @@ pub(super) async fn api_hive_node_describe(
     Path(node_id): Path<String>,
     Query(q): Query<NodeDescribeQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let node_id = node_id.trim().to_owned();
     if node_id.is_empty() {
         return (
@@ -149,15 +150,17 @@ pub(super) async fn api_hive_node_describe(
             .into_response();
     };
 
-    // Use the authenticated browser session and the gateway signing identity.
-    // Unenrolled gateways have no trustworthy cluster scope, so skip disk caching.
+    // Use the resolved caller principal (supports local-pairing, signed-proxy, and Auth Plugins)
+    // plus the gateway signing identity so multi-user chat histories stay cleanly scoped.
     let chat_scope = hive.mesh_shared.pq_config().and_then(|pq| {
-        let session = if state.auth_required {
-            state
-                .web_auth
-                .verify_cookie_header(headers.get(header::COOKIE)?.to_str().ok()?)?
+        let session = if principal.is_local_owner() {
+            headers
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|c| state.web_auth.verify_cookie_header(c))
+                .unwrap_or_else(|| "local".to_owned())
         } else {
-            "local".to_owned()
+            principal.canonical_id()
         };
         let caller = (
             pq.cert.key_fingerprint().ok()?,

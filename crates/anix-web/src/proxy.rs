@@ -8,7 +8,6 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -17,7 +16,6 @@ use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use hive_auth::WebAuthManager;
 use hyper_util::rt::TokioIo;
 
 #[cfg(unix)]
@@ -33,9 +31,9 @@ type UpstreamStream = tokio::net::TcpStream;
 #[derive(Clone, Debug)]
 pub struct ProxyState {
     pub web_sock: PathBuf,
-    /// When `true` (non-loopback bind without `--no-auth`), require valid `HttpOnly` session cookie.
+    /// When `true` (non-loopback bind without `--no-auth`), inform the upstream daemon via
+    /// `x-anix-external-auth-required: 1` so `server::authz` enforces strict browser/proxy auth.
     pub auth_required: bool,
-    pub web_auth: Arc<WebAuthManager>,
     pub dev_ui_dir: Option<PathBuf>,
     /// Optional host-level override for default pinned sidebar nav IDs (merged into `/api/host`).
     pub default_pinned_nav: Option<Vec<String>>,
@@ -122,26 +120,6 @@ pub async fn is_web_socket_alive(path: &Path) -> bool {
     connect_internal_web_socket(path).await.is_ok()
 }
 
-fn is_public_auth_path(path: &str) -> bool {
-    if let Some(slug) = path.strip_prefix("/api/workflows/hooks/") {
-        return !slug.is_empty()
-            && slug.len() <= 64
-            && !slug.contains('/')
-            && !slug.contains("..")
-            && slug
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    }
-    matches!(
-        path,
-        "/api/auth/status"
-            | "/api/auth/pair/start"
-            | "/api/auth/pair/poll"
-            | "/api/auth/logout"
-            | "/auth/redeem"
-    )
-}
-
 fn is_local_only_path(path: &str) -> bool {
     path.starts_with("/api/internal/")
         || path == "/api/internal"
@@ -156,27 +134,51 @@ fn is_local_only_path(path: &str) -> bool {
         || path == "/join.md"
 }
 
-fn check_proxy_auth(state: &ProxyState, headers: &HeaderMap) -> Result<(), Response> {
-    if !state.auth_required {
-        return Ok(());
-    }
-    // Primary and only human browser auth: `HttpOnly; SameSite=Strict` session cookie.
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
-        && state.web_auth.verify_cookie_header(cookie_hdr).is_some()
+fn is_spoofable_internal_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "x-anix-verified-caller"
+            | "x-anix-verified-role"
+            | "x-anix-ingress"
+            | "x-anix-external-auth-required"
+            | "x-anix-internal-ipc-token"
+            | "x-anix-acl-plugin-access"
+            | "x-anix-caller"
+    ) || lower.starts_with("x-anix-plugin-")
+}
+
+/// Stamp trusted proxy-gateway ingress headers onto an upstream `host.web.sock` HTTP or WS request.
+/// External clients can never spoof `x-anix-ingress`, `x-anix-verified-caller`, etc.; `daemon`'s
+/// `server::authz` treats `x-anix-ingress: human` as external browser/reverse-proxy traffic and
+/// runs the single-source `signed-proxy` / session-cookie / Auth-Plugin pipeline.
+fn stamp_proxied_ingress_headers(
+    dst: &mut HeaderMap,
+    src: &HeaderMap,
+    state: &ProxyState,
+    upstream_token: Option<&str>,
+) {
+    // Preserve external host for OIDC / Auth Plugin redirect URI synthesis when no reverse proxy
+    // already supplied `X-Forwarded-Host`.
+    if !dst.contains_key("x-forwarded-host")
+        && let Some(host_val) = src.get(header::HOST)
     {
-        return Ok(());
+        dst.insert(HeaderName::from_static("x-forwarded-host"), host_val.clone());
     }
-    let body = serde_json::json!({
-        "ok": false,
-        "error": "authentication required",
-        "auth_mode": "pairing",
-    });
-    Err((
-        StatusCode::UNAUTHORIZED,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_vec(&body).unwrap_or_default(),
-    )
-        .into_response())
+    dst.insert(
+        HeaderName::from_static("x-anix-ingress"),
+        HeaderValue::from_static("human"),
+    );
+    if state.auth_required {
+        dst.insert(
+            HeaderName::from_static("x-anix-external-auth-required"),
+            HeaderValue::from_static("1"),
+        );
+    }
+    if let Some(tok) = upstream_token
+        && let Ok(val) = HeaderValue::from_str(tok)
+    {
+        dst.insert(HeaderName::from_static("x-anix-internal-ipc-token"), val);
+    }
 }
 
 fn is_hop_by_hop(name: &HeaderName) -> bool {
@@ -187,7 +189,6 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
     Router::new()
         .route("/", get(proxy_ui_index))
         .route("/assets/{*path}", get(proxy_ui_asset))
-        .route("/api/auth/status", get(proxy_auth_status))
         .route("/ws", get(ws_proxy_handler))
         .route("/ws/nodes/{node_id}", get(ws_proxy_handler))
         .route("/ws/plugins/{id}/service", get(ws_proxy_handler))
@@ -205,27 +206,6 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
         .layer(axum::middleware::from_fn(
             crate::server::gzip_response_middleware,
         ))
-}
-
-async fn proxy_auth_status(State(state): State<ProxyState>, headers: HeaderMap) -> Response {
-    let auth_required = state.auth_required;
-    let authenticated = check_proxy_auth(&state, &headers).is_ok();
-    let body = serde_json::json!({
-        "ok": true,
-        "auth_required": auth_required,
-        "authenticated": authenticated,
-        "pairing_enabled": true,
-        "ui_build": crate::server::embedded_ui_build_id(),
-    });
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
-        ],
-        serde_json::to_vec(&body).unwrap_or_default(),
-    )
-        .into_response()
 }
 
 async fn proxy_ui_index(State(state): State<ProxyState>, headers: HeaderMap) -> Response {
@@ -252,9 +232,6 @@ async fn ws_proxy_handler(
 ) -> Response {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    if let Err(resp) = check_proxy_auth(&state, &headers) {
-        return resp;
-    }
     let (upstream_stream, upstream_token) = match connect_internal_web_socket(&state.web_sock).await
     {
         Ok(pair) => pair,
@@ -278,72 +255,70 @@ async fn ws_proxy_handler(
     let authed_pq = append_upstream_token_query(&path_and_query, upstream_token.as_deref());
     let target_uri = format!("ws://localhost{authed_pq}");
 
-    if is_plugin_ws {
-        let mut ws_req = match target_uri.into_client_request() {
-            Ok(r) => r,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid plugin websocket uri: {err}"),
-                )
-                    .into_response();
+    let mut ws_req = match target_uri.into_client_request() {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid websocket uri: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    // Forward authentication & reverse-proxy identity headers to `daemon`'s `host.web.sock` so
+    // `server::authz` evaluates `signed-proxy`, `anix_session` cookie, and forward-auth plugins
+    // BEFORE upgrading the client WebSocket (returning exact 401/403 HTTP errors on failure).
+    {
+        let dst = ws_req.headers_mut();
+        for name in [
+            header::COOKIE,
+            header::AUTHORIZATION,
+            header::USER_AGENT,
+            HeaderName::from_static("x-anix-principal"),
+            HeaderName::from_static("x-anix-principal-sig"),
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderName::from_static("x-forwarded-user"),
+            HeaderName::from_static("tailscale-user-login"),
+            HeaderName::from_static("tailscale-user-name"),
+        ] {
+            for val in headers.get_all(&name) {
+                dst.append(name.clone(), val.clone());
             }
-        };
-        ws_req.headers_mut().insert(
-            HeaderName::from_static("x-anix-ingress"),
-            HeaderValue::from_static("human"),
-        );
-        let upstream_ws = match tokio::time::timeout(
-            std::time::Duration::from_secs(12),
-            tokio_tungstenite::client_async(ws_req, upstream_stream),
-        )
-        .await
-        {
-            Ok(Ok((stream, _))) => stream,
-            Ok(Err(err)) => {
-                return anix_hive::map_tungstenite_http_err(
-                    err,
-                    "plugin websocket handshake failed",
-                );
-            }
-            Err(_) => {
-                return (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "plugin websocket handshake timed out",
-                )
-                    .into_response();
-            }
-        };
-        return ws
-            .on_upgrade(move |client_ws| pump_upstream_websocket(client_ws, upstream_ws, false));
+        }
+        stamp_proxied_ingress_headers(dst, &headers, &state, upstream_token.as_deref());
     }
 
-    ws.on_upgrade(move |client_ws| {
-        bridge_websocket(client_ws, upstream_stream, target_uri, client_gz)
-    })
-}
-
-async fn bridge_websocket(
-    client_ws: WebSocket,
-    upstream_stream: UpstreamStream,
-    target_uri: String,
-    client_gz: bool,
-) {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
-    let Ok(mut ws_req) = target_uri.into_client_request() else {
-        return;
+    let upstream_ws = match tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        tokio_tungstenite::client_async(ws_req, upstream_stream),
+    )
+    .await
+    {
+        Ok(Ok((stream, _))) => stream,
+        Ok(Err(err)) => {
+            return anix_hive::map_tungstenite_http_err(
+                err,
+                if is_plugin_ws {
+                    "plugin websocket handshake failed"
+                } else {
+                    "websocket handshake failed"
+                },
+            );
+        }
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream websocket handshake timed out",
+            )
+                .into_response();
+        }
     };
-    // Authenticated browser WebSocket proxied by `anix-agent web` carries trusted human ingress.
-    ws_req.headers_mut().insert(
-        HeaderName::from_static("x-anix-ingress"),
-        HeaderValue::from_static("human"),
-    );
-    let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(ws_req, upstream_stream).await
-    else {
-        return;
-    };
-    pump_upstream_websocket(client_ws, upstream_ws, client_gz).await;
+
+    let gz = if is_plugin_ws { false } else { client_gz };
+    ws.on_upgrade(move |client_ws| pump_upstream_websocket(client_ws, upstream_ws, gz))
 }
 
 async fn pump_upstream_websocket(
@@ -383,12 +358,6 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
         && path != "/join.md"
     {
         return crate::server::serve_ui_index(state.dev_ui_dir.as_deref(), req.headers());
-    }
-    // Default-deny: EVERY non-public path forwarded to `host.web.sock` MUST pass human auth.
-    if !is_public_auth_path(path)
-        && let Err(resp) = check_proxy_auth(&state, req.headers())
-    {
-        return resp;
     }
 
     let (stream, upstream_token) = match connect_internal_web_socket(&state.web_sock).await {
@@ -442,21 +411,13 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
             }
             if !is_hop_by_hop(name)
                 && name != header::HOST
-                && name != header::AUTHORIZATION
-                && lower != "x-anix-verified-caller"
-                && lower != "x-anix-ingress"
-                && lower != "x-anix-acl-plugin-access"
-                && !lower.starts_with("x-anix-plugin-")
-                && lower != "x-anix-caller"
+                && !(upstream_token.is_some() && name == header::AUTHORIZATION)
+                && !is_spoofable_internal_header(&lower)
             {
                 hdrs.append(name.clone(), val.clone());
             }
         }
-        // Browser HTTP requests authenticated by `anix-agent web` carry trusted human ingress.
-        hdrs.insert(
-            HeaderName::from_static("x-anix-ingress"),
-            HeaderValue::from_static("human"),
-        );
+        stamp_proxied_ingress_headers(hdrs, &parts.headers, &state, upstream_token.as_deref());
         if let Some(ref tok) = upstream_token
             && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
         {
@@ -556,7 +517,6 @@ mod tests {
         let proxy_app = build_proxy_router(ProxyState {
             web_sock: web_sock.clone(),
             auth_required: false,
-            web_auth: Arc::new(WebAuthManager::open(None)),
             dev_ui_dir: None,
             default_pinned_nav: None,
         });
@@ -608,6 +568,9 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_auth_status_reports_unauthenticated_until_paired_cookie_set() {
+        use std::sync::Arc;
+        use hive_auth::WebAuthManager;
+
         let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
         #[cfg(unix)]
         let dir = PathBuf::from(format!("/tmp/ax-pxa-{short}"));
@@ -617,28 +580,70 @@ mod tests {
         let web_sock = dir.join("host.web.sock");
         let sessions_path = dir.join("web_sessions.json");
 
-        let daemon_auth = Arc::new(WebAuthManager::open(Some(sessions_path.clone())));
-        let proxy_auth = Arc::new(WebAuthManager::open(Some(sessions_path)));
+        let daemon_auth = Arc::new(WebAuthManager::open(Some(sessions_path)));
 
-        // Upstream `host.web.sock` has auth_required=false (just like real `anix-agent daemon`!)
+        // Upstream `host.web.sock` simulates daemon enforcing auth whenever proxy stamps
+        // `x-anix-ingress: human` + `x-anix-external-auth-required: 1` (exact single-source
+        // contract verified against full `server::build_router` in `harness_http`).
         let (listener, internal_tok) = bind_internal_web_socket(&web_sock).expect("bind web.sock");
+        let daemon_auth_status = Arc::clone(&daemon_auth);
+        let daemon_auth_host = Arc::clone(&daemon_auth);
         let daemon_auth_start = Arc::clone(&daemon_auth);
         let daemon_auth_poll = Arc::clone(&daemon_auth);
         let tok_ping = internal_tok.clone();
         let upstream = Router::new()
             .route(
-                "/api/host",
-                get(move |headers: HeaderMap| async move {
-                    if let Some(ref expected) = tok_ping {
-                        let got = headers
-                            .get(header::AUTHORIZATION)
+                "/api/auth/status",
+                get(move |headers: HeaderMap| {
+                    let mgr = Arc::clone(&daemon_auth_status);
+                    async move {
+                        let ext_req = headers
+                            .get("x-anix-external-auth-required")
                             .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.strip_prefix("Bearer "));
-                        if got != Some(expected.as_str()) {
+                            == Some("1");
+                        let authed = !ext_req
+                            || headers
+                                .get(header::COOKIE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|c| mgr.verify_cookie_header(c))
+                                .is_some();
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "auth_required": ext_req,
+                            "authenticated": authed,
+                            "pairing_enabled": true,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/host",
+                get(move |headers: HeaderMap| {
+                    let mgr = Arc::clone(&daemon_auth_host);
+                    let expected = tok_ping.clone();
+                    async move {
+                        if let Some(ref exp) = expected {
+                            let got = headers
+                                .get("x-anix-internal-ipc-token")
+                                .and_then(|v| v.to_str().ok());
+                            if got != Some(exp.as_str()) {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                        }
+                        if headers
+                            .get("x-anix-external-auth-required")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("1")
+                            && headers
+                                .get(header::COOKIE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|c| mgr.verify_cookie_header(c))
+                                .is_none()
+                        {
                             return StatusCode::UNAUTHORIZED.into_response();
                         }
+                        (StatusCode::OK, r#"{"ok":true}"#).into_response()
                     }
-                    (StatusCode::OK, r#"{"ok":true}"#).into_response()
                 }),
             )
             .route(
@@ -692,7 +697,6 @@ mod tests {
         let proxy_app = build_proxy_router(ProxyState {
             web_sock: web_sock.clone(),
             auth_required: true,
-            web_auth: proxy_auth,
             dev_ui_dir: None,
             default_pinned_nav: None,
         });
@@ -709,19 +713,15 @@ mod tests {
             out
         }
 
-        // 1. `/api/host` without cookie -> 401; webhook slug path is public-with-secret
-        assert!(is_public_auth_path("/api/workflows/hooks/gh-pr"));
-        assert!(!is_public_auth_path("/api/workflows/hooks/"));
-        assert!(!is_public_auth_path("/api/workflows/hooks/../triggers"));
-        assert!(!is_public_auth_path("/api/workflows/hooks/a/b"));
+        // 1. `/api/host` without cookie -> 401; spoofing `x-anix-verified-caller` is stripped!
         let r1 = http_req(
             proxy_addr,
-            "GET /api/host HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /api/host HTTP/1.1\r\nHost: localhost\r\nX-Anix-Verified-Caller: local:admin\r\nX-Anix-External-Auth-Required: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(r1.starts_with("HTTP/1.1 401"), "got: {r1}");
 
-        // 2. `/api/auth/status` without cookie MUST return authenticated=false (NOT upstream's true!)
+        // 2. `/api/auth/status` without cookie MUST return authenticated=false
         let r2 = http_req(
             proxy_addr,
             "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",

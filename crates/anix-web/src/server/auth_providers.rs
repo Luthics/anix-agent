@@ -389,7 +389,11 @@ pub(super) async fn api_auth_plugin_dispatch(
     out_resp
 }
 
-fn verify_cache_key(plugin_id: &str, headers: &HeaderMap) -> Option<String> {
+fn verify_cache_key(
+    plugin_id: &str,
+    policy: &workbench_core::auth_config::AuthPluginHostPolicy,
+    headers: &HeaderMap,
+) -> Option<String> {
     let mut material = String::new();
     let mut has_any = false;
     for name in [
@@ -411,6 +415,12 @@ fn verify_cache_key(plugin_id: &str, headers: &HeaderMap) -> Option<String> {
     if !has_any {
         return None;
     }
+    material.push_str("td=");
+    material.push_str(policy.trust_domain.as_deref().unwrap_or(""));
+    material.push('\n');
+    material.push_str("roles=");
+    material.push_str(&policy.allowed_roles.join(","));
+    material.push('\n');
     Some(format!("{plugin_id}:{}", sha256_hex(material.as_bytes())))
 }
 
@@ -429,7 +439,7 @@ pub(super) fn lookup_cached_verify_principal(
         if !policy.enabled {
             continue;
         }
-        let Some(key) = verify_cache_key(plugin_id, headers) else {
+        let Some(key) = verify_cache_key(plugin_id, policy, headers) else {
             continue;
         };
         if let Some(entry) = cache.get(&key)
@@ -448,7 +458,7 @@ pub(super) async fn forward_auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if state.local_ipc {
+    if state.local_ipc && !super::authz::is_proxied_human_ingress(&state, req.headers()) {
         return next.run(req).await;
     }
     let cfg = load_host_auth_config_for_state(&state);
@@ -479,7 +489,7 @@ pub(super) async fn forward_auth_middleware(
         let Some(ref verify_path) = auth_spec.verify_path else {
             continue;
         };
-        let Some(cache_key) = verify_cache_key(plugin_id, req.headers()) else {
+        let Some(cache_key) = verify_cache_key(plugin_id, policy, req.headers()) else {
             continue;
         };
         let Ok((port, token)) = state.plugin_services.ensure_running(&plugin) else {

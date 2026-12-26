@@ -42,6 +42,7 @@ use workbench_proto::{
     SubagentEvent,
 };
 
+use super::authz::{require_admin, resolve_principal};
 use super::triggers::{api_unified_webhook, dispatch_trigger_entry};
 use super::wakeup::deliver_local_parent_wakeup;
 use super::{AppState, TokenQuery, check_auth, json_err, verified_audit_caller};
@@ -1171,7 +1172,11 @@ pub(super) async fn api_toggle_workflow_trigger(
     Query(q): Query<TokenQuery>,
     Json(req): Json<ToggleWorkflowTriggerRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "toggle workflow triggers") {
         return resp;
     }
     let (_, is_remote) = verified_audit_caller(&state, &headers);
@@ -1273,7 +1278,11 @@ pub(super) async fn api_put_workflow_trigger(
     Query(q): Query<TokenQuery>,
     Json(req): Json<UpsertWorkflowTriggerRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "configure workflow triggers") {
         return resp;
     }
     let (_, is_remote) = verified_audit_caller(&state, &headers);
@@ -1508,7 +1517,11 @@ pub(super) async fn api_delete_workflow_trigger(
     Path(raw_name): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "remove workflow triggers") {
         return resp;
     }
     let (_, is_remote) = verified_audit_caller(&state, &headers);
@@ -1558,7 +1571,11 @@ pub(super) async fn api_gc_workflow_runs(
     Query(q): Query<TokenQuery>,
     body: Option<Json<GcWorkflowRunsRequest>>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&principal, "run workflow garbage collection") {
         return resp;
     }
     if headers.contains_key("x-anix-agent-caller") {

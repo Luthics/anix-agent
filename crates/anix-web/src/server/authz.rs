@@ -18,18 +18,46 @@ use super::auth_providers::{
 };
 use super::{AppState, json_err, verified_audit_caller};
 
+/// True when a request arriving on `host.web.sock` (`state.local_ipc`) was proxied by
+/// `anix-agent web` (`proxy.rs`) on behalf of an external browser/reverse-proxy, rather than a
+/// direct local CLI/TUI/MCP process on the `0600` Unix socket.
+pub(super) fn is_proxied_human_ingress(state: &AppState, headers: &HeaderMap) -> bool {
+    state.local_ipc
+        && headers
+            .get("x-anix-ingress")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("human"))
+}
+
+/// Effective `auth_required` flag for this request, honoring `anix-agent web`'s bind policy
+/// (`x-anix-external-auth-required: 1`) in split-process `daemon + web` deployments.
+pub(super) fn effective_auth_required(state: &AppState, headers: &HeaderMap) -> bool {
+    state.auth_required
+        || (is_proxied_human_ingress(state, headers)
+            && headers
+                .get("x-anix-external-auth-required")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    let t = v.trim();
+                    t == "1" || t.eq_ignore_ascii_case("true")
+                }))
+}
+
 /// Resolve the authoritative [`Principal`] for an incoming HTTP or WebSocket request.
 ///
 /// Resolution order (fail-closed):
 /// 1. Local IPC (`host.web.sock`): validates `internal_ipc_token` if set; resolves as
-///    `Principal::Node` when `x-anix-verified-caller` was stamped by `anix-hive`, else `LocalOwner`.
+///    `Principal::Node` when `x-anix-verified-caller` was stamped by `anix-hive`. Direct local
+///    CLI/TUI/MCP IPC (without `x-anix-ingress: human`) resolves to `LocalOwner`. Requests proxied
+///    by `anix-agent web` (`x-anix-ingress: human`) fall through to steps 2-6 identically to
+///    single-process mode.
 /// 2. Built-in `signed-proxy` (`X-Anix-Principal` + HMAC `X-Anix-Principal-Sig`): when configured
 ///    and header present, verifies signature & timestamp skew and clamps to host trust ceiling.
 ///    An invalid/tampered signature ALWAYS fails closed with `401`.
 /// 3. Browser `anix_session` `HttpOnly` cookie (either `local-pairing` `LocalOwner` or a
 ///    clamped `Principal::User` minted by an enabled Auth Plugin callback).
 /// 4. Enabled forward-auth plugin `verify_path` result cached by `forward_auth_middleware`.
-/// 5. Zero-friction loopback dev fallback (`!state.auth_required && !cfg.enforces_strict_auth()`)
+/// 5. Zero-friction loopback dev fallback (`!effective_auth_required && !cfg.enforces_strict_auth()`)
 ///    -> `LocalOwner`.
 /// 6. Otherwise `401 Unauthorized` including active `providers` descriptors.
 pub(super) fn resolve_principal(
@@ -44,9 +72,13 @@ pub(super) fn resolve_principal(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.strip_prefix("Bearer "))
                 .is_some_and(|auth| ct_eq(auth.as_bytes(), expected.as_bytes()));
+            let hdr_ok = headers
+                .get("x-anix-internal-ipc-token")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|auth| ct_eq(auth.as_bytes(), expected.as_bytes()));
             let query_ok =
                 query_token.is_some_and(|qt| ct_eq(qt.as_bytes(), expected.as_bytes()));
-            if !bearer_ok && !query_ok {
+            if !bearer_ok && !hdr_ok && !query_ok {
                 return Err((
                     StatusCode::UNAUTHORIZED,
                     [(header::CONTENT_TYPE, "application/json")],
@@ -73,7 +105,9 @@ pub(super) fn resolve_principal(
                 trust_domain: hive_auth::TRUST_DOMAIN_LOCAL.to_owned(),
             });
         }
-        return Ok(Principal::LocalOwner);
+        if !is_proxied_human_ingress(state, headers) {
+            return Ok(Principal::LocalOwner);
+        }
     }
 
     let cfg = load_host_auth_config_for_state(state);
@@ -126,7 +160,7 @@ pub(super) fn resolve_principal(
     }
 
     // 4. Loopback dev fallback when neither `--auth` nor strict external auth is configured.
-    if !state.auth_required && !cfg.enforces_strict_auth() {
+    if !effective_auth_required(state, headers) && !cfg.enforces_strict_auth() {
         return Ok(Principal::LocalOwner);
     }
 
@@ -271,6 +305,46 @@ pub(super) fn can_approve_session(
         }
     }
     principal.is_admin()
+}
+
+/// Resolve a session's ownership source (`"bot:<id>"` or `"principal:<canonical>"`) for
+/// single-source Fog-of-War & approval enforcement across HTTP and WebSocket handlers.
+pub(super) fn resolve_session_source(
+    engine: &crate::engine::WorkbenchEngine,
+    session_id: &str,
+    bot_store: &BotStore,
+) -> Option<String> {
+    if let Some(bot) = bot_store
+        .list()
+        .into_iter()
+        .find(|b| b.session_id.as_deref() == Some(session_id))
+    {
+        return Some(format!("bot:{}", bot.id));
+    }
+    engine
+        .list_sessions_filtered(true)
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .and_then(|s| s.source)
+}
+
+/// Enforce Fog-of-War visibility on a session ID for non-admin principals (`404 Not Found` on deny
+/// so foreign session IDs cannot be probed across users).
+pub(super) fn ensure_session_view(
+    engine: &crate::engine::WorkbenchEngine,
+    principal: &Principal,
+    session_id: &str,
+) -> Result<(), Response> {
+    if principal.is_admin() {
+        return Ok(());
+    }
+    let bot_store = BotStore::open_default();
+    let source = resolve_session_source(engine, session_id, &bot_store);
+    if can_view_session(principal, source.as_deref(), &bot_store) {
+        Ok(())
+    } else {
+        Err(json_err(StatusCode::NOT_FOUND, "session not found"))
+    }
 }
 
 /// Derive authoritative `resolved_by` audit identity (prevents non-owner users from spoofing).
