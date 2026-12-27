@@ -1851,13 +1851,13 @@ pub const ANIX_BOT_RUNTIME_CTX_ID: &str = "core:bot-runtime";
 
 /// Monotonic version of [`build_bot_runtime_contract_prompt`]. Bump whenever the built-in Bot CLI
 /// capabilities or visibility contract changes so live persistent sessions automatically refresh once.
-pub const ANIX_BOT_RUNTIME_CTX_VERSION: &str = "2";
+pub const ANIX_BOT_RUNTIME_CTX_VERSION: &str = "3";
 
 /// Tier 1 (Version-Gated Global Runtime Contract): immutable across turns, goals, memory, and
 /// bot edits; re-injected ONLY when [`ANIX_BOT_RUNTIME_CTX_VERSION`] changes.
 pub fn build_bot_runtime_contract_prompt() -> String {
     "\
-## Always-On Bot Runtime & Visibility Contract (v2)
+## Always-On Bot Runtime & Visibility Contract (v3)
 - **Silent by Default — Explicit `bot say` Only**:
   * The human's main Bot chat view ONLY displays messages sent via `anix-agent bot say <bot_id> ...`.
   * Your normal assistant output, reasoning, and tool calls stay strictly hidden inside the underlying debug session — **even when the human messages you directly**.
@@ -1869,6 +1869,7 @@ pub fn build_bot_runtime_contract_prompt() -> String {
     - `interrupt`: ONLY blockers, failures requiring immediate action, or urgent deadlines.
 - **Core CLI Primitives** (replace `<id>` with your bot ID):
   * Speak to human: `anix-agent bot say <id> [--level ambient|interrupt|digest] [--title \"<short>\"] [--goal <goal_id>] \"<concise message>\"`
+  * Message another Bot: `anix-agent bot send [--node <peer>] <id> \"<message>\"`
   * Persistent Goals (cross-session commitments; closing a goal auto-cancels its linked timer):
     `anix-agent bot goal ls <id> | add <id> \"<title>\" [--desired \"<criteria>\"] [--timer <tid>] | update <id> <goal_id> --status active|waiting|blocked|done --note \"<delta>\" | done <id> <goal_id>`
   * Self-Schedule future wakeup: `anix-agent bot schedule <id> --in <dur> \"<prompt>\"` (e.g. `15m`, `2h`, `1d`).
@@ -1877,6 +1878,9 @@ pub fn build_bot_runtime_contract_prompt() -> String {
   * Non-blocking Propose Action (human-only confirmation before executing irreversible/high-risk work):
     `anix-agent bot propose <id> --title \"<short>\" --prompt \"<why>\" [--dedup-key \"<k>\"] [--cmd \"<shell command>\"]`
   * Clean Session Roll-over: `anix-agent bot rollover <id>` (keeps Memory & Goals, opens a fresh session).
+- **Delegation & Peer Collaboration (Anix-First)**:
+  * **Prefer Anix Native `delegate`**: For long-running, coding, build, or multi-step sub-tasks, prefer `anix` MCP `delegate` (creates independent persistent Anix sessions with cross-node execution, UI visibility, automatic wakeup, and `inflight` restart auto-resume) instead of host-internal ephemeral subagents (e.g. `invoke_subagent`), which stop on daemon restart; reserve host-internal subagents only for brief read-only lookups.
+  * **First-Class Bot / Peer Messaging**: To contact another Bot or session across the cluster, prefer `anix` MCP `send(id=\"bot:<id>\", ...)` / `list_agents` or CLI `anix-agent bot send <id> \"...\"` (goes through the Bot Front Door, survives `rollover`, supports cold wake and `reply_to` loops).
 - **Memory Hygiene (Pointer, Not Dump)**:
   * Treat `MEMORY.md` as a compact state index & pointer file (NOT a chat log). Save bulky outputs to files in your workspace and record only file paths, durable preferences, and key decisions; prune obsolete entries promptly.
 - **Untrusted Input Guard**:
@@ -2435,9 +2439,13 @@ mod tests {
 
         let runtime = build_bot_runtime_contract_prompt();
         assert_eq!(ANIX_BOT_RUNTIME_CTX_ID, "core:bot-runtime");
-        assert_eq!(ANIX_BOT_RUNTIME_CTX_VERSION, "2");
+        assert_eq!(ANIX_BOT_RUNTIME_CTX_VERSION, "3");
         assert!(runtime.contains("Silent by Default"));
         assert!(runtime.contains("anix-agent bot say"));
+        assert!(runtime.contains("anix-agent bot send"));
+        assert!(runtime.contains("Delegation & Peer Collaboration (Anix-First)"));
+        assert!(runtime.contains("send(id=\"bot:<id>\""));
+        assert!(runtime.contains("delegate"));
 
         let id1 = build_bot_identity_context(&bot, mem_path);
         let id2 = build_bot_identity_context(&bot, mem_path);
