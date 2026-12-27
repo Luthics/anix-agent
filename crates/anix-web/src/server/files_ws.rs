@@ -87,7 +87,7 @@ pub(super) async fn ws_handler(
         let p = init.principal;
         ws.on_upgrade(move |socket| handle_ws_events_only(socket, state.engine, compress, p))
     } else {
-        ws.on_upgrade(move |socket| handle_ws_client(socket, state.engine, init))
+        ws.on_upgrade(move |socket| handle_ws_client(socket, state, init))
     }
 }
 
@@ -213,9 +213,10 @@ pub(super) fn serialize_ws_event(ev: &ServerEvent, seq: u64) -> Option<String> {
 
 pub(super) async fn handle_ws_client(
     socket: WebSocket,
-    engine: WorkbenchEngine,
+    state: AppState,
     init: WsInitParams,
 ) {
+    let engine = state.engine.clone();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = engine.subscribe_events();
     let explicit_init_sid = init.session_id.is_some();
@@ -395,6 +396,85 @@ pub(super) async fn handle_ws_client(
                                     Ok(Err(message)) => {
                                         let err_ev = ServerEvent::Error {
                                             session_id: Some(session_id),
+                                            message,
+                                        };
+                                        if let Ok(json) = serde_json::to_string(&err_ev) {
+                                            let _ = ws_tx.send(Message::Text(json.into())).await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let err_ev = ServerEvent::Error {
+                                            session_id: subscribed_session.clone(),
+                                            message: err.to_string(),
+                                        };
+                                        if let Ok(json) = serde_json::to_string(&err_ev) {
+                                            let _ = ws_tx.send(Message::Text(json.into())).await;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientCommand::SendPrompt {
+                                session_id,
+                                worker_id,
+                                text,
+                                media_ids,
+                                local_media,
+                                delivery,
+                                visual_ui,
+                            }) => {
+                                let bot_refs =
+                                    resolve_bot_mention_refs(&state, &principal, &text).await;
+                                let eng_cmd = engine.clone();
+                                let ws_origin = prompt_origin.clone();
+                                let ws_principal = principal.clone();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    if !ws_principal.is_local_owner() && !ws_principal.is_admin() {
+                                        let bot_store =
+                                            workbench_core::bots::BotStore::open_default();
+                                        let src = resolve_session_source(
+                                            &eng_cmd,
+                                            &session_id,
+                                            &bot_store,
+                                        );
+                                        if !can_view_session(
+                                            &ws_principal,
+                                            src.as_deref(),
+                                            &bot_store,
+                                        ) {
+                                            return Err(String::from("session not found"));
+                                        }
+                                    }
+                                    eng_cmd
+                                        .submit_prompt_tracked_with_refs(
+                                            workbench_host::PromptSubmission {
+                                                session_id,
+                                                worker_id,
+                                                text,
+                                                media_ids,
+                                                local_media,
+                                                delivery,
+                                                message_id: None,
+                                                visual_ui,
+                                            },
+                                            ws_origin,
+                                            bot_refs,
+                                            ws_principal.is_admin(),
+                                        )
+                                        .map(|_| None)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(Some(direct_ev))) => {
+                                        if let Some(json) = serialize_ws_event(&direct_ev, engine.current_seq())
+                                            && ws_tx.send(encode_ws_outgoing(json, compress)).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Ok(None)) => {}
+                                    Ok(Err(message)) => {
+                                        let err_ev = ServerEvent::Error {
+                                            session_id: subscribed_session.clone(),
                                             message,
                                         };
                                         if let Ok(json) = serde_json::to_string(&err_ev) {

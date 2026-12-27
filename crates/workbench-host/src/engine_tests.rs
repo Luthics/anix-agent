@@ -1377,3 +1377,108 @@ fn incremental_mention_injects_plugin_and_skill_once_with_per_turn_refs() {
     let _ = std::fs::remove_dir_all(&plug_dir);
     let _ = std::fs::remove_dir_all(&auto_dir);
 }
+
+#[test]
+fn bot_mention_extra_refs_attach_cleanly_without_exposing_in_display() {
+    use workbench_proto::{PromptDelivery, PromptOrigin, TimelineItemKind};
+
+    let tmp = std::env::temp_dir().join(format!("anix-bot-mention-{}", uuid::Uuid::new_v4()));
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    #[cfg(unix)]
+    let fake_anix = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = bin_dir.join("anix");
+        std::fs::write(&p, "#!/bin/sh\nsleep 2\n").unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_anix = {
+        let p = bin_dir.join("anix.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Ask),
+    })
+    .expect("start engine");
+    let created = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            ..Default::default()
+        })
+        .expect("create root session");
+    let sid = created.session_id;
+
+    let bot_ref_json = serde_json::json!({
+        "kind": "bot",
+        "bot_id": "main",
+        "name": "主助手",
+        "host_node": "debian-dev",
+        "session_id": "s-04eef8804b",
+        "how_to_contact": {
+            "mcp_send_id": "debian-dev:s-04eef8804b"
+        }
+    })
+    .to_string();
+
+    engine
+        .submit_prompt_tracked_with_refs(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "让@main 帮我盯一下今天的构建".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+            vec![("main".into(), bot_ref_json)],
+            true,
+        )
+        .expect("submit with remote bot ref");
+
+    let inbox = {
+        let g = engine.lock_inner();
+        g.host.session(&sid).unwrap().main_inbox_dir()
+    };
+    let envelopes = std::fs::read_dir(inbox.join("new"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect::<Vec<_>>();
+    assert_eq!(envelopes.len(), 1);
+    assert!(envelopes[0].contains("<anix-ref id=\"main\">"));
+    assert!(envelopes[0].contains("debian-dev:s-04eef8804b"));
+    assert!(envelopes[0].contains("让@main 帮我盯一下今天的构建"));
+
+    // Display timeline item must remain clean (never leaking raw `<anix-ref>`).
+    let snap = engine
+        .get_session_snapshot_no_focus(&sid, Default::default())
+        .unwrap();
+    assert!(
+        snap.workers.iter().any(|w| {
+            w.queued_prompts
+                .iter()
+                .any(|q| q.text == "让@main 帮我盯一下今天的构建")
+        }) || snap.timeline.items.iter().any(|it| matches!(
+            &it.kind,
+            TimelineItemKind::UserMessage { text, .. }
+                if text == "让@main 帮我盯一下今天的构建"
+        ))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

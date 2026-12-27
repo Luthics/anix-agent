@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use workbench_core::bots::{BotStore, build_bot_wakeup_context_with_goals};
+use workbench_core::bots::{BotExportScope, BotStore, build_bot_wakeup_context_with_goals};
 use workbench_core::peer_store::PeerStore;
 use workbench_core::plugins::{
     InstalledPlugin, build_plugins_catalog_context, discover_plugins, resolve_contained_plugin_path,
@@ -65,6 +65,19 @@ impl WorkbenchEngine {
         &self,
         submission: PromptSubmission,
         origin: PromptOrigin,
+    ) -> Result<PromptSubmitOutcome, String> {
+        self.submit_prompt_tracked_with_refs(submission, origin, Vec::new(), true)
+    }
+
+    /// Submit a prompt with optional pre-resolved `<anix-ref>` attachments (e.g. remote Hive
+    /// `@bot:<node>/<id>` metadata fetched asynchronously by `anix-web`) and an explicit
+    /// Fog-of-War flag controlling whether local `private` bots may be expanded from `@bot:<id>`.
+    pub fn submit_prompt_tracked_with_refs(
+        &self,
+        submission: PromptSubmission,
+        origin: PromptOrigin,
+        extra_context_refs: Vec<(String, String)>,
+        allow_private_bot_refs: bool,
     ) -> Result<PromptSubmitOutcome, String> {
         let PromptSubmission {
             session_id,
@@ -400,14 +413,16 @@ impl WorkbenchEngine {
                 meta_ctx_dirty |= auto_dirty;
             }
 
-            // 3. On-demand incremental `@mention` injection for POSIX Plugins & Skills
+            // 3. On-demand incremental `@mention` injection for POSIX Plugins, Skills & Always-On Bots
             //    (0 token cost when unused; works identically for humans and delegated subagents).
-            if !mentions.is_empty() {
+            if !mentions.is_empty() || !extra_context_refs.is_empty() {
                 let (mention_blocks, changed) = resolve_mention_context_blocks(
                     &mentions,
                     &discovered_plugins,
                     &store_dir,
                     &custom_entries_for_mentions,
+                    &extra_context_refs,
+                    allow_private_bot_refs,
                     &mut sess.meta.injected_contexts,
                 );
                 ctx_blocks.extend(mention_blocks);
@@ -635,14 +650,31 @@ fn resolve_mention_context_blocks(
     plugins: &[InstalledPlugin],
     store_dir: &Path,
     custom_entries: &[CustomSlashEntry],
+    extra_context_refs: &[(String, String)],
+    allow_private_bot_refs: bool,
     injected: &mut BTreeMap<String, String>,
 ) -> (Vec<String>, bool) {
     let mut blocks: Vec<String> = Vec::new();
     let mut dirty = false;
     let store = PeerStore::open(store_dir.to_path_buf());
+    let mut pre_resolved: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (ref_id, body) in extra_context_refs {
+        let key = ref_id.trim();
+        if key.is_empty() {
+            continue;
+        }
+        pre_resolved.insert(key.to_ascii_lowercase());
+        if !body.trim().is_empty() {
+            blocks.push(format_context_ref(key, body));
+        }
+    }
 
     for raw_tok in mentions {
         let lower = raw_tok.to_ascii_lowercase();
+        if pre_resolved.contains(&lower) {
+            continue;
+        }
 
         // A. POSIX plugin mention: `@<prefix>` or `@<prefix>:<subkey>`
         let mut matched_plugin = false;
@@ -737,7 +769,97 @@ fn resolve_mention_context_blocks(
             continue;
         }
 
-        // B. Installed Skill mention: `@skill:<name>` or exact `@<skill-name>`
+        // B. Always-On Bot mention: bare `@<id>`, explicit `@bot:<id>`, or `@bot:<node_id>/<id>`
+        let explicit_bot = lower.starts_with("bot:");
+        let bot_spec_opt = if explicit_bot {
+            raw_tok
+                .get(4..)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else if !raw_tok.contains(':')
+            && !raw_tok.contains('/')
+            && workbench_core::bots::validate_bot_id(raw_tok).is_ok()
+        {
+            Some(raw_tok.as_str())
+        } else {
+            None
+        };
+        if let Some(spec_raw) = bot_spec_opt {
+            let (remote_node, bot_id) = match spec_raw.split_once('/') {
+                Some((node, bid))
+                    if !node.trim().is_empty()
+                        && !bid.trim().is_empty()
+                        && !node.trim().eq_ignore_ascii_case("local") =>
+                {
+                    (Some(node.trim()), bid.trim())
+                }
+                Some((_, bid)) => (None, bid.trim()),
+                None => (None, spec_raw),
+            };
+            if let Some(node_id) = remote_node {
+                let payload = serde_json::json!({
+                    "kind": "bot",
+                    "bot_id": bot_id,
+                    "host_node": node_id,
+                    "reachable": false,
+                    "how_to_contact": {
+                        "wake_cli": format!("anix-agent hive exec {node_id} -- anix-agent bot wake {bot_id} \"<prompt>\""),
+                        "note": "Remote bot metadata was not fetched live; wake via Hive CLI or contact its session via `anix` MCP `send(id=\"<node>:<session_id>\", ...)` once known.",
+                    },
+                });
+                if let Ok(json_str) = serde_json::to_string_pretty(&payload) {
+                    blocks.push(format_context_ref(raw_tok, &json_str));
+                }
+                continue;
+            }
+            let bot_store = BotStore::open_default();
+            if let Ok(bot) = bot_store.load(bot_id) {
+                if allow_private_bot_refs || bot.export != BotExportScope::Private {
+                    let open_goals: Vec<serde_json::Value> = bot_store
+                        .list_goals(&bot.id, true)
+                        .into_iter()
+                        .take(8)
+                        .map(|g| {
+                            serde_json::json!({
+                                "id": g.id,
+                                "title": g.title,
+                                "status": g.status.as_str(),
+                            })
+                        })
+                        .collect();
+                    let payload = serde_json::json!({
+                        "kind": "bot",
+                        "bot_id": bot.id,
+                        "name": bot.name,
+                        "description": bot.description,
+                        "host_node": "local",
+                        "enabled": bot.enabled,
+                        "acp_profile": bot.binding.acp_profile,
+                        "session_id": bot.session_id,
+                        "open_goals": open_goals,
+                        "how_to_contact": {
+                            "mcp_send_id": bot.session_id,
+                            "wake_cli": format!("anix-agent bot wake {} \"<prompt>\"", bot.id),
+                            "note": if bot.session_id.is_some() {
+                                "To collaborate with this Bot, call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for a one-way handoff), or run `wake_cli`."
+                            } else {
+                                "This Bot's session is cold; run `wake_cli` to wake and message it."
+                            },
+                        },
+                    });
+                    if let Ok(json_str) = serde_json::to_string_pretty(&payload) {
+                        blocks.push(format_context_ref(raw_tok, &json_str));
+                    }
+                }
+                continue;
+            }
+            if explicit_bot {
+                continue;
+            }
+            // Bare token didn't match a local bot; fall through to Skill lookup below.
+        }
+
+        // C. Installed Skill mention: `@skill:<name>` or exact `@<skill-name>`
         let skill_needle = lower.strip_prefix("skill:").unwrap_or(lower.as_str());
         if skill_needle.is_empty() || skill_needle.contains('/') {
             continue;

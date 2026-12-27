@@ -13,6 +13,7 @@ import {
   sanitizeSidebarPinnedNavIds,
 } from '../src/lib/sidebarNav';
 import { makeRecentDockId, pinnableNavIdForRecent } from '../src/lib/recentDock';
+import { buildClusterBotMentionCandidates, detectAtMention } from '../src/lib/slash';
 import type { BotListItemDto, BotRuntimeState } from '../src/types';
 
 function mkEntry(
@@ -148,5 +149,56 @@ describe('Cluster-wide Bot aggregation helpers', () => {
         updatedAt: 1,
       }),
     ).toBe('bot:cdn-01:helper');
+  });
+
+  test('human-first @bot mention autocomplete uses bare @id when unique and @node/id only on collision', () => {
+    // Chinese text without space triggers @mention; email handles do not.
+    expect(detectAtMention('问一下@主助手', '问一下@主助手'.length)).toEqual({
+      start: 3,
+      end: 7,
+      query: '主助手',
+    });
+    expect(detectAtMention('user@example.com', 'user@example.com'.length)).toBeNull();
+
+    const bots = [
+      {
+        key: 'debian-dev::main',
+        hostNodeId: 'debian-dev',
+        id: 'main',
+        name: '主助手',
+        description: '云端常驻个人主 Agent',
+      },
+      {
+        key: 'debian-dev::ops',
+        hostNodeId: 'debian-dev',
+        id: 'ops',
+        name: 'Debian 运维',
+        description: '',
+      },
+      {
+        key: 'vm-0-2-centos::ops',
+        hostNodeId: 'vm-0-2-centos',
+        id: 'ops',
+        name: 'CentOS 运维',
+        description: '',
+      },
+    ];
+
+    // Unique bot ID across cluster inserts clean `@main `, matched by Chinese display name too.
+    const mainHits = buildClusterBotMentionCandidates(bots, '主', 'luthics-yii', null);
+    expect(mainHits).toHaveLength(1);
+    expect(mainHits[0].label).toBe('@main');
+    expect(mainHits[0].insertValue).toBe('@main ');
+    expect(mainHits[0].badge).toBe('Bot · debian-dev');
+    expect(mainHits[0].mentionKind).toBe('bot');
+
+    // Colliding bot IDs across two nodes automatically disambiguate with `@node/id `.
+    const opsHits = buildClusterBotMentionCandidates(bots, 'ops', 'luthics-yii', null);
+    expect(opsHits.map((c) => c.insertValue)).toEqual(['@debian-dev/ops ', '@vm-0-2-centos/ops ']);
+
+    // Inside `debian-dev::main`'s own chat, excludes self so Bot-to-Bot `@` highlights peers.
+    const peerHits = buildClusterBotMentionCandidates(bots, '', 'luthics-yii', 'debian-dev::main');
+    expect(peerHits.map((c) => c.id)).not.toContain('mention:bot:debian-dev::main');
+    expect(peerHits).toHaveLength(2);
   });
 });

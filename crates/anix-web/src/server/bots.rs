@@ -2230,3 +2230,394 @@ pub(super) async fn api_promote_session_to_bot(
     )
         .into_response()
 }
+
+struct RemoteBotIndexCache {
+    fetched_at: std::time::Instant,
+    /// Lowercased `bot_id` -> sorted list of remote Hive peer node IDs hosting that bot.
+    by_bot_id: std::collections::HashMap<String, Vec<String>>,
+}
+
+fn remote_bot_index_cache() -> &'static StdMutex<Option<RemoteBotIndexCache>> {
+    static CACHE: OnceLock<StdMutex<Option<RemoteBotIndexCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(None))
+}
+
+async fn lookup_remote_bot_hosts(
+    hive: &super::HiveWebState,
+    peers: &[String],
+    bot_id: &str,
+) -> Vec<String> {
+    const CACHE_TTL: Duration = Duration::from_secs(15);
+    let key = bot_id.to_ascii_lowercase();
+    if let Ok(guard) = remote_bot_index_cache().lock()
+        && let Some(ref cached) = *guard
+        && cached.fetched_at.elapsed() < CACHE_TTL
+    {
+        return cached.by_bot_id.get(&key).cloned().unwrap_or_default();
+    }
+
+    let mut js: tokio::task::JoinSet<(String, Vec<String>)> = tokio::task::JoinSet::new();
+    for peer in peers.iter().cloned() {
+        let hive_c = hive.clone();
+        js.spawn(async move {
+            let mut ids = Vec::new();
+            if let Ok((status, _, body)) = super::call_remote_node_http(
+                &hive_c,
+                &peer,
+                "GET",
+                "api/bots",
+                &HeaderMap::new(),
+                b"",
+                true,
+                Duration::from_millis(2500),
+                512 * 1024,
+            )
+            .await
+                && status.is_success()
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
+                && let Some(arr) = val.get("bots").and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(id) = item.pointer("/bot/id").and_then(|v| v.as_str()) {
+                        ids.push(id.to_ascii_lowercase());
+                    }
+                }
+            }
+            (peer, ids)
+        });
+    }
+
+    let mut by_bot_id: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    while let Some(res) = js.join_next().await {
+        if let Ok((peer, ids)) = res {
+            for id in ids {
+                let entry = by_bot_id.entry(id).or_default();
+                if !entry.contains(&peer) {
+                    entry.push(peer.clone());
+                }
+            }
+        }
+    }
+    for nodes in by_bot_id.values_mut() {
+        nodes.sort();
+    }
+    let found = by_bot_id.get(&key).cloned().unwrap_or_default();
+    if let Ok(mut guard) = remote_bot_index_cache().lock() {
+        *guard = Some(RemoteBotIndexCache {
+            fetched_at: std::time::Instant::now(),
+            by_bot_id,
+        });
+    }
+    found
+}
+
+fn format_local_bot_mention_ref(
+    bot: &BotSpec,
+    store: &BotStore,
+    host_label: &str,
+) -> Option<String> {
+    let open_goals: Vec<serde_json::Value> = store
+        .list_goals(&bot.id, true)
+        .into_iter()
+        .take(8)
+        .map(|g| {
+            serde_json::json!({
+                "id": g.id,
+                "title": g.title,
+                "status": g.status.as_str(),
+            })
+        })
+        .collect();
+    let sid = bot
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let payload = serde_json::json!({
+        "kind": "bot",
+        "bot_id": bot.id,
+        "name": bot.name,
+        "description": bot.description,
+        "host_node": host_label,
+        "enabled": bot.enabled,
+        "acp_profile": bot.binding.acp_profile,
+        "session_id": sid,
+        "open_goals": open_goals,
+        "how_to_contact": {
+            "mcp_send_id": sid,
+            "wake_cli": format!("anix-agent bot wake {} \"<prompt>\"", bot.id),
+            "note": if sid.is_some() {
+                "Local Bot on this host. Call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for one-way handoff), or run `wake_cli`."
+            } else {
+                "Local Bot session is cold; run `wake_cli` to wake and message it."
+            },
+        },
+    });
+    serde_json::to_string_pretty(&payload).ok()
+}
+
+async fn fetch_remote_bot_mention_ref(
+    hive: &super::HiveWebState,
+    node_id: &str,
+    bot_id: &str,
+) -> Option<String> {
+    let path = format!("api/bots/{bot_id}");
+    let (status, _, body) = super::call_remote_node_http(
+        hive,
+        node_id,
+        "GET",
+        &path,
+        &HeaderMap::new(),
+        b"",
+        true,
+        Duration::from_secs(3),
+        512 * 1024,
+    )
+    .await
+    .ok()?;
+    if !status.is_success() {
+        return None;
+    }
+    let detail = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
+    let bot_obj = detail.get("bot")?;
+    let sid = bot_obj
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let mcp_send_id = sid.map(|s| format!("{node_id}:{s}"));
+    let open_goals: Vec<serde_json::Value> = detail
+        .get("goals")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|g| {
+                    matches!(
+                        g.get("status").and_then(|s| s.as_str()),
+                        Some("active" | "waiting" | "blocked")
+                    )
+                })
+                .take(8)
+                .map(|g| {
+                    serde_json::json!({
+                        "id": g.get("id"),
+                        "title": g.get("title"),
+                        "status": g.get("status"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "kind": "bot",
+        "bot_id": bot_obj.get("id").and_then(|v| v.as_str()).unwrap_or(bot_id),
+        "name": bot_obj.get("name").and_then(|v| v.as_str()).unwrap_or(bot_id),
+        "description": bot_obj.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+        "host_node": node_id,
+        "state": detail.get("state").and_then(|v| v.as_str()).unwrap_or("unknown"),
+        "enabled": bot_obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+        "acp_profile": bot_obj.pointer("/binding/acp_profile"),
+        "session_id": sid,
+        "open_goals": open_goals,
+        "how_to_contact": {
+            "mcp_send_id": mcp_send_id,
+            "wake_cli": format!("anix-agent hive exec {node_id} -- anix-agent bot wake {bot_id} \"<prompt>\""),
+            "note": if mcp_send_id.is_some() {
+                "Remote Bot on Hive peer. Prefer `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for one-way handoff); use `wake_cli` if you need a fresh wakeup event."
+            } else {
+                "Remote Bot session is cold; run `wake_cli` to wake and message it."
+            },
+        },
+    });
+    serde_json::to_string_pretty(&payload).ok()
+}
+
+/// Resolve human-first `@<bot_id>`, disambiguated `@<node>/<bot_id>`, and explicit `@bot:<id>` /
+/// `@bot:<node>/<id>` mentions into compact `<anix-ref>` payloads for prompt injection.
+///
+/// Fast-path returns empty immediately when `text` has no `@` mentions.
+/// Security invariants:
+/// - Local bots enforce `can_view_bot(principal, &bot)` (Fog-of-War).
+/// - Remote Hive bots are only resolved over Hive when `principal.is_admin()`.
+/// - Installed plugin prefixes (`@board`, `@tree`, ...) take precedence over bare `@<id>` unless
+///   explicitly qualified with `@bot:`.
+/// - Never includes raw `MEMORY.md` or private instructions — only identity, open goals summary,
+///   and routing coordinates (`mcp_send_id` / `wake_cli`).
+pub(super) async fn resolve_bot_mention_refs(
+    state: &AppState,
+    principal: &hive_auth::Principal,
+    text: &str,
+) -> Vec<(String, String)> {
+    const MAX_BOT_MENTIONS_PER_TURN: usize = 6;
+    if !text.contains('@') {
+        return Vec::new();
+    }
+    let mentions = workbench_proto::extract_at_mentions(text);
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+
+    let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
+    let online_peers: Vec<String> = state
+        .hive
+        .as_ref()
+        .filter(|_| principal.is_admin())
+        .map(super::cluster_events::discover_online_remote_workbench_peers)
+        .unwrap_or_default();
+
+    let plugin_prefixes: std::collections::HashSet<String> =
+        workbench_core::plugins::discover_plugins(&state.engine.plugins_dir())
+            .into_iter()
+            .filter_map(|p| p.manifest.mention.map(|m| m.prefix.to_ascii_lowercase()))
+            .collect();
+
+    let store = BotStore::open_default();
+    let host_label = local_node_id.as_deref().unwrap_or("local");
+
+    enum BotTarget {
+        Local { raw_tok: String, bot_id: String },
+        Remote { raw_tok: String, node_id: String, bot_id: String },
+        BareRemote { raw_tok: String, bot_id: String },
+    }
+
+    let mut targets: Vec<BotTarget> = Vec::new();
+    for raw_tok in mentions {
+        if targets.len() >= MAX_BOT_MENTIONS_PER_TURN {
+            break;
+        }
+        let lower = raw_tok.to_ascii_lowercase();
+        let explicit_bot = lower.starts_with("bot:");
+        if !explicit_bot {
+            if lower.starts_with("skill:") {
+                continue;
+            }
+            if let Some((prefix, _)) = lower.split_once(':') {
+                if plugin_prefixes.contains(prefix) {
+                    continue;
+                }
+                continue;
+            }
+            if plugin_prefixes.contains(&lower) {
+                continue;
+            }
+        }
+
+        let spec_raw = if explicit_bot {
+            raw_tok[4..].trim().to_owned()
+        } else {
+            raw_tok.clone()
+        };
+        if spec_raw.is_empty() {
+            continue;
+        }
+
+        if let Some((node, bid)) = spec_raw.split_once('/') {
+            let n = node.trim();
+            let b = bid.trim();
+            if b.is_empty() || validate_bot_id(b).is_err() {
+                continue;
+            }
+            let is_local = n.is_empty()
+                || n.eq_ignore_ascii_case("local")
+                || local_node_id
+                    .as_deref()
+                    .is_some_and(|ln| ln.eq_ignore_ascii_case(n));
+            if is_local {
+                targets.push(BotTarget::Local {
+                    raw_tok,
+                    bot_id: b.to_owned(),
+                });
+            } else if explicit_bot
+                || online_peers.iter().any(|p| p.eq_ignore_ascii_case(n))
+            {
+                let canon_node = online_peers
+                    .iter()
+                    .find(|p| p.eq_ignore_ascii_case(n))
+                    .cloned()
+                    .unwrap_or_else(|| n.to_owned());
+                targets.push(BotTarget::Remote {
+                    raw_tok,
+                    node_id: canon_node,
+                    bot_id: b.to_owned(),
+                });
+            }
+        } else if validate_bot_id(&spec_raw).is_ok() {
+            if store.spec_path(&spec_raw).is_file() {
+                targets.push(BotTarget::Local {
+                    raw_tok,
+                    bot_id: spec_raw,
+                });
+            } else if !online_peers.is_empty() {
+                targets.push(BotTarget::BareRemote {
+                    raw_tok,
+                    bot_id: spec_raw,
+                });
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ordered: Vec<Option<(String, String)>> = vec![None; targets.len()];
+    let mut remote_tasks: tokio::task::JoinSet<(usize, String, Option<String>)> =
+        tokio::task::JoinSet::new();
+
+    for (idx, target) in targets.into_iter().enumerate() {
+        match target {
+            BotTarget::Local { raw_tok, bot_id } => {
+                if let Ok(bot) = store.load(&bot_id) {
+                    if can_view_bot(principal, &bot) {
+                        if let Some(body) = format_local_bot_mention_ref(&bot, &store, host_label) {
+                            ordered[idx] = Some((raw_tok, body));
+                        }
+                    } else {
+                        ordered[idx] = Some((raw_tok, String::new()));
+                    }
+                }
+            }
+            BotTarget::Remote {
+                raw_tok,
+                node_id,
+                bot_id,
+            } => {
+                if !principal.is_admin() {
+                    ordered[idx] = Some((raw_tok, String::new()));
+                    continue;
+                }
+                let Some(hive) = state.hive.clone() else {
+                    ordered[idx] = Some((raw_tok, String::new()));
+                    continue;
+                };
+                remote_tasks.spawn(async move {
+                    let body = fetch_remote_bot_mention_ref(&hive, &node_id, &bot_id).await;
+                    (idx, raw_tok, body)
+                });
+            }
+            BotTarget::BareRemote { raw_tok, bot_id } => {
+                let Some(hive) = state.hive.clone() else {
+                    continue;
+                };
+                let peers = online_peers.clone();
+                remote_tasks.spawn(async move {
+                    let hosts = lookup_remote_bot_hosts(&hive, &peers, &bot_id).await;
+                    if hosts.is_empty() {
+                        return (idx, raw_tok, None);
+                    }
+                    let chosen = &hosts[0];
+                    let body = fetch_remote_bot_mention_ref(&hive, chosen, &bot_id).await;
+                    (idx, raw_tok, body)
+                });
+            }
+        }
+    }
+
+    while let Some(joined) = remote_tasks.join_next().await {
+        if let Ok((idx, raw_tok, Some(body))) = joined {
+            ordered[idx] = Some((raw_tok, body));
+        }
+    }
+
+    ordered.into_iter().flatten().collect()
+}

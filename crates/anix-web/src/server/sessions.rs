@@ -1008,6 +1008,8 @@ pub(super) async fn api_send_session_message(
         .into_response();
     }
 
+    let bot_refs = resolve_bot_mention_refs(&state, &principal, &clean_text).await;
+    let allow_private_bot_refs = principal.is_admin();
     let submission = workbench_host::PromptSubmission {
         session_id: id,
         worker_id: req.worker_id,
@@ -1020,7 +1022,12 @@ pub(super) async fn api_send_session_message(
     };
     let origin_for_submit = prompt_origin.clone();
     match tokio::task::spawn_blocking(move || {
-        engine.submit_prompt_tracked(submission, origin_for_submit)
+        engine.submit_prompt_tracked_with_refs(
+            submission,
+            origin_for_submit,
+            bot_refs,
+            allow_private_bot_refs,
+        )
     })
     .await
     {

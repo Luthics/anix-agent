@@ -943,16 +943,18 @@ pub(super) async fn serve_plugin_asset(
     serve_plugin_asset_inner(state, headers, q.token.as_deref(), id, Some(asset)).await
 }
 
-/// `GET /api/mentions?q=<query>` — unified `@mention` autocomplete across installed POSIX plugins
-/// (their declared `@prefix` & PeerStore records) and installed Skills (`@skill:<name>`).
+/// `GET /api/mentions?q=<query>` — unified `@mention` autocomplete across Always-On Bots
+/// (`@bot:<id>`), installed POSIX plugins (their declared `@prefix` & PeerStore records),
+/// and installed Skills (`@skill:<name>`).
 pub(super) async fn api_list_mentions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<MentionsQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let query = q.q.unwrap_or_default().trim().to_ascii_lowercase();
     let plugins_dir = state.engine.plugins_dir();
     let store_dir = state.engine.peer_store_dir();
@@ -962,6 +964,48 @@ pub(super) async fn api_list_mentions(
         let mut items: Vec<serde_json::Value> = Vec::new();
         let plugins = discover_plugins(&plugins_dir);
         let store = PeerStore::open(store_dir);
+
+        // 0. Always-On Bots (`@bot:<id>`), filtered by Fog-of-War (`can_view_bot`).
+        let bot_store = workbench_core::bots::BotStore::open_default();
+        let bot_sub_q = query.strip_prefix("bot:").unwrap_or(query.as_str()).trim();
+        let explicit_bot = query.starts_with("bot:");
+        let mut bot_hits = 0usize;
+        for bot in bot_store.list() {
+            if !can_view_bot(&principal, &bot) {
+                continue;
+            }
+            let tags_joined = bot.tags.join(" ");
+            let hay = format!(
+                "bot:{} {} {} {} {}",
+                bot.id, bot.id, bot.name, bot.description, tags_joined
+            )
+            .to_ascii_lowercase();
+            let matched = if explicit_bot {
+                bot_sub_q.is_empty() || hay.contains(bot_sub_q)
+            } else {
+                query.is_empty() || hay.contains(&query)
+            };
+            if !matched {
+                continue;
+            }
+            let desc = if bot.description.trim().is_empty() {
+                bot.name.clone()
+            } else {
+                format!("{} · {}", bot.name, bot.description.trim())
+            };
+            items.push(serde_json::json!({
+                "id": format!("bot:{}", bot.id),
+                "kind": "bot",
+                "label": format!("@{}", bot.id),
+                "insert_value": format!("@{} ", bot.id),
+                "description": desc,
+                "badge": "Bot",
+            }));
+            bot_hits += 1;
+            if bot_hits >= 12 {
+                break;
+            }
+        }
 
         // 1. POSIX plugins declaring `mention` (root `@<prefix>` + matching PeerStore records).
         for p in &plugins {

@@ -1362,7 +1362,7 @@ export interface PluginsListResponseDto {
 
 export interface MentionCandidateDto {
   id: string;
-  kind: 'plugin' | 'plugin_record' | 'skill';
+  kind: 'bot' | 'plugin' | 'plugin_record' | 'skill';
   label: string;
   insert_value: string;
   description: string;

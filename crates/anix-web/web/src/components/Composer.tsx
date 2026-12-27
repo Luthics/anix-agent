@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -37,11 +38,13 @@ import {
   reconcilePlanDrawer,
 } from '../lib/planDrawer';
 import {
+  buildClusterBotMentionCandidates,
   computeSlashCandidates,
   detectAtMention,
   type MentionSpan,
   type PaletteCandidate,
 } from '../lib/slash';
+import { botEntryKey, type ClusterBotEntry } from '../hooks/useClusterBots';
 import { isLightNode } from '../lib/lightNode';
 import {
   makeDraftKey,
@@ -70,6 +73,9 @@ interface ComposerProps {
   snapshot: SessionSnapshot | null;
   fallbackModel?: string | null;
   activeNodeId: string | null;
+  localNodeId?: string | null;
+  clusterBots?: ClusterBotEntry[];
+  currentBotKey?: string | null;
   gateways: GlobalMeshNode[];
   recentDirs: string[];
   onSelectNode: (nodeId: string | null) => void;
@@ -169,6 +175,9 @@ export function Composer({
   snapshot,
   fallbackModel,
   activeNodeId,
+  localNodeId,
+  clusterBots,
+  currentBotKey,
   gateways,
   recentDirs,
   onSelectNode,
@@ -663,15 +672,33 @@ export function Composer({
     if (paletteDismissed) return { paletteMode: null, paletteCandidates: [] };
 
     if (activeMention) {
-      const mentionItems: PaletteCandidate[] = atMentions.map((m) => ({
-        id: `mention:${m.id}`,
-        label: m.label,
-        description: m.description,
-        badge: m.badge,
-        insertValue: m.insert_value,
-        executeOnEnter: false,
-        kind: 'mention',
-      }));
+      const botItems = buildClusterBotMentionCandidates(
+        (clusterBots ?? []).map((entry) => ({
+          key: botEntryKey(entry.hostNodeId, entry.item.bot.id),
+          hostNodeId: entry.hostNodeId,
+          id: entry.item.bot.id,
+          name: entry.item.bot.name,
+          description: entry.item.bot.description ?? '',
+          tags: entry.item.bot.tags,
+          enabled: entry.item.bot.enabled,
+        })),
+        activeMention.query,
+        localNodeId,
+        currentBotKey,
+      );
+      const seenInserts = new Set(botItems.map((it) => it.insertValue.trim().toLowerCase()));
+      const mentionItems: PaletteCandidate[] = atMentions
+        .filter((m) => !seenInserts.has(m.insert_value.trim().toLowerCase()))
+        .map((m) => ({
+          id: `mention:${m.id}`,
+          label: m.label,
+          description: m.description,
+          badge: m.badge,
+          insertValue: m.insert_value,
+          executeOnEnter: false,
+          kind: 'mention',
+          mentionKind: m.kind === 'bot' ? 'bot' : m.kind === 'skill' ? 'skill' : 'plugin',
+        }));
       const fileItems: PaletteCandidate[] = atFiles.map((filePath) => {
         const slashIdx = filePath.lastIndexOf('/');
         const base = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
@@ -685,7 +712,7 @@ export function Composer({
           kind: 'file',
         };
       });
-      const items = [...mentionItems, ...fileItems].slice(0, 28);
+      const items = [...botItems, ...mentionItems, ...fileItems].slice(0, 28);
       return { paletteMode: items.length > 0 ? 'file' : null, paletteCandidates: items };
     }
 
@@ -703,6 +730,9 @@ export function Composer({
   }, [
     paletteDismissed,
     activeMention,
+    clusterBots,
+    localNodeId,
+    currentBotKey,
     atMentions,
     atFiles,
     text,
@@ -1544,7 +1574,17 @@ export function Composer({
                       applyCandidate(cand, true);
                     }}
                   >
-                    {cand.kind === 'mention' ? (
+                    {cand.kind === 'mention' && cand.mentionKind === 'bot' ? (
+                      <Bot
+                        size={13.5}
+                        style={{
+                          flexShrink: 0,
+                          color: selected
+                            ? 'var(--anix-alias-state-business-primary)'
+                            : 'var(--anix-alias-label-tertiary)',
+                        }}
+                      />
+                    ) : cand.kind === 'mention' ? (
                       <Puzzle
                         size={13.5}
                         style={{

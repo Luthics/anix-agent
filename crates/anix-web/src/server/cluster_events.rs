@@ -397,7 +397,7 @@ fn is_remote_workbench_peer(peer: &anix_hive::TopologyPeerView, local_node_id: &
     !anix_hive::is_light_iot_peer(&peer.id, &peer.capabilities, &peer.labels)
 }
 
-fn discover_online_remote_workbench_peers(hive: &HiveWebState) -> Vec<String> {
+pub(super) fn discover_online_remote_workbench_peers(hive: &HiveWebState) -> Vec<String> {
     let topo = hive.mesh_shared.topology_snapshot();
     let local_id = &topo.node_id;
     let mut ids: Vec<String> = topo

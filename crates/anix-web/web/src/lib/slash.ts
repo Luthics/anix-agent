@@ -146,6 +146,7 @@ export interface PaletteCandidate {
   insertValue: string;
   executeOnEnter: boolean;
   kind: 'slash' | 'arg' | 'file' | 'mention';
+  mentionKind?: 'bot' | 'plugin' | 'skill';
 }
 
 export interface MentionSpan {
@@ -154,15 +155,89 @@ export interface MentionSpan {
   query: string;
 }
 
-/** Detect an active `@partial` token ending at `cursor` (index 0 or after whitespace). */
+/**
+ * Detect an active `@partial` token ending at `cursor` (index 0, after whitespace, or after
+ * punctuation / CJK text — rejecting ASCII email/handle chars like `foo@bar.com` to match
+ * Rust `extract_at_mentions`).
+ */
 export function detectAtMention(text: string, cursor: number): MentionSpan | null {
   const before = text.slice(0, cursor);
   const atIdx = before.lastIndexOf('@');
   if (atIdx < 0) return null;
-  if (atIdx > 0 && !/\s/.test(before[atIdx - 1])) return null;
+  if (atIdx > 0 && /[A-Za-z0-9_.+-]/.test(before[atIdx - 1])) return null;
   const query = before.slice(atIdx + 1);
   if (/\s/.test(query)) return null;
   return { start: atIdx, end: cursor, query };
+}
+
+export interface ClusterBotMentionInput {
+  key: string;
+  hostNodeId: string | null;
+  id: string;
+  name: string;
+  description: string;
+  tags?: string[];
+  enabled?: boolean;
+}
+
+/**
+ * Build human-first `@<id>` mention autocomplete items across all online cluster Bots.
+ *
+ * - When a Bot ID is unique across the cluster (99% of cases), inserts clean `@<id> ` (no robotic
+ *   `bot:` or host prefix), while showing the host node as a subtle badge (`Bot · debian-dev`).
+ * - Only when two different nodes share the exact same Bot ID does it auto-disambiguate with
+ *   `@<hostNode>/<id> `.
+ */
+export function buildClusterBotMentionCandidates(
+  bots: readonly ClusterBotMentionInput[],
+  query: string,
+  localNodeId?: string | null,
+  currentBotKey?: string | null,
+): PaletteCandidate[] {
+  if (!bots.length) return [];
+  const rawQ = query.trim().toLowerCase();
+  const explicitBot = rawQ.startsWith('bot:');
+  const subQ = explicitBot ? rawQ.slice(4).trim() : rawQ;
+
+  const idCounts = new Map<string, number>();
+  for (const b of bots) {
+    const k = b.id.toLowerCase();
+    idCounts.set(k, (idCounts.get(k) ?? 0) + 1);
+  }
+
+  const out: PaletteCandidate[] = [];
+  for (const b of bots) {
+    if (currentBotKey && b.key === currentBotKey) continue;
+    const isDuplicate = (idCounts.get(b.id.toLowerCase()) ?? 0) > 1;
+    const effectiveNode = b.hostNodeId ?? localNodeId ?? null;
+    const token = isDuplicate && effectiveNode ? `${effectiveNode}/${b.id}` : b.id;
+    const hay = [
+      b.id,
+      b.name,
+      b.description,
+      b.hostNodeId ?? localNodeId ?? 'local',
+      `bot:${b.id}`,
+      effectiveNode ? `${effectiveNode}/${b.id}` : '',
+      ...(b.tags ?? []),
+    ]
+      .join(' ')
+      .toLowerCase();
+    if (subQ && !hay.includes(subQ)) continue;
+
+    const desc = b.description.trim() ? `${b.name} · ${b.description.trim()}` : b.name;
+    out.push({
+      id: `mention:bot:${b.key}`,
+      label: `@${token}`,
+      description: desc,
+      badge: b.hostNodeId ? `Bot · ${b.hostNodeId}` : 'Bot',
+      insertValue: `@${token} `,
+      executeOnEnter: false,
+      kind: 'mention',
+      mentionKind: 'bot',
+    });
+    if (out.length >= 12) break;
+  }
+  return out;
 }
 
 /** Compute live `/` slash command & sub-argument candidates matching `text` (when single-line starting with `/`). */

@@ -50,7 +50,7 @@ import {
   type NotificationRecordDto,
 } from './api';
 import { useAttentionTracker } from './hooks/useAttentionTracker';
-import { botEntryMatches, useClusterBots } from './hooks/useClusterBots';
+import { botEntryKey, botEntryMatches, useClusterBots } from './hooks/useClusterBots';
 import { useClusterEvents } from './hooks/useClusterEvents';
 import { useClusterSessions } from './hooks/useClusterSessions';
 import { usePluginBadges } from './hooks/usePluginBadges';
@@ -2111,6 +2111,11 @@ export function App() {
       snapshot={snapshot}
       fallbackModel={activeSessionMeta?.model}
       activeNodeId={activeNodeId}
+      localNodeId={clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? null}
+      clusterBots={botsList}
+      currentBotKey={
+        activeView === 'bots' && selectedBotId ? botEntryKey(botNodeId, selectedBotId) : null
+      }
       gateways={hiveMesh.gateways}
       recentDirs={recentDirs}
       onSelectNode={handleSwitchNode}
