@@ -909,14 +909,16 @@ fn resolve_mention_context_blocks(
                 None => (None, spec_raw),
             };
             if let Some(node_id) = remote_node {
+                let mcp_send_id = workbench_proto::format_bot_send_id(Some(node_id), bot_id);
                 let payload = serde_json::json!({
                     "kind": "bot",
                     "bot_id": bot_id,
                     "host_node": node_id,
                     "reachable": false,
                     "how_to_contact": {
-                        "wake_cli": format!("anix-agent hive exec {node_id} -- anix-agent bot wake {bot_id} \"<prompt>\""),
-                        "note": "Remote bot metadata was not fetched live; wake via Hive CLI or contact its session via `anix` MCP `send(id=\"<node>:<session_id>\", ...)` once known.",
+                        "mcp_send_id": mcp_send_id,
+                        "cli": format!("anix-agent bot send --node {node_id} {bot_id} \"<message>\""),
+                        "note": "Remote bot metadata was not fetched live; call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` or run `cli`.",
                     },
                 });
                 if let Ok(json_str) = serde_json::to_string_pretty(&payload) {
@@ -939,6 +941,7 @@ fn resolve_mention_context_blocks(
                             })
                         })
                         .collect();
+                    let mcp_send_id = workbench_proto::format_bot_send_id(None, &bot.id);
                     let payload = serde_json::json!({
                         "kind": "bot",
                         "bot_id": bot.id,
@@ -947,16 +950,11 @@ fn resolve_mention_context_blocks(
                         "host_node": "local",
                         "enabled": bot.enabled,
                         "acp_profile": bot.binding.acp_profile,
-                        "session_id": bot.session_id,
                         "open_goals": open_goals,
                         "how_to_contact": {
-                            "mcp_send_id": bot.session_id,
-                            "wake_cli": format!("anix-agent bot wake {} \"<prompt>\"", bot.id),
-                            "note": if bot.session_id.is_some() {
-                                "To collaborate with this Bot, call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for a one-way handoff), or run `wake_cli`."
-                            } else {
-                                "This Bot's session is cold; run `wake_cli` to wake and message it."
-                            },
+                            "mcp_send_id": mcp_send_id,
+                            "cli": format!("anix-agent bot send {} \"<message>\"", bot.id),
+                            "note": "Call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for one-way handoff), or run `cli`. Cold wake and session roll-over are handled automatically.",
                         },
                     });
                     if let Ok(json_str) = serde_json::to_string_pretty(&payload) {

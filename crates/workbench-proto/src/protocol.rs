@@ -383,6 +383,7 @@ pub fn format_model_prompt(origin: &PromptOrigin, text: &str) -> String {
                 .filter(|s| !s.is_empty())
                 .map(
                     |sid| match node_id.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                        Some(n) if sid.starts_with("bot:") => format!("{n}/{sid}"),
                         Some(n) => format!("{n}:{sid}"),
                         None => sid.to_owned(),
                     },
@@ -1524,6 +1525,151 @@ pub fn is_edge_device_peer(
     false
 }
 
+/// Parsed target for `anix` MCP `send` and CLI `bot send` logical routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedSendTarget {
+    /// Direct session target (`s-...` or `<node>:s-...`).
+    Session {
+        node: Option<String>,
+        session_id: String,
+    },
+    /// First-class Always-On Bot logical target (`bot:<id>`, `<node>/bot:<id>`,
+    /// `bot:<node>/<id>`, or `<node>:bot:<id>`).
+    Bot {
+        node: Option<String>,
+        bot_id: String,
+    },
+}
+
+fn validate_bot_slug(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(format!(
+            "invalid bot id `{raw}`: must be 1..=32 ASCII chars matching `[a-z0-9][a-z0-9._-]*`"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!(
+            "invalid bot id `{raw}`: must start with an ASCII letter or digit"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || lower.contains("..")
+    {
+        return Err(format!(
+            "invalid bot id `{raw}`: only ASCII letters, digits, `.`, `_`, `-` are allowed"
+        ));
+    }
+    Ok(lower)
+}
+
+fn validate_optional_target_node(raw: &str) -> Result<Option<String>, String> {
+    let n = raw.trim();
+    if n.is_empty() {
+        return Err("target node id must not be empty".to_owned());
+    }
+    if n.eq_ignore_ascii_case("local") {
+        return Ok(None);
+    }
+    let bytes = n.as_bytes();
+    if n.len() > 64
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || n.contains("..")
+    {
+        return Err(format!("invalid target node id `{raw}`"));
+    }
+    Ok(Some(n.to_owned()))
+}
+
+fn normalize_optional_target_node(raw: &str) -> Option<String> {
+    let n = raw.trim();
+    if n.is_empty() || n.eq_ignore_ascii_case("local") {
+        None
+    } else {
+        Some(n.to_owned())
+    }
+}
+
+/// Format a canonical logical Bot target ID usable directly in MCP `send(id=...)`:
+/// - local or cluster-unique: `bot:<id>`
+/// - node-qualified: `<node>/bot:<id>`
+pub fn format_bot_send_id(node: Option<&str>, bot_id: &str) -> String {
+    match node.and_then(normalize_optional_target_node) {
+        Some(n) => format!("{n}/bot:{bot_id}"),
+        None => format!("bot:{bot_id}"),
+    }
+}
+
+/// Parse an MCP `send` `id` into either a first-class logical [`ParsedSendTarget::Bot`] or a
+/// regular [`ParsedSendTarget::Session`] (100% backwards-compatible with `s-...` & `<node>:s-...`).
+///
+/// Supported Bot syntaxes:
+/// - `bot:<id>` (local-first + transparent cluster discovery)
+/// - `bot:<node>/<id>` (explicit host node)
+/// - `<node>/bot:<id>` (explicit host node)
+/// - `<node>:bot:<id>` (explicit host node, colon-delimited alias)
+pub fn parse_send_target(raw: &str) -> Result<ParsedSendTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("target `id` must not be empty".to_owned());
+    }
+
+    // 1. `bot:<id>` or `bot:<node>/<id>`
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("bot:") {
+        let rest = trimmed[4..].trim();
+        if let Some((node_raw, bid_raw)) = rest.split_once('/') {
+            let node = validate_optional_target_node(node_raw)?;
+            let bot_id = validate_bot_slug(bid_raw)?;
+            return Ok(ParsedSendTarget::Bot { node, bot_id });
+        }
+        let bot_id = validate_bot_slug(rest)?;
+        return Ok(ParsedSendTarget::Bot { node: None, bot_id });
+    }
+
+    // 2. `<node>/bot:<id>`
+    if let Some((node_raw, rest)) = trimmed.split_once('/')
+        && rest.len() >= 4
+        && rest[..4].eq_ignore_ascii_case("bot:")
+    {
+        let node = validate_optional_target_node(node_raw)?;
+        let bot_id = validate_bot_slug(&rest[4..])?;
+        return Ok(ParsedSendTarget::Bot { node, bot_id });
+    }
+
+    // 3. `<node>:bot:<id>`
+    if let Some((node_raw, rest)) = trimmed.split_once(':')
+        && rest.len() >= 4
+        && rest[..4].eq_ignore_ascii_case("bot:")
+    {
+        let node = validate_optional_target_node(node_raw)?;
+        let bot_id = validate_bot_slug(&rest[4..])?;
+        return Ok(ParsedSendTarget::Bot { node, bot_id });
+    }
+
+    // 4. Existing session target: `<node>:<session_id>` or `<session_id>`
+    if let Some((node_raw, sid_raw)) = trimmed.split_once(':') {
+        let sid = sid_raw.trim();
+        let node = normalize_optional_target_node(node_raw);
+        if !sid.is_empty() {
+            return Ok(ParsedSendTarget::Session {
+                node,
+                session_id: sid.to_owned(),
+            });
+        }
+    }
+    Ok(ParsedSendTarget::Session {
+        node: None,
+        session_id: trimmed.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1784,6 +1930,77 @@ mod tests {
         assert_eq!(
             extract_framed_prompt(&wf_framed),
             Some((wf, "fix failing unit tests".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_send_target_handles_logical_bot_ids_and_preserves_session_ids() {
+        assert_eq!(
+            parse_send_target("bot:anix-agent").unwrap(),
+            ParsedSendTarget::Bot {
+                node: None,
+                bot_id: "anix-agent".into(),
+            }
+        );
+        assert_eq!(
+            parse_send_target("bot:debian-dev/Anix-Agent").unwrap(),
+            ParsedSendTarget::Bot {
+                node: Some("debian-dev".into()),
+                bot_id: "anix-agent".into(),
+            }
+        );
+        assert_eq!(
+            parse_send_target("debian-dev/bot:ops_1").unwrap(),
+            ParsedSendTarget::Bot {
+                node: Some("debian-dev".into()),
+                bot_id: "ops_1".into(),
+            }
+        );
+        assert_eq!(
+            parse_send_target("debian-dev:bot:ops_1").unwrap(),
+            ParsedSendTarget::Bot {
+                node: Some("debian-dev".into()),
+                bot_id: "ops_1".into(),
+            }
+        );
+        assert_eq!(
+            parse_send_target("local/bot:helper").unwrap(),
+            ParsedSendTarget::Bot {
+                node: None,
+                bot_id: "helper".into(),
+            }
+        );
+        assert_eq!(
+            parse_send_target("bot:local/helper").unwrap(),
+            ParsedSendTarget::Bot {
+                node: None,
+                bot_id: "helper".into(),
+            }
+        );
+        assert_eq!(
+            parse_send_target("s-0c097a4c52").unwrap(),
+            ParsedSendTarget::Session {
+                node: None,
+                session_id: "s-0c097a4c52".into(),
+            }
+        );
+        assert_eq!(
+            parse_send_target("debian-dev:s-0c097a4c52").unwrap(),
+            ParsedSendTarget::Session {
+                node: Some("debian-dev".into()),
+                session_id: "s-0c097a4c52".into(),
+            }
+        );
+        assert!(parse_send_target("bot:../escape").is_err());
+        assert!(parse_send_target("../bot:escape").is_err());
+        assert!(parse_send_target("bot:/escape").is_err());
+        assert!(parse_send_target("bot:").is_err());
+        assert!(parse_send_target("debian-dev/bot:has space").is_err());
+        assert_eq!(format_bot_send_id(None, "ops"), "bot:ops");
+        assert_eq!(format_bot_send_id(Some("local"), "ops"), "bot:ops");
+        assert_eq!(
+            format_bot_send_id(Some("debian-dev"), "ops"),
+            "debian-dev/bot:ops"
         );
     }
 }

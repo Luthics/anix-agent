@@ -258,9 +258,18 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
             {
                 nodes = extract_delegatable_nodes_from_hive_status(&status);
             }
+            let mut bots = Vec::new();
+            if let Ok((200, body)) =
+                daemon_ipc_json(web_sock, "GET", "/api/cluster/bots", None, 5)
+                && let Ok(parsed) = serde_json::from_str::<Value>(&body)
+                && let Some(arr) = parsed.get("bots").and_then(Value::as_array)
+            {
+                bots = arr.clone();
+            }
             Ok(json!({
                 "mode": "workbench_daemon",
                 "agents": discover_agents(),
+                "bots": bots,
                 "nodes": nodes,
                 "workspace_modes": ["direct", "worktree"],
                 "policies": ["plan", "ask", "auto"],
@@ -386,7 +395,6 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .get("steer")
                 .and_then(Value::as_bool)
                 .unwrap_or(default_steer);
-            let (node, sid) = parse_node_target(raw_id);
             let env_from_sid = std::env::var("ANIX_SESSION_ID")
                 .ok()
                 .map(|s| s.trim().to_owned())
@@ -398,41 +406,97 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or(env_from_sid);
-            let exclude_local_sid = if node.is_none() { Some(sid) } else { None };
-            let mut from_session =
-                infer_local_send_caller(web_sock, explicit_from.as_deref(), exclude_local_sid);
-            if node.is_some()
-                && let Some(local_sid) = from_session.as_ref()
-                && !local_sid.contains(':')
-                && let Some(local_node) = fetch_local_hive_node_id(web_sock)
-            {
-                from_session = Some(format!("{local_node}:{local_sid}"));
+
+            match workbench_proto::parse_send_target(raw_id)? {
+                workbench_proto::ParsedSendTarget::Bot { node, bot_id } => {
+                    let from_session =
+                        infer_local_send_caller(web_sock, explicit_from.as_deref(), None);
+                    let mut obj = build_send_payload(
+                        message,
+                        wait_s,
+                        steer,
+                        from_session.as_deref(),
+                        Some(intent),
+                        in_reply_to,
+                    );
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("target".to_owned(), json!(raw_id));
+                        if let Some(ref n) = node {
+                            map.insert("node".to_owned(), json!(n));
+                        }
+                        map.insert("source".to_owned(), json!("mcp:send"));
+                    }
+                    let payload = obj.to_string();
+                    let (status, resp_body) = daemon_ipc_json(
+                        web_sock,
+                        "POST",
+                        "/api/cluster/bots/send",
+                        Some(&payload),
+                        wait_s + 30,
+                    )?;
+                    let mut parsed: Value = serde_json::from_str(&resp_body)
+                        .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+                    if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                        let err = parsed
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or(resp_body.trim())
+                            .to_owned();
+                        return Err(err);
+                    }
+                    if let Some(obj) = parsed.as_object_mut()
+                        && !obj.contains_key("bot_id")
+                    {
+                        obj.insert("bot_id".to_owned(), json!(bot_id));
+                    }
+                    Ok(parsed)
+                }
+                workbench_proto::ParsedSendTarget::Session { node, session_id } => {
+                    let node_ref = node.as_deref();
+                    let exclude_local_sid = if node_ref.is_none() {
+                        Some(session_id.as_str())
+                    } else {
+                        None
+                    };
+                    let mut from_session = infer_local_send_caller(
+                        web_sock,
+                        explicit_from.as_deref(),
+                        exclude_local_sid,
+                    );
+                    if node_ref.is_some()
+                        && let Some(local_sid) = from_session.as_ref()
+                        && !local_sid.contains(':')
+                        && let Some(local_node) = fetch_local_hive_node_id(web_sock)
+                    {
+                        from_session = Some(format!("{local_node}:{local_sid}"));
+                    }
+                    let prefix = daemon_node_prefix(node_ref);
+                    let path = format!("{prefix}/api/sessions/{session_id}/send");
+                    let payload = build_send_payload(
+                        message,
+                        wait_s,
+                        steer,
+                        from_session.as_deref(),
+                        Some(intent),
+                        in_reply_to,
+                    )
+                    .to_string();
+                    let (status, resp_body) =
+                        daemon_ipc_json(web_sock, "POST", &path, Some(&payload), wait_s + 25)?;
+                    let mut parsed: Value = serde_json::from_str(&resp_body)
+                        .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+                    if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                        let err = parsed
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or(resp_body.trim())
+                            .to_owned();
+                        return Err(err);
+                    }
+                    decorate_remote_snapshot(&mut parsed, node_ref);
+                    Ok(parsed)
+                }
             }
-            let prefix = daemon_node_prefix(node);
-            let path = format!("{prefix}/api/sessions/{sid}/send");
-            let payload = build_send_payload(
-                message,
-                wait_s,
-                steer,
-                from_session.as_deref(),
-                Some(intent),
-                in_reply_to,
-            )
-            .to_string();
-            let (status, resp_body) =
-                daemon_ipc_json(web_sock, "POST", &path, Some(&payload), wait_s + 25)?;
-            let mut parsed: Value = serde_json::from_str(&resp_body)
-                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
-            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
-                let err = parsed
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or(resp_body.trim())
-                    .to_owned();
-                return Err(err);
-            }
-            decorate_remote_snapshot(&mut parsed, node);
-            Ok(parsed)
         }
         "wait" => {
             let timeout_s = args
@@ -950,6 +1014,21 @@ mod tests {
         let send_desc = send_tool["description"].as_str().unwrap_or("");
         assert!(send_desc.contains("wait_s: 0"));
         assert!(send_desc.contains("intent"));
+        assert!(send_desc.contains("bot:<id>"));
+        assert!(send_desc.contains("<node>/bot:<id>"));
+        assert!(send_desc.contains("bot:<node>/<id>"));
+        let list_tool = arr
+            .iter()
+            .find(|t| t["name"] == "list_agents")
+            .expect("list_agents tool");
+        assert!(
+            list_tool["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("bot:<id>")
+        );
+        assert!(instr.contains("anix-agent bot send"));
+        assert!(instr.contains("bot:<id>"));
         assert_eq!(
             send_tool["inputSchema"]["properties"]["intent"]["enum"],
             json!(["request", "notice", "reply"])

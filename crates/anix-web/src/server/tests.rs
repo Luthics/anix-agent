@@ -1548,4 +1548,431 @@ mod light_node_tests {
 
         engine.shutdown();
     }
+
+    #[tokio::test]
+    async fn bot_logical_routing_covers_cold_wake_rollover_reply_loop_disambiguation_and_fog_of_war() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use hive_auth::{NodeRole, Principal};
+        use tower::ServiceExt;
+        use workbench_core::bots::{BotExportScope, BotSpec, BotStore};
+        use workbench_host::EngineConfig;
+        use workbench_proto::{
+            AgentMessageIntent, ApprovalPolicy, PromptDelivery, PromptOrigin,
+            extract_framed_prompt,
+        };
+
+        // 1. Pure disambiguation / local-first routing matrix.
+        assert_eq!(
+            super::bots::resolve_cluster_bot_route(true, &["debian-dev".into(), "cdn-01".into()]),
+            super::bots::ClusterBotRoute::Local,
+            "local bot always wins when target omits node"
+        );
+        assert_eq!(
+            super::bots::resolve_cluster_bot_route(false, &["debian-dev".into()]),
+            super::bots::ClusterBotRoute::Remote("debian-dev".into())
+        );
+        assert_eq!(
+            super::bots::resolve_cluster_bot_route(
+                false,
+                &["cdn-01".into(), "debian-dev".into()]
+            ),
+            super::bots::ClusterBotRoute::Ambiguous(vec!["cdn-01".into(), "debian-dev".into()])
+        );
+        assert_eq!(
+            super::bots::resolve_cluster_bot_route(false, &[]),
+            super::bots::ClusterBotRoute::NotFound
+        );
+
+        // 2. End-to-end Bot Front Door tests (isolated temp store & engine — zero host mutation).
+        let uniq = format!(
+            "test-route-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        );
+        let tmp = std::env::temp_dir().join(format!("anix-bot-routing-{uniq}"));
+        let _ = std::fs::create_dir_all(&tmp);
+        let fake_anix = tmp.join("fake-anix.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_anix,
+                "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nexit 0\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&fake_anix).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_anix, perms).unwrap();
+        }
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+
+        let store = BotStore::open(tmp.join("bots"));
+
+        // Create a cold private Bot (`session_id = None`), a disabled Bot, and a public-card Bot.
+        let mut ops_bot = BotSpec::new("ops", "Ops Bot").unwrap();
+        ops_bot.export = BotExportScope::Private;
+        ops_bot.binding.cwd = Some(tmp.clone());
+        store.save(&ops_bot).unwrap();
+
+        let mut disabled_bot = BotSpec::new("paused", "Paused Bot").unwrap();
+        disabled_bot.enabled = false;
+        disabled_bot.binding.cwd = Some(tmp.clone());
+        store.save(&disabled_bot).unwrap();
+
+        let mut pub_bot = BotSpec::new("public-card", "Public Card Bot").unwrap();
+        pub_bot.export = BotExportScope::Public;
+        pub_bot.binding.cwd = Some(tmp.clone());
+        store.save(&pub_bot).unwrap();
+
+        // Fog-of-War: non-admin Worker node MUST get 404 (not even existence leak) on `private` bot.
+        let worker_principal = Principal::Node {
+            node_id: "worker-1".into(),
+            role: NodeRole::Worker,
+            tags: Vec::new(),
+            trust_domain: hive_auth::TRUST_DOMAIN_LOCAL.into(),
+        };
+        let r_fow = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            store.clone(),
+            HeaderMap::new(),
+            worker_principal.clone(),
+            "ops".into(),
+            super::bots::BotSendRequest {
+                target: None,
+                node: None,
+                text: "probe private bot".into(),
+                from_session: Some("s-worker".into()),
+                hop: 0,
+                intent: Some(AgentMessageIntent::Notice),
+                message_id: None,
+                in_reply_to: None,
+                delivery: None,
+                wait_s: None,
+                source: None,
+            },
+        )
+        .await;
+        assert_eq!(r_fow.status(), StatusCode::NOT_FOUND);
+
+        // Fog-of-War: external public-domain caller can see `public` card but gets 403 on messaging its session.
+        let public_user = Principal::User {
+            subject: "anon-ext".into(),
+            issuer: "https://idp.example".into(),
+            display_name: "Anon External".into(),
+            email: None,
+            org: None,
+            roles: vec!["member".into()],
+            trust_domain: "public".into(),
+            provider: "oidc".into(),
+        };
+        let r_pub = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            store.clone(),
+            HeaderMap::new(),
+            public_user,
+            "public-card".into(),
+            super::bots::BotSendRequest {
+                target: None,
+                node: None,
+                text: "hello".into(),
+                from_session: Some("s-ext".into()),
+                hop: 0,
+                intent: Some(AgentMessageIntent::Notice),
+                message_id: None,
+                in_reply_to: None,
+                delivery: None,
+                wait_s: None,
+                source: None,
+            },
+        )
+        .await;
+        assert_eq!(r_pub.status(), StatusCode::FORBIDDEN);
+
+        // Disabled bot must reject with 409 Conflict even for LocalOwner.
+        let r_disabled = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            store.clone(),
+            HeaderMap::new(),
+            Principal::LocalOwner,
+            "paused".into(),
+            super::bots::BotSendRequest {
+                target: None,
+                node: None,
+                text: "wake up".into(),
+                from_session: Some("s-boss".into()),
+                hop: 0,
+                intent: Some(AgentMessageIntent::Notice),
+                message_id: None,
+                in_reply_to: None,
+                delivery: None,
+                wait_s: None,
+                source: None,
+            },
+        )
+        .await;
+        assert_eq!(r_disabled.status(), StatusCode::CONFLICT);
+
+        // Cold-start wake + bidirectional `reply_to` & `message_id` stamping via Bot Front Door!
+        let mut remote_hdrs = HeaderMap::new();
+        remote_hdrs.insert("x-anix-verified-caller", "debian-dev".parse().unwrap());
+        remote_hdrs.insert("x-anix-verified-role", "admin".parse().unwrap());
+        let r_cold = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            store.clone(),
+            remote_hdrs.clone(),
+            Principal::LocalOwner,
+            "ops".into(),
+            super::bots::BotSendRequest {
+                target: None,
+                node: None,
+                text: "deploy staging now".into(),
+                from_session: Some("bot:anix-agent".into()),
+                hop: 0,
+                intent: Some(AgentMessageIntent::Request),
+                message_id: None,
+                in_reply_to: None,
+                delivery: Some(PromptDelivery::Steer),
+                wait_s: None,
+                source: Some("mcp:send".into()),
+            },
+        )
+        .await;
+        assert_eq!(r_cold.status(), StatusCode::OK);
+        let cold_body = axum::body::to_bytes(r_cold.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let cold_json: serde_json::Value = serde_json::from_slice(&cold_body).unwrap();
+        assert_eq!(cold_json["ok"], true);
+        assert_eq!(cold_json["id"], "bot:ops");
+        assert_eq!(cold_json["bot_id"], "ops");
+        assert_eq!(cold_json["wake_count"], 1);
+        assert_eq!(cold_json["reply_to"], "debian-dev/bot:anix-agent");
+        let first_sid = cold_json["session_id"].as_str().expect("created session_id").to_owned();
+        let issued_mid = cold_json["message_id"].as_str().expect("issued message_id").to_owned();
+        assert!(issued_mid.starts_with("pm_"));
+
+        // Verify persisted BotSpec updated `session_id`, `wake_count`, `last_wake_at`, and archived Maildir!
+        let reloaded = store.load("ops").unwrap();
+        assert_eq!(reloaded.session_id.as_deref(), Some(first_sid.as_str()));
+        assert_eq!(reloaded.wake_count, 1);
+        assert!(reloaded.last_wake_at.is_some());
+        assert_eq!(store.pending_inbox_count("ops"), 0);
+        let done_count = std::fs::read_dir(store.inbox_dir("ops").join("done"))
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(done_count, 1, "Maildir envelope should be archived to inbox/done/");
+
+        // Verify delivered prompt carries `[Anix Peer Agent Message]` + verified `reply_to` + `message_id`!
+        let first_snap = engine
+            .get_session_snapshot_no_focus(&first_sid, SnapshotOptions::default())
+            .expect("first snap");
+        let first_prompt_text = first_snap
+            .timeline
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                workbench_proto::TimelineItemKind::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("delivered user message in timeline");
+        assert!(first_prompt_text.contains("deploy staging now"));
+        let expected_origin = PromptOrigin::Agent {
+            node_id: Some("debian-dev".into()),
+            session_id: Some("bot:anix-agent".into()),
+            hop: 1,
+            intent: Some(AgentMessageIntent::Request),
+            message_id: Some(issued_mid.clone()),
+            in_reply_to: None,
+        };
+        let framed = workbench_proto::format_model_prompt(&expected_origin, "deploy staging now");
+        assert!(framed.contains("\"reply_to\":\"debian-dev/bot:anix-agent\""));
+        assert_eq!(
+            extract_framed_prompt(&framed),
+            Some((expected_origin, "deploy staging now".into()))
+        );
+
+        // Self-send guard: `ops` sending to itself via `bot:ops` or its own `session_id` must fail with 400.
+        let r_self = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            store.clone(),
+            HeaderMap::new(),
+            Principal::LocalOwner,
+            "ops".into(),
+            super::bots::BotSendRequest {
+                target: None,
+                node: None,
+                text: "loop".into(),
+                from_session: Some(first_sid.clone()),
+                hop: 0,
+                intent: Some(AgentMessageIntent::Request),
+                message_id: None,
+                in_reply_to: None,
+                delivery: None,
+                wait_s: None,
+                source: None,
+            },
+        )
+        .await;
+        assert_eq!(r_self.status(), StatusCode::BAD_REQUEST);
+
+        // Simulate `rollover`: point `ops` to a brand-new working session `second_sid`, then send again via `bot:ops`!
+        let second_created = engine
+            .create_session(workbench_proto::CreateSessionRequest {
+                cwd: Some(tmp.display().to_string()),
+                title: Some("[bot] Ops Bot (rolled)".into()),
+                source: Some("bot:ops".into()),
+                ..Default::default()
+            })
+            .expect("create rolled session");
+        let second_sid = second_created.session_id;
+        assert_ne!(first_sid, second_sid);
+        let mut rolled = store.load("ops").unwrap();
+        rolled.previous_session_ids.push(first_sid.clone());
+        rolled.session_id = Some(second_sid.clone());
+        store.save(&rolled).unwrap();
+
+        let r_post_rollover = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            store.clone(),
+            HeaderMap::new(),
+            Principal::LocalOwner,
+            "ops".into(),
+            super::bots::BotSendRequest {
+                target: None,
+                node: None,
+                text: "follow-up after rollover".into(),
+                from_session: Some("s-caller".into()),
+                hop: 0,
+                intent: Some(AgentMessageIntent::Reply),
+                message_id: None,
+                in_reply_to: Some("pm_orig_1".into()),
+                delivery: Some(PromptDelivery::Queue),
+                wait_s: None,
+                source: None,
+            },
+        )
+        .await;
+        assert_eq!(r_post_rollover.status(), StatusCode::OK);
+        let roll_body = axum::body::to_bytes(r_post_rollover.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let roll_json: serde_json::Value = serde_json::from_slice(&roll_body).unwrap();
+        assert_eq!(roll_json["session_id"], second_sid);
+        assert_eq!(roll_json["wake_count"], 2);
+
+        // Duplicate reply with identical `in_reply_to` must be deduplicated cleanly by PeerMessageGuard.
+        let r_dup = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            store.clone(),
+            HeaderMap::new(),
+            Principal::LocalOwner,
+            "ops".into(),
+            super::bots::BotSendRequest {
+                target: None,
+                node: None,
+                text: "duplicate reply".into(),
+                from_session: Some("s-caller".into()),
+                hop: 0,
+                intent: Some(AgentMessageIntent::Reply),
+                message_id: None,
+                in_reply_to: Some("pm_orig_1".into()),
+                delivery: Some(PromptDelivery::Queue),
+                wait_s: None,
+                source: None,
+            },
+        )
+        .await;
+        assert_eq!(r_dup.status(), StatusCode::OK);
+        let dup_body = axum::body::to_bytes(r_dup.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let dup_json: serde_json::Value = serde_json::from_slice(&dup_body).unwrap();
+        assert_eq!(dup_json["duplicate_reply"], true);
+
+        // Verify HTTP `/api/cluster/bots` and `/api/cluster/bots/send` (404 on unknown bot).
+        let app = build_router(state);
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cluster/bots")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cluster/bots/send")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "target": "bot:nonexistent-xyz-999",
+                            "text": "hello",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // Clean up temp sessions & temp directory.
+        let first_dir = engine
+            .session_meta_on_disk_or_open(&first_sid)
+            .map(|(d, _)| d);
+        let project_root = first_dir
+            .as_deref()
+            .and_then(|d| d.parent())
+            .map(|p| p.to_path_buf());
+        engine.shutdown();
+        if let Some(root) = project_root {
+            let _ = std::fs::remove_dir_all(root);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

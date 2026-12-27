@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anix_hive::notifications::{NotificationRecord, NotifyPayload, normalize_outbox_level};
 use anix_workflow::config::{
@@ -25,15 +25,20 @@ use workbench_core::bots::{
 };
 use workbench_host::engine::PromptSubmission;
 use workbench_proto::{
-    ApprovalPolicy, CreateSessionRequest, PromptDelivery, PromptOrigin, now_rfc3339, now_unix_secs,
+    AgentMessageIntent, ApprovalPolicy, CreateSessionRequest, ParsedSendTarget, PromptDelivery,
+    PromptOrigin, format_bot_send_id, now_rfc3339, now_unix_secs, parse_send_target,
 };
 
 use super::authz::{
     authoritative_resolved_by, can_access_bot_session, can_approve_bot, can_view_bot,
-    require_admin, resolve_principal,
+    require_admin, resolve_principal, resolve_send_prompt_origin,
+};
+use super::session_stream::wait_for_tracked_turn_end;
+use super::sessions::{
+    MAX_CROSS_SESSION_HOPS, build_send_delivery_report, strip_stale_summary_if_not_fresh,
 };
 use super::triggers::format_unified_trigger_redacted;
-use super::{AppState, TokenQuery, check_auth, json_err};
+use super::{AppState, PeerGuardOutcome, TokenQuery, check_auth, json_err};
 
 /// Process-local wakeup bell so immediate `POST /api/bots/{id}/wake` or trigger enqueues wake
 /// `run_bot_supervisor_loop` immediately without waiting for the 2-second poll interval.
@@ -444,7 +449,31 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                                 let store_clone = store.clone();
                                 let state_clone = state.clone();
                                 let mut bot_clone = bot.clone();
-                                let prompt_text = format_bot_event_prompt(&env);
+                                let peer_origin_opt: Option<PromptOrigin> =
+                                    if env.kind == BotEventKind::Peer {
+                                        env.payload
+                                            .as_ref()
+                                            .and_then(|p| p.get("peer_origin"))
+                                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                    } else {
+                                        None
+                                    };
+                                let peer_delivery: PromptDelivery = env
+                                    .payload
+                                    .as_ref()
+                                    .and_then(|p| p.get("delivery"))
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| match s {
+                                        "steer" => Some(PromptDelivery::Steer),
+                                        "queue" => Some(PromptDelivery::Queue),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(PromptDelivery::Queue);
+                                let prompt_text = if peer_origin_opt.is_some() {
+                                    env.prompt.clone()
+                                } else {
+                                    format_bot_event_prompt(&env)
+                                };
                                 let step_id = env.id.clone();
                                 let resume_carry =
                                     super::recovery::extract_resume_carry_from_envelope(&env);
@@ -457,10 +486,12 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                                     bot_clone.last_wake_at = Some(now_rfc3339());
                                     bot_clone.wake_count = bot_clone.wake_count.saturating_add(1);
                                     let _ = store_clone.save(&bot_clone);
-                                    let origin = PromptOrigin::Workflow {
-                                        run_id: format!("bot:{}", bot_clone.id),
-                                        step: step_id.clone(),
-                                    };
+                                    let origin = peer_origin_opt.unwrap_or_else(|| {
+                                        PromptOrigin::Workflow {
+                                            run_id: format!("bot:{}", bot_clone.id),
+                                            step: step_id.clone(),
+                                        }
+                                    });
                                     eng.submit_prompt_with_resume_carry(
                                         PromptSubmission {
                                             session_id: sid,
@@ -468,7 +499,7 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                                             text: prompt_text,
                                             media_ids: Vec::new(),
                                             local_media: Vec::new(),
-                                            delivery: PromptDelivery::Queue,
+                                            delivery: peer_delivery,
                                             message_id: Some(step_id),
                                             visual_ui: Some(false),
                                         },
@@ -541,6 +572,1030 @@ pub(super) async fn api_list_bots(
         .map(|b| compute_bot_runtime_state(&state, b, &store, &cfg, &principal))
         .collect();
     Json(serde_json::json!({ "bots": items })).into_response()
+}
+
+/// First-class cluster-wide logical Bot directory (`GET /api/cluster/bots`), backing `anix` MCP
+/// `list_agents` and cross-node discovery with collision-free `send` IDs (`bot:<id>` or
+/// `<node>/bot:<id>`).
+pub(super) async fn api_list_cluster_bots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let local_node_id = state
+        .hive
+        .as_ref()
+        .map(|h| h.mesh_shared.node_id.clone())
+        .unwrap_or_else(|| "local".to_owned());
+
+    struct RawEntry {
+        bot_id: String,
+        name: String,
+        description: String,
+        state: String,
+        enabled: bool,
+        host_node: String,
+        is_local: bool,
+        acp_profile: Option<String>,
+    }
+
+    let store = BotStore::open_default();
+    let mut entries: Vec<RawEntry> = Vec::new();
+    for bot in store.list() {
+        if !can_view_bot(&principal, &bot) {
+            continue;
+        }
+        let (alive, busy) = bot
+            .session_id
+            .as_deref()
+            .map(|sid| state.engine.session_live_state(sid))
+            .unwrap_or((false, false));
+        let runtime_state = if !bot.enabled {
+            "disabled"
+        } else if busy {
+            "running"
+        } else if alive {
+            "awake"
+        } else {
+            "sleeping"
+        };
+        entries.push(RawEntry {
+            bot_id: bot.id.clone(),
+            name: bot.name.clone(),
+            description: bot.description.clone(),
+            state: runtime_state.to_owned(),
+            enabled: bot.enabled,
+            host_node: local_node_id.clone(),
+            is_local: true,
+            acp_profile: bot.binding.acp_profile.clone(),
+        });
+    }
+
+    if principal.is_admin()
+        && let Some(ref hive) = state.hive
+    {
+        let peers = super::cluster_events::discover_online_remote_workbench_peers(hive);
+        let mut js: tokio::task::JoinSet<(String, Vec<serde_json::Value>)> =
+            tokio::task::JoinSet::new();
+        for peer in peers {
+            let hive_c = hive.clone();
+            js.spawn(async move {
+                let mut rows = Vec::new();
+                if let Ok((status, _, body)) = super::call_remote_node_http(
+                    &hive_c,
+                    &peer,
+                    "GET",
+                    "api/bots",
+                    &HeaderMap::new(),
+                    b"",
+                    true,
+                    Duration::from_millis(2500),
+                    1024 * 1024,
+                )
+                .await
+                    && status.is_success()
+                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
+                    && let Some(arr) = val.get("bots").and_then(|v| v.as_array())
+                {
+                    rows = arr.clone();
+                }
+                (peer, rows)
+            });
+        }
+        let mut remote_batches = Vec::new();
+        while let Some(res) = js.join_next().await {
+            if let Ok(pair) = res {
+                remote_batches.push(pair);
+            }
+        }
+        remote_batches.sort_by(|a, b| a.0.cmp(&b.0));
+        for (peer, rows) in remote_batches {
+            for item in rows {
+                let Some(bot_id) = item.pointer("/bot/id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let name = item
+                    .pointer("/bot/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(bot_id)
+                    .to_owned();
+                let description = item
+                    .pointer("/bot/description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let runtime_state = item
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let enabled = item
+                    .pointer("/bot/enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let acp_profile = item
+                    .pointer("/bot/binding/acp_profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                entries.push(RawEntry {
+                    bot_id: bot_id.to_owned(),
+                    name,
+                    description,
+                    state: runtime_state,
+                    enabled,
+                    host_node: peer.clone(),
+                    is_local: false,
+                    acp_profile,
+                });
+            }
+        }
+    }
+
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in &entries {
+        *counts.entry(e.bot_id.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+
+    let bots_json: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|e| {
+            let ambiguous = counts
+                .get(&e.bot_id.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let logical_id = if e.is_local || !ambiguous {
+                format_bot_send_id(None, &e.bot_id)
+            } else {
+                format_bot_send_id(Some(&e.host_node), &e.bot_id)
+            };
+            let qualified_id = format_bot_send_id(Some(&e.host_node), &e.bot_id);
+            serde_json::json!({
+                "id": logical_id,
+                "qualified_id": qualified_id,
+                "bot_id": e.bot_id,
+                "name": e.name,
+                "description": e.description,
+                "state": e.state,
+                "enabled": e.enabled,
+                "host_node": e.host_node,
+                "is_local": e.is_local,
+                "acp_profile": e.acp_profile,
+            })
+        })
+        .collect();
+
+    Json(serde_json::json!({ "bots": bots_json })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BotSendRequest {
+    /// For cluster router (`POST /api/cluster/bots/send`): `bot:<id>`, `<node>/bot:<id>`,
+    /// `bot:<node>/<id>`, or bare `<id>`.
+    #[serde(default)]
+    pub(super) target: Option<String>,
+    /// Optional explicit target Hive node override (e.g. CLI `--node <peer>`).
+    #[serde(default)]
+    pub(super) node: Option<String>,
+    /// Message text body.
+    #[serde(alias = "message", alias = "prompt")]
+    pub(super) text: String,
+    #[serde(default)]
+    pub(super) from_session: Option<String>,
+    #[serde(default)]
+    pub(super) hop: u8,
+    #[serde(default)]
+    pub(super) intent: Option<AgentMessageIntent>,
+    #[serde(default)]
+    pub(super) message_id: Option<String>,
+    #[serde(default)]
+    pub(super) in_reply_to: Option<String>,
+    #[serde(default)]
+    pub(super) delivery: Option<PromptDelivery>,
+    #[serde(default)]
+    pub(super) wait_s: Option<u64>,
+    #[serde(default)]
+    pub(super) source: Option<String>,
+}
+
+/// Pure routing decision for logical `bot:<id>` resolution (local-first -> single remote ->
+/// explicit disambiguation on collision).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ClusterBotRoute {
+    Local,
+    Remote(String),
+    NotFound,
+    Ambiguous(Vec<String>),
+}
+
+pub(super) fn resolve_cluster_bot_route(
+    local_exists: bool,
+    remote_hosts: &[String],
+) -> ClusterBotRoute {
+    if local_exists {
+        return ClusterBotRoute::Local;
+    }
+    match remote_hosts {
+        [] => ClusterBotRoute::NotFound,
+        [only] => ClusterBotRoute::Remote(only.clone()),
+        many => ClusterBotRoute::Ambiguous(many.to_vec()),
+    }
+}
+
+fn qualify_local_sender_bot_or_session(
+    store: &BotStore,
+    from_session: Option<&str>,
+    local_node_id: Option<&str>,
+    for_remote: bool,
+) -> Option<String> {
+    let raw = from_session.map(str::trim).filter(|s| !s.is_empty())?;
+    // If sender is already a logical `bot:` target, preserve it (qualifying with local_node when remote).
+    if let Ok(ParsedSendTarget::Bot { node, bot_id }) = parse_send_target(raw) {
+        if for_remote {
+            let n = node.as_deref().or(local_node_id);
+            return Some(format_bot_send_id(n, &bot_id));
+        }
+        return Some(format_bot_send_id(node.as_deref(), &bot_id));
+    }
+    // If sender is a bare local session owned by a local Bot, upgrade provenance to durable
+    // logical `bot:<sender_bot_id>` so bidirectional replies survive sender session roll-over!
+    if !raw.contains(':')
+        && !raw.contains('/')
+        && let Some(owner_bot) = store
+            .list()
+            .into_iter()
+            .find(|b| b.session_id.as_deref() == Some(raw))
+    {
+        if for_remote {
+            return Some(format_bot_send_id(local_node_id, &owner_bot.id));
+        }
+        return Some(format_bot_send_id(None, &owner_bot.id));
+    }
+    if for_remote
+        && !raw.contains(':')
+        && let Some(ln) = local_node_id
+    {
+        return Some(format!("{ln}:{raw}"));
+    }
+    Some(raw.to_owned())
+}
+
+/// Core local "Bot Front Door" delivery (`POST /api/bots/{id}/send` & local branch of
+/// `POST /api/cluster/bots/send`):
+/// - Enforces Fog-of-War (`can_view_bot` / `can_access_bot_session`) and `bot.enabled`.
+/// - Runs `BotEnvelope` through `apply_inbound_filters`, persists crash-safely into Maildir
+///   (`inbox/cur/` -> `inbox/done/`), and updates `wake_count` / `last_wake_at`.
+/// - Lazily creates or rebinds the latest active session (surviving cold-start & `rollover`).
+/// - Supports native mid-turn `steer` vs `queue`, `wait_s`, and bidirectional `reply_to` +
+///   `message_id` peer protocol with `PeerMessageGuard` anti-loop protection.
+pub(super) async fn deliver_bot_send_in_store(
+    state: AppState,
+    store: BotStore,
+    headers: HeaderMap,
+    principal: hive_auth::Principal,
+    raw_bot_id: String,
+    req: BotSendRequest,
+) -> Response {
+    let clean_id = match validate_bot_id(&raw_bot_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let mut bot = match store.load(&clean_id) {
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => {
+            return json_err(
+                StatusCode::NOT_FOUND,
+                format!("bot `{clean_id}` not found"),
+            );
+        }
+    };
+    if !can_access_bot_session(&principal, &bot) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            format!(
+                "principal `{}` is not permitted to send messages to bot `{}`",
+                principal.canonical_id(),
+                bot.id
+            ),
+        );
+    }
+    if !bot.enabled {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("bot `{}` is currently disabled", bot.id),
+        );
+    }
+
+    let text = req.text.trim();
+    if text.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "message text must not be empty");
+    }
+    if req.hop >= MAX_CROSS_SESSION_HOPS {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "cross-session hop limit reached (hop={} >= max {}); refusing to create an agent loop",
+                req.hop, MAX_CROSS_SESSION_HOPS
+            ),
+        );
+    }
+
+    let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
+    let host_label = local_node_id.as_deref().unwrap_or("local").to_owned();
+    let is_remote_caller = headers
+        .get("x-anix-verified-caller")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let effective_from = if is_remote_caller {
+        req.from_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        qualify_local_sender_bot_or_session(
+            &store,
+            req.from_session.as_deref(),
+            local_node_id.as_deref(),
+            false,
+        )
+    };
+
+    let clean_in_reply_to = req
+        .in_reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let effective_intent = match req.intent {
+        Some(i) => Some(i),
+        None if clean_in_reply_to.is_some() => Some(AgentMessageIntent::Reply),
+        None => None,
+    };
+    let is_peer_protocol = matches!(
+        effective_intent,
+        Some(AgentMessageIntent::Request | AgentMessageIntent::Notice | AgentMessageIntent::Reply)
+    );
+    let caller_message_id = req
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let issued_message_id = caller_message_id.clone().or_else(|| {
+        is_peer_protocol.then(|| {
+            let raw = uuid::Uuid::new_v4().simple().to_string();
+            format!("pm_{}", &raw[..12])
+        })
+    });
+
+    let prompt_origin = resolve_send_prompt_origin(
+        &state,
+        &headers,
+        effective_from.as_deref(),
+        req.hop,
+        effective_intent,
+        issued_message_id.clone(),
+        clean_in_reply_to.clone(),
+    );
+
+    let mut reply_to_display: Option<String> = None;
+    let guard_target_key = format!("bot:{}", bot.id);
+    if let PromptOrigin::Agent {
+        ref node_id,
+        ref session_id,
+        intent,
+        ..
+    } = prompt_origin
+    {
+        let is_same_node = node_id.as_deref().is_none_or(|n| {
+            n.is_empty()
+                || n.eq_ignore_ascii_case("local")
+                || local_node_id.as_deref() == Some(n)
+        });
+        let self_bot_ref = format!("bot:{}", bot.id);
+        let is_self_target = is_same_node
+            && session_id.as_deref().is_some_and(|sid| {
+                sid.eq_ignore_ascii_case(&self_bot_ref)
+                    || bot.session_id.as_deref() == Some(sid)
+            });
+        if is_self_target {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("cannot send an agent message to the same bot (`{}`)", bot.id),
+            );
+        }
+        if intent == Some(AgentMessageIntent::Request) && session_id.is_none() {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "cannot send `intent=request` without an identifiable sender session (pass `intent=notice` for one-way notifications)",
+            );
+        }
+        reply_to_display = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(
+                |sid| match node_id.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(n) if sid.starts_with("bot:") => format!("{n}/{sid}"),
+                    Some(n) => format!("{n}:{sid}"),
+                    None => sid.to_owned(),
+                },
+            );
+        let sender_key = match (node_id.as_deref(), session_id.as_deref()) {
+            (Some(n), Some(s)) => format!("{n}:{s}"),
+            (Some(n), None) => format!("{n}:*"),
+            (None, Some(s)) => format!("local:{s}"),
+            (None, None) => "local:*".to_owned(),
+        };
+        let guard_outcome = state
+            .peer_guard
+            .lock()
+            .map(|mut g| {
+                g.check_and_record(
+                    &sender_key,
+                    &guard_target_key,
+                    intent,
+                    clean_in_reply_to.as_deref(),
+                    text,
+                    Instant::now(),
+                )
+            })
+            .unwrap_or(PeerGuardOutcome::Allow);
+        match guard_outcome {
+            PeerGuardOutcome::Allow => {}
+            PeerGuardOutcome::DuplicateReply => {
+                return Json(serde_json::json!({
+                    "ok": true,
+                    "id": format_bot_send_id(None, &bot.id),
+                    "bot_id": bot.id,
+                    "host_node": host_label,
+                    "session_id": bot.session_id,
+                    "mode": "bot_send",
+                    "status": "duplicate_reply",
+                    "duplicate_reply": true,
+                    "in_reply_to": clean_in_reply_to,
+                }))
+                .into_response();
+            }
+            PeerGuardOutcome::RateLimited(err) => {
+                return json_err(StatusCode::TOO_MANY_REQUESTS, err);
+            }
+        }
+    }
+
+    let next_hop = match &prompt_origin {
+        PromptOrigin::Agent { hop, .. } => *hop,
+        _ => 0,
+    };
+    let requested_delivery = req.delivery.unwrap_or_else(|| {
+        if effective_intent == Some(AgentMessageIntent::Reply) {
+            PromptDelivery::Queue
+        } else {
+            PromptDelivery::Steer
+        }
+    });
+    let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 1800));
+
+    let env_kind = if prompt_origin.is_human() {
+        BotEventKind::Human
+    } else {
+        BotEventKind::Peer
+    };
+    let env_trust = if principal.is_admin() {
+        BotEventTrust::Owner
+    } else if principal.trust_domain().eq_ignore_ascii_case("public") {
+        BotEventTrust::Untrusted
+    } else {
+        BotEventTrust::System
+    };
+    let env_source = req
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| reply_to_display.clone())
+        .unwrap_or_else(|| principal.canonical_id());
+
+    let mut env = BotEnvelope::new(bot.id.clone(), env_kind, env_trust, env_source, text);
+    env.in_reply_to = clean_in_reply_to.clone();
+    env.reply_session_id = reply_to_display.clone();
+    env.payload = Some(serde_json::json!({
+        "intent": effective_intent.map(|i| i.as_str()),
+        "message_id": issued_message_id,
+        "in_reply_to": clean_in_reply_to,
+        "reply_to": reply_to_display,
+        "hop": next_hop,
+        "delivery": match requested_delivery {
+            PromptDelivery::Steer => "steer",
+            PromptDelivery::Queue => "queue",
+        },
+        "peer_origin": prompt_origin,
+    }));
+
+    let env = match apply_inbound_filters(&bot, env) {
+        Ok(filtered) => filtered,
+        Err(reason) => return json_err(StatusCode::FORBIDDEN, reason),
+    };
+    let event_id = env.id.clone();
+
+    // During `--drain` shutdown, persist cleanly into Maildir `inbox/new/` so the next daemon
+    // resumes and delivers the peer message without loss.
+    if state.engine.is_draining() {
+        if let Err(err) = store.enqueue_event(&env) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "ok": true,
+                "id": format_bot_send_id(None, &bot.id),
+                "bot_id": bot.id,
+                "host_node": host_label,
+                "session_id": bot.session_id,
+                "event_id": event_id,
+                "message_id": issued_message_id,
+                "intent": effective_intent.map(|i| i.as_str()),
+                "hop": next_hop,
+                "mode": "bot_send",
+                "status": "queued_for_restart",
+                "queued": true,
+            })),
+        )
+            .into_response();
+    }
+
+    // 1. Crash-safe Maildir persistence into `inbox/cur/` before touching runtime session.
+    let cur_path = match store.enqueue_and_claim_event(&env) {
+        Ok(p) => p,
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+
+    // 2. Ensure or create the bot's latest active session (handles cold wake & post-rollover!).
+    let state_for_session = state.clone();
+    let store_for_session = store.clone();
+    let mut bot_for_session = bot.clone();
+    let ensured = tokio::task::spawn_blocking(move || {
+        let sid =
+            ensure_or_create_bot_session(&state_for_session, &store_for_session, &mut bot_for_session)?;
+        let pre = state_for_session
+            .engine
+            .session_delivery_state(&sid, None)
+            .unwrap_or_default();
+        bot_for_session.last_wake_at = Some(now_rfc3339());
+        bot_for_session.wake_count = bot_for_session.wake_count.saturating_add(1);
+        let _ = store_for_session.save(&bot_for_session);
+        Ok::<(String, BotSpec, workbench_host::SessionDeliveryProbe), String>((
+            sid,
+            bot_for_session,
+            pre,
+        ))
+    })
+    .await;
+
+    let (target_sid, updated_bot, pre) = match ensured {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(err)) => {
+            store.archive_event(&bot.id, &cur_path);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+        Err(err) => {
+            store.archive_event(&bot.id, &cur_path);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+        }
+    };
+    bot = updated_bot;
+
+    let mut rx = wait_s.is_some().then(|| state.engine.subscribe_events());
+    let clean_text = env.prompt.clone();
+    let bot_refs = resolve_bot_mention_refs(&state, &principal, &clean_text).await;
+    let allow_private_bot_refs = principal.is_admin();
+
+    let submit_msg_id = issued_message_id.clone().or_else(|| Some(event_id.clone()));
+    let submission = PromptSubmission {
+        session_id: target_sid.clone(),
+        worker_id: None,
+        text: clean_text,
+        media_ids: Vec::new(),
+        local_media: Vec::new(),
+        delivery: requested_delivery,
+        message_id: submit_msg_id,
+        visual_ui: Some(false),
+    };
+    let engine_submit = state.engine.clone();
+    let origin_submit = prompt_origin.clone();
+    let submit_res = tokio::task::spawn_blocking(move || {
+        engine_submit.submit_prompt_tracked_with_refs(
+            submission,
+            origin_submit,
+            bot_refs,
+            allow_private_bot_refs,
+        )
+    })
+    .await;
+
+    match submit_res {
+        Ok(Ok(submit_out)) => {
+            store.archive_event(&bot.id, &cur_path);
+            notify_bots_activity(&state);
+
+            let target_was_busy = pre.is_busy;
+            let pre_supports_native_steer = pre.supports_native_steer;
+
+            if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
+                match wait_for_tracked_turn_end(
+                    &state.engine,
+                    &target_sid,
+                    &submit_out.worker_id,
+                    event_rx,
+                    Some(submit_out.message_id),
+                    submit_out.queued,
+                    true,
+                    pre.turns,
+                    pre.completion_seq,
+                    Duration::from_secs(secs),
+                )
+                .await
+                {
+                    Ok(wait_res) => {
+                        let mut snap = wait_res.snap;
+                        let mut effective_pre = pre.clone();
+                        effective_pre.completion_seq = effective_pre
+                            .completion_seq
+                            .max(wait_res.baseline_completion_seq);
+                        strip_stale_summary_if_not_fresh(&mut snap, &effective_pre);
+                        let remaining_queued = snap
+                            .get("queued_count")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let supports_native_steer = snap
+                            .get("supports_native_steer")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(pre_supports_native_steer);
+                        let report = build_send_delivery_report(
+                            requested_delivery,
+                            target_was_busy,
+                            supports_native_steer,
+                            true,
+                            remaining_queued,
+                        );
+                        let leaf_after = snap.get("leaf_id").and_then(serde_json::Value::as_u64);
+                        let exit = snap
+                            .get("last_exit_code")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or_else(|| {
+                                if snap.get("status").and_then(serde_json::Value::as_str)
+                                    == Some("error")
+                                {
+                                    1
+                                } else {
+                                    0
+                                }
+                            });
+                        let final_text = snap
+                            .get("summary")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        if let Some(obj) = snap.as_object_mut() {
+                            obj.insert("ok".to_owned(), serde_json::json!(true));
+                            obj.insert(
+                                "id".to_owned(),
+                                serde_json::json!(format_bot_send_id(None, &bot.id)),
+                            );
+                            obj.insert("bot_id".to_owned(), serde_json::json!(bot.id));
+                            obj.insert("host_node".to_owned(), serde_json::json!(host_label));
+                            obj.insert("session_id".to_owned(), serde_json::json!(target_sid));
+                            obj.insert("event_id".to_owned(), serde_json::json!(event_id));
+                            obj.insert("wake_count".to_owned(), serde_json::json!(bot.wake_count));
+                            obj.insert("mode".to_owned(), serde_json::json!("bot_send"));
+                            obj.insert("hop".to_owned(), serde_json::json!(next_hop));
+                            obj.insert("exit".to_owned(), serde_json::json!(exit));
+                            obj.insert("final_text".to_owned(), final_text);
+                            obj.insert(
+                                "leaf_id_before".to_owned(),
+                                serde_json::json!(pre.leaf_id),
+                            );
+                            obj.insert("leaf_id_after".to_owned(), serde_json::json!(leaf_after));
+                            if let Some(ref mid) = issued_message_id {
+                                obj.insert("message_id".to_owned(), serde_json::json!(mid));
+                            }
+                            if let Some(it) = effective_intent {
+                                obj.insert("intent".to_owned(), serde_json::json!(it.as_str()));
+                            }
+                            if let Some(ref rt) = reply_to_display {
+                                obj.insert("reply_to".to_owned(), serde_json::json!(rt));
+                            }
+                            report.apply_to_json(obj);
+                        }
+                        return Json(snap).into_response();
+                    }
+                    Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+                }
+            }
+
+            let (post_supports_native_steer, post_queued) = {
+                let eng = state.engine.clone();
+                let sid_q = target_sid.clone();
+                tokio::task::spawn_blocking(move || eng.session_delivery_state(&sid_q, None))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|p| (p.supports_native_steer, p.queued_count))
+                    .unwrap_or((pre_supports_native_steer, usize::from(target_was_busy)))
+            };
+            let report = build_send_delivery_report(
+                requested_delivery,
+                target_was_busy,
+                post_supports_native_steer,
+                false,
+                post_queued,
+            );
+            let mut resp = serde_json::Map::new();
+            resp.insert("ok".to_owned(), serde_json::json!(true));
+            resp.insert(
+                "id".to_owned(),
+                serde_json::json!(format_bot_send_id(None, &bot.id)),
+            );
+            resp.insert("bot_id".to_owned(), serde_json::json!(bot.id));
+            resp.insert("host_node".to_owned(), serde_json::json!(host_label));
+            resp.insert("session_id".to_owned(), serde_json::json!(target_sid));
+            resp.insert("event_id".to_owned(), serde_json::json!(event_id));
+            resp.insert("wake_count".to_owned(), serde_json::json!(bot.wake_count));
+            resp.insert("status".to_owned(), serde_json::json!("accepted"));
+            resp.insert("mode".to_owned(), serde_json::json!("bot_send"));
+            resp.insert("hop".to_owned(), serde_json::json!(next_hop));
+            resp.insert(
+                "leaf_id_before".to_owned(),
+                serde_json::json!(pre.leaf_id),
+            );
+            if let Some(ref mid) = issued_message_id {
+                resp.insert("message_id".to_owned(), serde_json::json!(mid));
+            }
+            if let Some(it) = effective_intent {
+                resp.insert("intent".to_owned(), serde_json::json!(it.as_str()));
+            }
+            if let Some(ref rt) = reply_to_display {
+                resp.insert("reply_to".to_owned(), serde_json::json!(rt));
+            }
+            report.apply_to_json(&mut resp);
+            Json(serde_json::Value::Object(resp)).into_response()
+        }
+        Ok(Err(msg)) => {
+            store.archive_event(&bot.id, &cur_path);
+            json_err(StatusCode::BAD_REQUEST, msg)
+        }
+        Err(err) => {
+            store.archive_event(&bot.id, &cur_path);
+            json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        }
+    }
+}
+
+/// Local first-class Bot Front Door endpoint (`POST /api/bots/{id}/send`), callable directly
+/// locally or cross-node over Hive PQ transport (`/api/nodes/{node}/api/bots/{id}/send`).
+pub(super) async fn api_send_bot_local(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<BotSendRequest>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    deliver_bot_send_in_store(state, BotStore::open_default(), headers, principal, raw_id, req)
+        .await
+}
+
+/// Cluster-wide logical Bot router (`POST /api/cluster/bots/send`), shared by `anix` MCP `send`
+/// and CLI `anix-agent bot send`.
+///
+/// Accepts `bot:<id>`, `<node>/bot:<id>`, `bot:<node>/<id>`, or bare `<id>` (plus optional
+/// `node` override). Local-first; transparently discovers and forwards across online Hive peers;
+/// returns `409 Conflict` with explicit disambiguation candidates when multiple remote nodes host
+/// the same Bot ID.
+pub(super) async fn api_send_bot_cluster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(mut req): Json<BotSendRequest>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let raw_target = req
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some(raw_target) = raw_target else {
+        return json_err(StatusCode::BAD_REQUEST, "`target` bot id is required");
+    };
+
+    let (parsed_node, bot_id) = match parse_send_target(&raw_target) {
+        Ok(ParsedSendTarget::Bot { node, bot_id }) => (node, bot_id),
+        Ok(ParsedSendTarget::Session {
+            node,
+            session_id: raw_slug,
+        }) => {
+            if let Some((n, b)) = raw_slug.split_once('/') {
+                match validate_bot_id(b) {
+                    Ok(valid) => {
+                        let norm_node = if n.trim().is_empty() || n.trim().eq_ignore_ascii_case("local")
+                        {
+                            None
+                        } else {
+                            Some(n.trim().to_owned())
+                        };
+                        (node.or(norm_node), valid)
+                    }
+                    Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+                }
+            } else {
+                match validate_bot_id(&raw_slug) {
+                    Ok(valid) => (node, valid),
+                    Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+                }
+            }
+        }
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+
+    let explicit_node = req
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+        .map(str::to_owned)
+        .or(parsed_node);
+
+    let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
+    let target_is_explicit_local = explicit_node.as_deref().is_some_and(|n| {
+        n.eq_ignore_ascii_case("local")
+            || local_node_id
+                .as_deref()
+                .is_some_and(|ln| ln.eq_ignore_ascii_case(n))
+    });
+
+    let store = BotStore::open_default();
+
+    let remote_node = if target_is_explicit_local {
+        None
+    } else if let Some(node) = explicit_node {
+        Some(node)
+    } else {
+        let local_exists = store.spec_path(&bot_id).is_file();
+        if local_exists {
+            None
+        } else if principal.is_admin()
+            && let Some(ref hive) = state.hive
+        {
+            let peers = super::cluster_events::discover_online_remote_workbench_peers(hive);
+            let mut hosts = lookup_remote_bot_hosts(hive, &peers, &bot_id).await;
+            if hosts.is_empty() && !peers.is_empty() {
+                // Force a fresh scan on cache miss so newly created remote bots route immediately.
+                hosts = lookup_remote_bot_hosts_fresh(hive, &peers, &bot_id).await;
+            }
+            match resolve_cluster_bot_route(false, &hosts) {
+                ClusterBotRoute::Local => None,
+                ClusterBotRoute::Remote(host) => Some(host),
+                ClusterBotRoute::NotFound => {
+                    return json_err(
+                        StatusCode::NOT_FOUND,
+                        format!("bot `{bot_id}` not found locally or on any online Hive node"),
+                    );
+                }
+                ClusterBotRoute::Ambiguous(candidates) => {
+                    let formatted: Vec<String> = candidates
+                        .iter()
+                        .map(|n| format_bot_send_id(Some(n), &bot_id))
+                        .collect();
+                    let example_slash = &formatted[0];
+                    let example_bot = format!("bot:{}/{bot_id}", candidates[0]);
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "ambiguous": true,
+                            "bot_id": bot_id,
+                            "candidates": formatted,
+                            "error": format!(
+                                "ambiguous bot `{bot_id}` exists on multiple Hive nodes ({}); specify a host explicitly as `{example_slash}` or `{example_bot}` (or pass `--node <node>`)",
+                                candidates.join(", ")
+                            ),
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        } else {
+            return json_err(
+                StatusCode::NOT_FOUND,
+                format!("bot `{bot_id}` not found"),
+            );
+        }
+    };
+
+    let Some(remote_node_id) = remote_node else {
+        return deliver_bot_send_in_store(state, store, headers, principal, bot_id, req).await;
+    };
+
+    if !principal.is_admin() {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "administrator permission required to route bot messages across Hive nodes",
+        );
+    }
+    let Some(ref hive) = state.hive else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Hive is disabled; cannot reach remote node `{remote_node_id}`"),
+        );
+    };
+
+    // Qualify local sender provenance before crossing nodes so target Bot gets a routable `reply_to`.
+    let qualified_from = qualify_local_sender_bot_or_session(
+        &store,
+        req.from_session.as_deref(),
+        local_node_id.as_deref(),
+        true,
+    );
+    req.from_session = qualified_from;
+
+    let forward_payload = serde_json::json!({
+        "text": req.text,
+        "from_session": req.from_session,
+        "hop": req.hop,
+        "intent": req.intent.map(|i| i.as_str()),
+        "message_id": req.message_id,
+        "in_reply_to": req.in_reply_to,
+        "delivery": req.delivery.map(|d| match d {
+            PromptDelivery::Steer => "steer",
+            PromptDelivery::Queue => "queue",
+        }),
+        "wait_s": req.wait_s,
+        "source": req.source,
+    });
+    let body_bytes = serde_json::to_vec(&forward_payload).unwrap_or_default();
+    let mut fwd_hdrs = HeaderMap::new();
+    fwd_hdrs.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    let timeout = Duration::from_secs(req.wait_s.unwrap_or(0).clamp(0, 1800).saturating_add(35));
+    let remote_path = format!("api/bots/{bot_id}/send");
+
+    match super::call_remote_node_http(
+        hive,
+        &remote_node_id,
+        "POST",
+        &remote_path,
+        &fwd_hdrs,
+        &body_bytes,
+        true,
+        timeout,
+        4 * 1024 * 1024,
+    )
+    .await
+    {
+        Ok((status, _, resp_body)) => {
+            if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&resp_body) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("node".to_owned(), serde_json::json!(remote_node_id));
+                    obj.insert("host_node".to_owned(), serde_json::json!(remote_node_id));
+                    obj.insert("bot_id".to_owned(), serde_json::json!(bot_id));
+                    if status.is_success() {
+                        obj.insert(
+                            "id".to_owned(),
+                            serde_json::json!(format_bot_send_id(Some(&remote_node_id), &bot_id)),
+                        );
+                    }
+                }
+                return (status, Json(val)).into_response();
+            }
+            (
+                status,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                resp_body,
+            )
+                .into_response()
+        }
+        Err(err) => json_err(
+            StatusCode::BAD_GATEWAY,
+            format!("failed forwarding bot send to `{remote_node_id}/bot:{bot_id}`: {err}"),
+        ),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2383,6 +3438,15 @@ async fn lookup_remote_bot_hosts(
     {
         return cached.by_bot_id.get(&key).cloned().unwrap_or_default();
     }
+    lookup_remote_bot_hosts_fresh(hive, peers, bot_id).await
+}
+
+async fn lookup_remote_bot_hosts_fresh(
+    hive: &super::HiveWebState,
+    peers: &[String],
+    bot_id: &str,
+) -> Vec<String> {
+    let key = bot_id.to_ascii_lowercase();
 
     let mut js: tokio::task::JoinSet<(String, Vec<String>)> = tokio::task::JoinSet::new();
     for peer in peers.iter().cloned() {
@@ -2457,11 +3521,7 @@ fn format_local_bot_mention_ref(
             })
         })
         .collect();
-    let sid = bot
-        .session_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
+    let mcp_send_id = format_bot_send_id(None, &bot.id);
     let payload = serde_json::json!({
         "kind": "bot",
         "bot_id": bot.id,
@@ -2470,16 +3530,11 @@ fn format_local_bot_mention_ref(
         "host_node": host_label,
         "enabled": bot.enabled,
         "acp_profile": bot.binding.acp_profile,
-        "session_id": sid,
         "open_goals": open_goals,
         "how_to_contact": {
-            "mcp_send_id": sid,
-            "wake_cli": format!("anix-agent bot wake {} \"<prompt>\"", bot.id),
-            "note": if sid.is_some() {
-                "Local Bot on this host. Call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for one-way handoff), or run `wake_cli`."
-            } else {
-                "Local Bot session is cold; run `wake_cli` to wake and message it."
-            },
+            "mcp_send_id": mcp_send_id,
+            "cli": format!("anix-agent bot send {} \"<message>\"", bot.id),
+            "note": "Call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for one-way handoff), or run `cli`. Cold wake and session roll-over are handled automatically.",
         },
     });
     serde_json::to_string_pretty(&payload).ok()
@@ -2489,6 +3544,7 @@ async fn fetch_remote_bot_mention_ref(
     hive: &super::HiveWebState,
     node_id: &str,
     bot_id: &str,
+    qualify_node: bool,
 ) -> Option<String> {
     let path = format!("api/bots/{bot_id}");
     let (status, _, body) = super::call_remote_node_http(
@@ -2509,11 +3565,20 @@ async fn fetch_remote_bot_mention_ref(
     }
     let detail = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
     let bot_obj = detail.get("bot")?;
-    let sid = bot_obj
-        .get("session_id")
+    let canon_id = bot_obj
+        .get("id")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty());
-    let mcp_send_id = sid.map(|s| format!("{node_id}:{s}"));
+        .unwrap_or(bot_id);
+    let mcp_send_id = if qualify_node {
+        format_bot_send_id(Some(node_id), canon_id)
+    } else {
+        format_bot_send_id(None, canon_id)
+    };
+    let cli = if qualify_node {
+        format!("anix-agent bot send --node {node_id} {canon_id} \"<message>\"")
+    } else {
+        format!("anix-agent bot send {canon_id} \"<message>\"")
+    };
     let open_goals: Vec<serde_json::Value> = detail
         .get("goals")
         .and_then(|v| v.as_array())
@@ -2538,23 +3603,18 @@ async fn fetch_remote_bot_mention_ref(
         .unwrap_or_default();
     let payload = serde_json::json!({
         "kind": "bot",
-        "bot_id": bot_obj.get("id").and_then(|v| v.as_str()).unwrap_or(bot_id),
-        "name": bot_obj.get("name").and_then(|v| v.as_str()).unwrap_or(bot_id),
+        "bot_id": canon_id,
+        "name": bot_obj.get("name").and_then(|v| v.as_str()).unwrap_or(canon_id),
         "description": bot_obj.get("description").and_then(|v| v.as_str()).unwrap_or(""),
         "host_node": node_id,
         "state": detail.get("state").and_then(|v| v.as_str()).unwrap_or("unknown"),
         "enabled": bot_obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
         "acp_profile": bot_obj.pointer("/binding/acp_profile"),
-        "session_id": sid,
         "open_goals": open_goals,
         "how_to_contact": {
             "mcp_send_id": mcp_send_id,
-            "wake_cli": format!("anix-agent hive exec {node_id} -- anix-agent bot wake {bot_id} \"<prompt>\""),
-            "note": if mcp_send_id.is_some() {
-                "Remote Bot on Hive peer. Prefer `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for one-way handoff); use `wake_cli` if you need a fresh wakeup event."
-            } else {
-                "Remote Bot session is cold; run `wake_cli` to wake and message it."
-            },
+            "cli": cli,
+            "note": "Remote Bot on Hive peer. Call `anix` MCP `send(id=mcp_send_id, message=\"...\", intent=\"request\", wait_s=0)` (or `intent=\"notice\"` for one-way handoff), or run `cli`. Routing, cold wake, and session roll-over are handled automatically.",
         },
     });
     serde_json::to_string_pretty(&payload).ok()
@@ -2719,7 +3779,7 @@ pub(super) async fn resolve_bot_mention_refs(
                     continue;
                 };
                 remote_tasks.spawn(async move {
-                    let body = fetch_remote_bot_mention_ref(&hive, &node_id, &bot_id).await;
+                    let body = fetch_remote_bot_mention_ref(&hive, &node_id, &bot_id, true).await;
                     (idx, raw_tok, body)
                 });
             }
@@ -2734,7 +3794,9 @@ pub(super) async fn resolve_bot_mention_refs(
                         return (idx, raw_tok, None);
                     }
                     let chosen = &hosts[0];
-                    let body = fetch_remote_bot_mention_ref(&hive, chosen, &bot_id).await;
+                    let ambiguous = hosts.len() > 1;
+                    let body =
+                        fetch_remote_bot_mention_ref(&hive, chosen, &bot_id, ambiguous).await;
                     (idx, raw_tok, body)
                 });
             }

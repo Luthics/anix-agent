@@ -399,6 +399,11 @@ pub(super) fn resolve_send_prompt_origin(
     }
     let (node_id, session_id) = if is_remote {
         let bare_sid = clean_from.map(|raw| {
+            if let Ok(workbench_proto::ParsedSendTarget::Bot { bot_id, .. }) =
+                workbench_proto::parse_send_target(raw)
+            {
+                return format!("bot:{bot_id}");
+            }
             raw.rsplit_once(':')
                 .map(|(_, sid)| sid.trim())
                 .filter(|s| !s.is_empty())
@@ -408,12 +413,20 @@ pub(super) fn resolve_send_prompt_origin(
         (Some(verified_caller), bare_sid)
     } else {
         match clean_from {
-            Some(raw) => match raw.split_once(':') {
-                Some((n, sid)) if !n.trim().is_empty() && !sid.trim().is_empty() => {
-                    (Some(n.trim().to_owned()), Some(sid.trim().to_owned()))
+            Some(raw) => {
+                if let Ok(workbench_proto::ParsedSendTarget::Bot { node, bot_id }) =
+                    workbench_proto::parse_send_target(raw)
+                {
+                    (node, Some(format!("bot:{bot_id}")))
+                } else {
+                    match raw.split_once(':') {
+                        Some((n, sid)) if !n.trim().is_empty() && !sid.trim().is_empty() => {
+                            (Some(n.trim().to_owned()), Some(sid.trim().to_owned()))
+                        }
+                        _ => (None, Some(raw.to_owned())),
+                    }
                 }
-                _ => (None, Some(raw.to_owned())),
-            },
+            }
             None => (None, None),
         }
     };

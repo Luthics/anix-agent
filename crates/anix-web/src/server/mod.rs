@@ -318,6 +318,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hive/stream", get(api_hive_stream))
         .route("/api/cluster/events", get(api_cluster_events))
         .route("/api/cluster/tasks", get(api_cluster_tasks))
+        .route("/api/cluster/bots", get(api_list_cluster_bots))
+        .route("/api/cluster/bots/send", post(api_send_bot_cluster))
         .route("/api/runtime/tasks", get(api_runtime_tasks))
         .route("/api/runtime/tasks/kill", post(api_runtime_task_kill))
         .route(
@@ -561,6 +563,7 @@ pub fn build_router(state: AppState) -> Router {
             get(api_list_bot_messages).post(api_create_bot_message),
         )
         .route("/api/bots/{id}/wake", post(api_wake_bot))
+        .route("/api/bots/{id}/send", post(api_send_bot_local))
         .route("/api/bots/{id}/timers", get(api_list_bot_timers))
         .route("/api/bots/{id}/timers/{timer_id}", delete(api_cancel_bot_timer))
         .route("/api/bots/{id}/outbox", post(api_bot_outbox))

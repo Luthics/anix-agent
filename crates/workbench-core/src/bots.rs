@@ -373,6 +373,7 @@ pub enum BotEventKind {
     Store,
     Hive,
     External,
+    Peer,
     RequestReply,
     CrashResume,
 }
@@ -388,6 +389,7 @@ impl BotEventKind {
             Self::Store => "store",
             Self::Hive => "hive",
             Self::External => "external",
+            Self::Peer => "peer",
             Self::RequestReply => "request_reply",
             Self::CrashResume => "crash_resume",
         }
@@ -1042,6 +1044,28 @@ impl BotStore {
             format!("failed publishing bot envelope: {e}")
         })?;
         Ok(true)
+    }
+
+    /// Atomically persist an immediate [`BotEnvelope`] directly into `inbox/cur/` so synchronous
+    /// `bot send` / MCP routing gains full crash-safe Maildir durability (recovered back into
+    /// `inbox/new/` by `requeue_stale_cur` on process crash) without racing the background
+    /// supervisor loop.
+    pub fn enqueue_and_claim_event(&self, env: &BotEnvelope) -> Result<PathBuf, String> {
+        let clean = validate_bot_id(&env.bot_id)?;
+        self.ensure_bot_layout(&clean)?;
+        let inbox = self.inbox_dir(&clean);
+        let file_name = format!("{:020}_{}.json", env.created_at_unix.max(0), env.id);
+        let tmp_path = inbox.join("tmp").join(&file_name);
+        let bytes = serde_json::to_vec_pretty(env)
+            .map_err(|e| format!("failed encoding bot envelope: {e}"))?;
+        write_file_atomic_0600(&tmp_path, &bytes)
+            .map_err(|e| format!("failed writing bot envelope tmp file: {e}"))?;
+        let cur_path = inbox.join("cur").join(&file_name);
+        fs::rename(&tmp_path, &cur_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("failed claiming bot envelope: {e}")
+        })?;
+        Ok(cur_path)
     }
 
     /// Schedule a one-shot future wakeup timer inside `bots/<id>/inbox/scheduled/`.
@@ -2057,6 +2081,7 @@ fn format_store_payload_summary(payload: &serde_json::Value) -> Option<String> {
 /// Format a Maildir [`BotEnvelope`] into a clear model-bound wakeup prompt with trust framing.
 pub fn format_bot_event_prompt(env: &BotEnvelope) -> String {
     let header = match env.kind {
+        BotEventKind::Peer => "[Bot Peer Message]",
         BotEventKind::RequestReply => "[Bot Request Response]",
         BotEventKind::CrashResume => "[Bot Crash/Restart Recovery]",
         _ => "[Bot Wakeup Event]",
@@ -2502,6 +2527,44 @@ mod tests {
         let post_upgrade = BotMessage::new("legacy", BotMessageKind::Proactive, "New after upgrade");
         store.append_message(&post_upgrade).unwrap();
         assert_eq!(store.message_summary("legacy").unread_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_enqueue_and_claim_peer_envelope_recovers_on_crash() {
+        let (dir, store) = temp_store("peer-cur");
+        let spec = BotSpec::new("ops", "Ops Bot").unwrap();
+        store.save(&spec).unwrap();
+
+        let mut env = BotEnvelope::new(
+            "ops",
+            BotEventKind::Peer,
+            BotEventTrust::Owner,
+            "luthicszhao-mb3:s-boss",
+            "check cluster status",
+        );
+        env.reply_session_id = Some("luthicszhao-mb3:s-boss".into());
+        let cur_path = store.enqueue_and_claim_event(&env).unwrap();
+        assert!(cur_path.is_file());
+        // Directly in `inbox/cur/`, so background supervisor does not double-claim from `inbox/new/`.
+        assert_eq!(store.pending_inbox_count("ops"), 0);
+
+        // If the daemon crashes before archiving, startup `requeue_stale_cur` moves it back to `inbox/new/`.
+        let requeued = store.requeue_stale_cur("ops");
+        assert_eq!(requeued, 1);
+        assert_eq!(store.pending_inbox_count("ops"), 1);
+
+        let (claimed_path, claimed_env) = store.claim_next_event("ops").expect("claimed peer env");
+        assert_eq!(claimed_env.kind, BotEventKind::Peer);
+        assert_eq!(claimed_env.prompt, "check cluster status");
+        assert_eq!(
+            claimed_env.reply_session_id.as_deref(),
+            Some("luthicszhao-mb3:s-boss")
+        );
+        assert!(format_bot_event_prompt(&claimed_env).contains("[Bot Peer Message]"));
+        store.archive_event("ops", &claimed_path);
+        assert_eq!(store.pending_inbox_count("ops"), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -23,8 +23,8 @@ use workbench_core::bots::{
     BotSpec, BotStore, validate_bot_id,
 };
 use workbench_proto::{
-    ApprovalPolicy, default_host_socket_path, host_web_socket_path, local_http_ipc_json,
-    now_unix_secs, parse_duration_secs, unix_secs_to_rfc3339,
+    AgentMessageIntent, ApprovalPolicy, default_host_socket_path, host_web_socket_path,
+    local_http_ipc_json, now_unix_secs, parse_duration_secs, unix_secs_to_rfc3339,
 };
 
 #[derive(Debug, Args)]
@@ -103,6 +103,47 @@ pub enum BotAction {
         prompt: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Send a message to a local or cluster Always-On bot through the Bot Front Door.
+    ///
+    /// Omit `--node` for local-first + transparent Hive cluster discovery. Supports logical IDs
+    /// (`<id>`, `bot:<id>`, `<node>/bot:<id>`, `bot:<node>/<id>`), cold wake, rollover continuity,
+    /// mid-turn `--steer`, and synchronous `--wait`.
+    Send {
+        /// Optional target Hive node (omit for local-first + automatic cluster discovery).
+        #[arg(long)]
+        node: Option<String>,
+        /// Peer protocol intent (`request`, `notice`, or `reply`).
+        #[arg(long)]
+        intent: Option<String>,
+        /// Original `message_id` when replying (`--intent reply`).
+        #[arg(long = "in-reply-to")]
+        in_reply_to: Option<String>,
+        /// Optional explicit sender session override (defaults to `$ANIX_SESSION_ID`).
+        #[arg(long)]
+        from: Option<String>,
+        /// Steer immediately into the active turn when busy (default for `request` / `notice`).
+        #[arg(long, conflicts_with = "queue")]
+        steer: bool,
+        /// Queue behind the active turn when busy.
+        #[arg(long, conflicts_with = "steer")]
+        queue: bool,
+        /// Wait synchronously for the turn to finish (optional seconds, default 120, max 1800).
+        #[arg(
+            long = "wait",
+            num_args = 0..=1,
+            default_missing_value = "120",
+            value_name = "SECS"
+        )]
+        wait: Option<u64>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+        /// Target bot ID (`<id>`, `bot:<id>`, `<node>/bot:<id>`, or `bot:<node>/<id>`).
+        bot_id: String,
+        /// Message text to deliver.
+        #[arg(required = true, num_args = 1..)]
+        message: Vec<String>,
     },
     /// Schedule a one-shot future wakeup timer in `inbox/scheduled/` (`--in 15m` or `--at <unix>`).
     Schedule {
@@ -653,6 +694,168 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("anix-agent bot wake: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BotAction::Send {
+            node,
+            intent,
+            in_reply_to,
+            from,
+            steer,
+            queue,
+            wait,
+            json,
+            bot_id,
+            message,
+        } => {
+            let text = message.join(" ");
+            let text_trimmed = text.trim();
+            if text_trimmed.is_empty() {
+                eprintln!("anix-agent bot send: message must not be empty");
+                return ExitCode::from(2);
+            }
+            let clean_in_reply_to = in_reply_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let env_from = std::env::var("ANIX_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let from_session = from
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(env_from);
+            let resolved_intent = match intent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => match AgentMessageIntent::parse_str(raw) {
+                    Some(
+                        i @ (AgentMessageIntent::Request
+                        | AgentMessageIntent::Notice
+                        | AgentMessageIntent::Reply),
+                    ) => Some(i),
+                    _ => {
+                        eprintln!(
+                            "anix-agent bot send: invalid `--intent` `{raw}` (expected `request`, `notice`, or `reply`)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                },
+                None if clean_in_reply_to.is_some() => Some(AgentMessageIntent::Reply),
+                None if from_session.is_some() => Some(AgentMessageIntent::Request),
+                None => None,
+            };
+            let delivery = if steer {
+                "steer"
+            } else if queue {
+                "queue"
+            } else if resolved_intent == Some(AgentMessageIntent::Reply) {
+                "queue"
+            } else {
+                "steer"
+            };
+            let wait_s = wait.filter(|&s| s > 0).map(|s| s.clamp(1, 1800));
+
+            let mut payload = serde_json::json!({
+                "target": bot_id.trim(),
+                "text": text_trimmed,
+                "delivery": delivery,
+                "source": "cli:bot-send",
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(n) = node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert("node".to_owned(), serde_json::json!(n));
+                }
+                if let Some(it) = resolved_intent {
+                    obj.insert("intent".to_owned(), serde_json::json!(it.as_str()));
+                }
+                if let Some(ref irt) = clean_in_reply_to {
+                    obj.insert("in_reply_to".to_owned(), serde_json::json!(irt));
+                }
+                if let Some(ref from_s) = from_session {
+                    obj.insert("from_session".to_owned(), serde_json::json!(from_s));
+                }
+                if let Some(w) = wait_s {
+                    obj.insert("wait_s".to_owned(), serde_json::json!(w));
+                }
+            }
+
+            let host_sock = default_host_socket_path();
+            let web_sock = host_web_socket_path(&host_sock);
+            let timeout = std::time::Duration::from_secs(wait_s.map_or(20, |s| s.saturating_add(40)));
+            let body_str = serde_json::to_string(&payload).unwrap_or_default();
+            match local_http_ipc_json(&web_sock, "POST", "/api/cluster/bots/send", Some(&body_str), timeout) {
+                Ok((status, resp_str)) => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&resp_str).ok();
+                    if !(200..300).contains(&status) {
+                        if json {
+                            println!("{resp_str}");
+                        } else {
+                            let err = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+                                .unwrap_or(resp_str.trim());
+                            eprintln!("anix-agent bot send failed (HTTP {status}): {err}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                    if json {
+                        if let Some(v) = parsed {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&v).unwrap_or(resp_str)
+                            );
+                        } else {
+                            println!("{resp_str}");
+                        }
+                    } else if let Some(v) = parsed {
+                        let id_disp = v
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(bot_id.trim());
+                        let host_disp = v
+                            .get("host_node")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("local");
+                        let delivery_disp = v
+                            .get("delivery")
+                            .and_then(|x| x.as_str())
+                            .or_else(|| v.get("status").and_then(|x| x.as_str()))
+                            .unwrap_or("accepted");
+                        let msg_id = v
+                            .get("message_id")
+                            .or_else(|| v.get("event_id"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        if wait_s.is_some()
+                            && let Some(final_text) = v
+                                .get("final_text")
+                                .or_else(|| v.get("summary"))
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                        {
+                            println!("{final_text}");
+                        } else {
+                            println!(
+                                "Delivered to `{id_disp}` on `{host_disp}` ({delivery_disp}{}).",
+                                if msg_id.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(", id={msg_id}")
+                                }
+                            );
+                        }
+                    } else {
+                        println!("{resp_str}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot send: local daemon unreachable ({err})");
                     ExitCode::FAILURE
                 }
             }
@@ -1601,5 +1804,112 @@ pub fn run_trigger(args: TriggerCliArgs) -> ExitCode {
             );
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestBotCli {
+        #[command(flatten)]
+        bot: BotCliArgs,
+    }
+
+    #[test]
+    fn bot_send_cli_parses_all_routing_intent_delivery_and_wait_flags() {
+        let parsed = TestBotCli::try_parse_from([
+            "bot",
+            "send",
+            "--node",
+            "debian-dev",
+            "--intent",
+            "request",
+            "--steer",
+            "--wait",
+            "45",
+            "--json",
+            "anix-agent",
+            "run",
+            "status",
+            "check",
+        ])
+        .expect("parse full bot send");
+        match parsed.bot.action {
+            BotAction::Send {
+                node,
+                intent,
+                in_reply_to,
+                steer,
+                queue,
+                wait,
+                json,
+                bot_id,
+                message,
+                ..
+            } => {
+                assert_eq!(node.as_deref(), Some("debian-dev"));
+                assert_eq!(intent.as_deref(), Some("request"));
+                assert!(in_reply_to.is_none());
+                assert!(steer);
+                assert!(!queue);
+                assert_eq!(wait, Some(45));
+                assert!(json);
+                assert_eq!(bot_id, "anix-agent");
+                assert_eq!(message, vec!["run", "status", "check"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Bare `--wait` after positional args defaults to 120s; `--queue` & `--in-reply-to` parse cleanly.
+        let reply = TestBotCli::try_parse_from([
+            "bot",
+            "send",
+            "--intent",
+            "reply",
+            "--in-reply-to",
+            "pm_abc123",
+            "--queue",
+            "debian-dev/bot:ops",
+            "all green",
+            "--wait",
+        ])
+        .expect("parse reply bot send");
+        match reply.bot.action {
+            BotAction::Send {
+                intent,
+                in_reply_to,
+                steer,
+                queue,
+                wait,
+                bot_id,
+                message,
+                ..
+            } => {
+                assert_eq!(intent.as_deref(), Some("reply"));
+                assert_eq!(in_reply_to.as_deref(), Some("pm_abc123"));
+                assert!(!steer);
+                assert!(queue);
+                assert_eq!(wait, Some(120));
+                assert_eq!(bot_id, "debian-dev/bot:ops");
+                assert_eq!(message, vec!["all green"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // `--steer` and `--queue` are mutually exclusive.
+        assert!(
+            TestBotCli::try_parse_from([
+                "bot",
+                "send",
+                "--steer",
+                "--queue",
+                "anix-agent",
+                "hi",
+            ])
+            .is_err()
+        );
     }
 }

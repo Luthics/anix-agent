@@ -13,7 +13,8 @@ pub(crate) fn build_mcp_instructions() -> String {
         "Running inside Anix Workbench (`anix-agent`){sid_hint}:\n\
          - Delegated subagents (local or remote Hive node, including restricted worker nodes): use `anix` MCP `delegate` (`workspace`: `direct` default or `worktree`; `policy`: `plan` read-only default, `ask`, or `auto`). When delegating to a remote `node` with write permission (`policy: ask|auto` or writable ACP mode), you MUST pass an explicit `cwd` on the target machine.\n\
          - Reactive ownership (whoever spawns a subagent owns it): delegated subagents automatically wake you up when they finish, ask a clarifying question, or request command approval — after delegating long-running work, end your turn to wait for automatic wakeup instead of polling `wait` in a loop. Answer subagent questions via `send`; review and resolve subagent approval requests via `approve` (or ask the user in your own reply if human judgment is required).\n\
-         - Peer-to-peer existing sessions (local or remote specialist agents): use `anix` MCP `send(id, message, intent=...)` (defaults to `wait_s: 0`, immediate delivery). Use `intent=\"request\"` when expecting a reply — the peer will actively call `send(id=reply_to, intent=\"reply\", in_reply_to=message_id, wait_s=0)` when done (normal text written inside the peer's session is NOT forwarded automatically, so never tell a peer to just reply in-session). Use `intent=\"notice\"` for one-way updates (no reply expected) and `intent=\"reply\"` to answer an incoming peer request.\n\
+         - Peer-to-peer sessions & Always-On Bots (local or remote): use `anix` MCP `send(id, message, intent=...)` (defaults to `wait_s: 0`, immediate delivery). Bots accept logical IDs `bot:<id>`, `<node>/bot:<id>`, or `bot:<node>/<id>` (auto-discovers across online Hive nodes, cold-wakes dormant bots, and survives session roll-over; check `list_agents` for visible cluster bots). Use `intent=\"request\"` when expecting a reply — the peer will actively call `send(id=reply_to, intent=\"reply\", in_reply_to=message_id, wait_s=0)` when done (normal text written inside the peer's session is NOT forwarded automatically, so never tell a peer to just reply in-session). Use `intent=\"notice\"` for one-way updates (no reply expected) and `intent=\"reply\"` to answer an incoming peer request.\n\
+         - First-class Bot CLI: `anix-agent bot send [--node <peer>] [--intent request|notice|reply] [--steer|--queue] [--wait [SECS]] [--json] <bot_id> \"<msg>\"` (local-first + cluster discovery, no `hive exec` needed).\n\
          - Asynchronous non-blocking user question: use `request_user_input_async(title, prompt, choices)` to pop up a persistent `ask_user` card in the user's chat window. It returns `{{\"accepted\": true, \"request_id\": \"...\"}}` immediately without blocking your turn — continue independent work or finish cleanly, and the user's reply will arrive later as an async turn.\n\
          - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive describe <node> [--json]`, `anix-agent hive call <node> <tool> --args '<json>' [--json]` (IoT/ESP32/Android edge devices), `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent hive inbox`.\n\
          - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send [--wait [SECS]] [--json] [--message-id <id>] [--steer] <id> \"<msg>\"` (use `--wait --json --message-id` for idempotent scripted turns, `--steer` to inject mid-turn without cancelling when busy, or `--notify` to report passively), `anix-agent session [--node <peer>] create|wait|cancel`.\n\
@@ -25,7 +26,7 @@ pub(crate) fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_agents",
-            "description": "List available coding agents (`codex`, `agy`, `claude`, `dsh`, native `anix`) and online Hive cluster nodes that accept cross-machine delegation via `delegate(node=...)`.",
+            "description": "List available coding agents (`codex`, `agy`, `claude`, `dsh`, native `anix`), visible local & cluster-online Always-On Bots (with ready-to-use logical `send` IDs like `bot:<id>` / `<node>/bot:<id>`), and online Hive cluster nodes that accept cross-machine delegation via `delegate(node=...)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -90,13 +91,13 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message to an existing local or remote peer session or delegated subagent (`id`, e.g. `s-abc123` or `luthics-yii:s-abc123`), preserving its conversation history and workspace. For peer sessions, normal in-session output is NOT auto-forwarded back: pass `intent: \"request\"` (default) when expecting an active reply via `send`, `intent: \"notice\"` for one-way updates, or `intent: \"reply\"` with `in_reply_to` when answering an earlier request. Defaults to `wait_s: 0` (returns immediate delivery receipt; do not treat delivery as task completion) and `steer: true` (except `intent: \"reply\"` defaults to `steer: false`). Inspect `delivery` / `queued` / `delivery_note` / `message_id` in the response.",
+            "description": "Send a message to an Always-On Bot (`bot:<id>`, `<node>/bot:<id>`, or `bot:<node>/<id>`) OR an existing local/remote peer session or delegated subagent (`s-abc123` or `<node>:s-abc123`), preserving conversation history and workspace. Bot logical IDs automatically route across online Hive nodes, enforce Bot permissions/filters, cold-wake dormant bots, and survive session roll-over. For peer sessions/bots, normal in-session output is NOT auto-forwarded back: pass `intent: \"request\"` (default) when expecting an active reply via `send`, `intent: \"notice\"` for one-way updates, or `intent: \"reply\"` with `in_reply_to` when answering an earlier request. Defaults to `wait_s: 0` (returns immediate delivery receipt; do not treat delivery as task completion) and `steer: true` (except `intent: \"reply\"` defaults to `steer: false`). Inspect `delivery` / `queued` / `delivery_note` / `message_id` in the response.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
-                        "description": "Existing session or subagent ID (local `s-...` or remote `<node>:s-...`)."
+                        "description": "Logical Bot ID (`bot:<id>`, `<node>/bot:<id>`, `bot:<node>/<id>`) OR existing session/subagent ID (`s-...` or `<node>:s-...`)."
                     },
                     "message": {
                         "type": "string",

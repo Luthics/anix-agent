@@ -45,12 +45,12 @@ pub use protocol::{
     BackgroundTaskSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HOST_CAPABILITIES,
     HostFrame, HostInfo, InstallAcpProfileRequest, InstallAcpProfileResponse, PROTOCOL_VERSION,
-    PromptDelivery, PromptOrigin, QueuedPromptSnapshot, RemoteChildRef, ServerEvent,
-    SessionListItem, SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto,
-    WalTreeResponse, WorkerSnapshot, extract_framed_prompt, format_model_prompt,
-    is_active_delegate_activity, is_active_mcp_tool_activity, is_delegated_session_item,
-    is_edge_device_peer, is_light_iot_peer, resolve_active_mcp_caller_session_id,
-    resolve_delegated_parent_session_id,
+    ParsedSendTarget, PromptDelivery, PromptOrigin, QueuedPromptSnapshot, RemoteChildRef,
+    ServerEvent, SessionListItem, SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto,
+    WalTreeResponse, WorkerSnapshot, extract_framed_prompt, format_bot_send_id,
+    format_model_prompt, is_active_delegate_activity, is_active_mcp_tool_activity,
+    is_delegated_session_item, is_edge_device_peer, is_light_iot_peer, parse_send_target,
+    resolve_active_mcp_caller_session_id, resolve_delegated_parent_session_id,
 };
 pub use time::{
     civil_from_days, days_from_civil, now_rfc3339, now_unix_secs, parse_duration_secs,
