@@ -3146,9 +3146,12 @@ a:hover {
 .anix-approval-outer {
   flex: none;
   min-height: 0;
+  width: 100%;
   padding: 6px calc(var(--anix-composer-side-clearance) + 16px) 10px;
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 
 .anix-approval-card {
@@ -3163,11 +3166,13 @@ a:hover {
   border-radius: var(--anix-radius-xl);
   background: var(--anix-specific-input-major);
   box-shadow: var(--anix-shadow-lv2);
+  text-align: left;
 }
 
 .anix-approval-card.is-elicitation {
   max-height: min(65vh, 600px);
   max-height: min(65dvh, 600px);
+  border-color: color-mix(in srgb, var(--anix-alias-state-business-primary) 42%, var(--anix-alias-border-l2));
 }
 
 .anix-approval-card.is-expanded {
@@ -3187,6 +3192,112 @@ a:hover {
   font-size: 13px;
   font-weight: 500;
   line-height: 18px;
+}
+
+.anix-approval-card.is-elicitation .anix-approval-strip {
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 11%, var(--anix-specific-input-major));
+  color: var(--anix-alias-state-business-primary);
+}
+
+.anix-approval-strip-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.anix-prompt-strip-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  background: color-mix(in srgb, currentColor 13%, transparent);
+  color: inherit;
+  white-space: nowrap;
+}
+
+.anix-prompt-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.anix-prompt-message {
+  font-size: 13px;
+  line-height: 1.52;
+  color: var(--anix-alias-label-secondary);
+  white-space: pre-wrap;
+}
+
+.anix-prompt-inline-code {
+  font-family: var(--anix-font-family-code);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--anix-alias-bg-tertiary);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-prompt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.anix-prompt-field-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-prompt-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.anix-prompt-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-base);
+  color: var(--anix-alias-label-primary);
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 110ms ease, background-color 110ms ease;
+}
+
+.anix-prompt-option:hover {
+  border-color: var(--anix-alias-border-l3);
+  background: var(--anix-alias-interactive-bg-hover);
+}
+
+.anix-prompt-option.is-selected {
+  border-color: color-mix(in srgb, var(--anix-alias-state-business-primary) 55%, var(--anix-alias-border-l2));
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 8%, var(--anix-alias-bg-base));
+}
+
+.anix-prompt-option input[type='radio'],
+.anix-prompt-option input[type='checkbox'] {
+  accent-color: var(--anix-alias-state-business-primary);
+  margin: 0;
+  flex: none;
+}
+
+.anix-prompt-text-input {
+  height: 34px;
+  font-size: 12.5px;
+}
+
+.anix-prompt-restricted {
+  font-size: 12px;
+  color: var(--anix-alias-label-tertiary);
 }
 
 .anix-approval-strip-meta {
@@ -15517,10 +15628,12 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   gap: 12px;
 }
 
-.anix-bots-welcome .anix-async-q-wrap {
+.anix-bots-welcome .anix-approval-outer {
+  padding: 0 var(--anix-composer-side-clearance) 2px;
+}
+
+.anix-bots-welcome .anix-approval-card {
   max-width: var(--anix-composer-card-max-width);
-  padding: 0 18px;
-  margin-bottom: 2px;
 }
 
 .anix-bots-welcome-composer {
@@ -15604,95 +15717,6 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   padding-top: 12px;
   margin-top: 6px;
   border-top: 0.5px solid var(--anix-alias-border-l2);
-}
-
-/* ============================================================================
-   Persistent Chat-Level Async Ask-User Cards (.anix-async-q-*)
-   ============================================================================ */
-.anix-async-q-wrap {
-  width: 100%;
-  max-width: var(--anix-composer-card-max-width);
-  margin: 0 auto 8px;
-  padding: 0 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.anix-async-q-code {
-  font-family: var(--anix-font-family-code);
-  font-size: 11.5px;
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--anix-alias-bg-tertiary);
-  color: var(--anix-alias-label-primary);
-}
-
-.anix-async-q-card {
-  padding: 12px 14px;
-  border-radius: 14px;
-  border: 0.5px solid color-mix(in srgb, var(--anix-alias-state-business-primary) 42%, var(--anix-alias-border-l3));
-  background: var(--anix-alias-bg-layer-1);
-  box-shadow: var(--anix-shadow-lv1);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  text-align: left;
-}
-
-.anix-async-q-card.is-propose {
-  border-color: color-mix(in srgb, var(--anix-alias-state-warn-primary) 50%, var(--anix-alias-border-l3));
-  background: color-mix(in srgb, var(--anix-alias-state-warn-primary) 6%, var(--anix-alias-bg-layer-1));
-}
-
-.anix-async-q-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.anix-async-q-title {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 7px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--anix-alias-label-primary);
-}
-
-.anix-async-q-ico {
-  color: var(--anix-alias-state-business-primary);
-  flex-shrink: 0;
-}
-
-.anix-async-q-prompt {
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--anix-alias-label-secondary);
-  white-space: pre-wrap;
-}
-
-.anix-async-q-choices {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.anix-async-q-input-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.anix-async-q-input-row .anix-input {
-  flex: 1 1 180px;
-  min-height: 32px;
-  padding: 5px 10px;
-  font-size: 12.5px;
 }
 
 @media (max-width: 960px) {
@@ -15821,12 +15845,22 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
     padding-inline: 8px !important;
   }
 
-  .anix-bot-pure-scroll {
-    padding: 16px 12px 24px;
+  .anix-approval-outer {
+    padding: 4px 10px 8px;
   }
 
-  .anix-async-q-wrap {
-    padding: 0 10px;
+  .anix-bots-welcome .anix-approval-outer {
+    padding: 0;
+  }
+
+  .anix-bot-goals-add-row {
+    flex-wrap: wrap;
+    padding: 7px 9px;
+  }
+
+  .anix-bot-goals-add-row .anix-bots-wake-input {
+    flex: 1 1 calc(100% - 28px);
+    min-width: 0;
   }
 }
 
@@ -15864,63 +15898,13 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   border-radius: 999px;
 }
 
-.anix-bot-pure-wrap {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.anix-bot-pure-wrap .anix-jump-btn {
+.anix-chat-frame.is-bot-pure .anix-jump-btn {
   left: auto;
   right: 24px;
   transform: none;
 }
 
-.anix-bot-pure-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 24px 20px 32px;
-}
-
-.anix-bot-pure-col {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.anix-bot-pure-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.anix-bot-pure-row.is-assistant {
-  gap: 6px;
-}
-
-.anix-bot-pure-assistant-body {
-  color: var(--anix-alias-label-primary);
-  line-height: 1.65;
-}
-
-.anix-bot-pure-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 22px;
-  opacity: 0;
-  transition: opacity 120ms ease;
-}
-
-.anix-bot-pure-row.is-assistant:hover .anix-bot-pure-actions,
-.anix-bot-pure-row.is-assistant:focus-within .anix-bot-pure-actions {
-  opacity: 1;
-}
-
-.anix-bot-pure-ts {
+.anix-bot-proactive-ts {
   font-size: 11px;
   color: var(--anix-alias-label-caption);
   white-space: nowrap;

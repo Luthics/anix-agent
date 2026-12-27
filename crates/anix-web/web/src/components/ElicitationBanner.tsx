@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { HelpCircle } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import type { ElicitationDecision, ElicitationSummary } from '../types';
+import { PromptCard, renderInlineCodeText } from './PromptCard';
 
 interface ElicitationBannerProps {
   elicitations: ElicitationSummary[];
@@ -150,159 +151,170 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
 
   return (
     <div className="anix-approval-outer">
-      <div className="anix-approval-card is-elicitation">
-        <div className="anix-approval-strip">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-            <HelpCircle size={15} />
-            <span>
-              Agent question [{front.worker_id}]
-              {elicitations.length > 1 ? ` · +${elicitations.length - 1} queued` : ''}
-            </span>
-          </span>
-        </div>
+      <PromptCard
+        tone="question"
+        icon={<HelpCircle size={15} style={{ flex: 'none' }} />}
+        title={
+          <>
+            Agent question [{front.worker_id}]
+            {elicitations.length > 1 ? ` · +${elicitations.length - 1} queued` : ''}
+          </>
+        }
+        body={
+          <div className="anix-prompt-stack">
+            {front.message && (
+              <div className="anix-prompt-message">{renderInlineCodeText(front.message)}</div>
+            )}
 
-        <div className="anix-approval-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {front.message && <div style={{ fontSize: 13, fontWeight: 500 }}>{front.message}</div>}
+            {front.mode === 'url' && front.url && (
+              <a
+                href={front.url}
+                target="_blank"
+                rel="noreferrer"
+                style={{ fontSize: 12.5, wordBreak: 'break-all' }}
+              >
+                {front.url}
+              </a>
+            )}
 
-          {front.mode === 'url' && front.url && (
-            <a
-              href={front.url}
-              target="_blank"
-              rel="noreferrer"
-              style={{ fontSize: 12.5, wordBreak: 'break-all' }}
-            >
-              {front.url}
-            </a>
-          )}
+            {fields.map((field) => (
+              <div key={field.key} className="anix-prompt-field">
+                <div className="anix-prompt-field-title">
+                  {field.title}
+                  {field.required ? ' *' : ''}
+                </div>
 
-          {fields.map((field) => (
-            <div key={field.key} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                {field.title}
-                {field.required ? ' *' : ''}
-              </div>
-
-              {field.kind === 'single' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  {field.options.map((opt) => (
-                    <label
-                      key={opt.value}
-                      style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}
-                    >
+                {field.kind === 'single' && (
+                  <div className="anix-prompt-options">
+                    {field.options.map((opt) => {
+                      const selected = values[field.key] === opt.value;
+                      return (
+                        <label
+                          key={opt.value}
+                          className={`anix-prompt-option${selected ? ' is-selected' : ''}`}
+                        >
+                          <input
+                            type="radio"
+                            name={`elc-${front.elicitation_id}-${field.key}`}
+                            checked={selected}
+                            onChange={() =>
+                              setValues((prev) => ({ ...prev, [field.key]: opt.value }))
+                            }
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      );
+                    })}
+                    {field.otherKey && (
                       <input
-                        type="radio"
-                        name={`elc-${front.elicitation_id}-${field.key}`}
-                        checked={values[field.key] === opt.value}
-                        onChange={() => setValues((prev) => ({ ...prev, [field.key]: opt.value }))}
+                        type="text"
+                        className="anix-modal-input anix-prompt-text-input"
+                        placeholder={t('elicitation.other_placeholder')}
+                        value={otherValues[field.otherKey] ?? ''}
+                        onChange={(e) => {
+                          const ok = field.otherKey!;
+                          setOtherValues((prev) => ({ ...prev, [ok]: e.target.value }));
+                        }}
                       />
-                      <span>{opt.label}</span>
-                    </label>
-                  ))}
-                  {field.otherKey && (
-                    <input
-                      type="text"
-                      className="anix-modal-input"
-                      style={{ height: 32, fontSize: 12.5, marginTop: 2 }}
-                      placeholder={t('elicitation.other_placeholder')}
-                      value={otherValues[field.otherKey] ?? ''}
-                      onChange={(e) => {
-                        const ok = field.otherKey!;
-                        setOtherValues((prev) => ({ ...prev, [ok]: e.target.value }));
-                      }}
-                    />
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
 
-              {field.kind === 'multi' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  {field.options.map((opt) => {
-                    const arr = Array.isArray(values[field.key])
-                      ? (values[field.key] as string[])
-                      : [];
-                    const checked = arr.includes(opt.value);
-                    return (
-                      <label
-                        key={opt.value}
-                        style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {
-                            const next = checked
-                              ? arr.filter((v) => v !== opt.value)
-                              : [...arr, opt.value];
-                            setValues((prev) => ({ ...prev, [field.key]: next }));
-                          }}
-                        />
-                        <span>{opt.label}</span>
-                      </label>
-                    );
-                  })}
-                  {field.otherKey && (
-                    <input
-                      type="text"
-                      className="anix-modal-input"
-                      style={{ height: 32, fontSize: 12.5, marginTop: 2 }}
-                      placeholder={t('elicitation.other_placeholder')}
-                      value={otherValues[field.otherKey] ?? ''}
-                      onChange={(e) => {
-                        const ok = field.otherKey!;
-                        setOtherValues((prev) => ({ ...prev, [ok]: e.target.value }));
-                      }}
-                    />
-                  )}
-                </div>
-              )}
+                {field.kind === 'multi' && (
+                  <div className="anix-prompt-options">
+                    {field.options.map((opt) => {
+                      const arr = Array.isArray(values[field.key])
+                        ? (values[field.key] as string[])
+                        : [];
+                      const checked = arr.includes(opt.value);
+                      return (
+                        <label
+                          key={opt.value}
+                          className={`anix-prompt-option${checked ? ' is-selected' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              const next = checked
+                                ? arr.filter((v) => v !== opt.value)
+                                : [...arr, opt.value];
+                              setValues((prev) => ({ ...prev, [field.key]: next }));
+                            }}
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      );
+                    })}
+                    {field.otherKey && (
+                      <input
+                        type="text"
+                        className="anix-modal-input anix-prompt-text-input"
+                        placeholder={t('elicitation.other_placeholder')}
+                        value={otherValues[field.otherKey] ?? ''}
+                        onChange={(e) => {
+                          const ok = field.otherKey!;
+                          setOtherValues((prev) => ({ ...prev, [ok]: e.target.value }));
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
 
-              {field.kind === 'boolean' && (
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                {field.kind === 'boolean' && (
+                  <label
+                    className={`anix-prompt-option${values[field.key] ? ' is-selected' : ''}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(values[field.key])}
+                      onChange={(e) =>
+                        setValues((prev) => ({ ...prev, [field.key]: e.target.checked }))
+                      }
+                    />
+                    <span>{values[field.key] ? t('common.yes') : t('common.no')}</span>
+                  </label>
+                )}
+
+                {field.kind === 'text' && (
                   <input
-                    type="checkbox"
-                    checked={Boolean(values[field.key])}
-                    onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.checked }))}
+                    type="text"
+                    className="anix-modal-input anix-prompt-text-input"
+                    value={String(values[field.key] ?? '')}
+                    onChange={(e) =>
+                      setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSubmit();
+                    }}
                   />
-                  <span>{values[field.key] ? t('common.yes') : t('common.no')}</span>
-                </label>
-              )}
-
-              {field.kind === 'text' && (
-                <input
-                  type="text"
-                  className="anix-modal-input"
-                  style={{ height: 34, fontSize: 12.5 }}
-                  value={String(values[field.key] ?? '')}
-                  onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSubmit();
-                  }}
-                />
-              )}
-            </div>
-          ))}
-        </div>
-
-        <div className="anix-approval-actions">
-          <button
-            type="button"
-            className="anix-btn-ghost"
-            onClick={() => onResolve(front.elicitation_id, { action: 'cancel' })}
-          >
-            {t('common.cancel')}
-          </button>
-          <button
-            type="button"
-            className="anix-btn-ghost danger"
-            onClick={() => onResolve(front.elicitation_id, { action: 'decline' })}
-          >
-            {t('elicitation.decline')}
-          </button>
-          <button type="button" className="anix-btn-primary" onClick={handleSubmit}>
-            {t('elicitation.submit')}
-          </button>
-        </div>
-      </div>
+                )}
+              </div>
+            ))}
+          </div>
+        }
+        actions={
+          <>
+            <button
+              type="button"
+              className="anix-btn-ghost"
+              onClick={() => onResolve(front.elicitation_id, { action: 'cancel' })}
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              className="anix-btn-ghost danger"
+              onClick={() => onResolve(front.elicitation_id, { action: 'decline' })}
+            >
+              {t('elicitation.decline')}
+            </button>
+            <button type="button" className="anix-btn-primary" onClick={handleSubmit}>
+              {t('elicitation.submit')}
+            </button>
+          </>
+        }
+      />
     </div>
   );
 }

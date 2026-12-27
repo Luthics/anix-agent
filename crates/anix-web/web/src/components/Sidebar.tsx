@@ -2007,7 +2007,7 @@ export function Sidebar({
                 color: 'var(--anix-alias-label-tertiary)',
               }}
             >
-              {query ? 'No matching sessions' : 'No sessions yet'}
+              {query ? t('sidebar.no_sessions') : t('sidebar.no_sessions_yet')}
             </div>
           ) : (
             /* ─────────────────── PROJECT FOLDER TREE VIEW (SCHEME A) ─────────────────── */

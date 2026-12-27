@@ -78,6 +78,7 @@ export const EN_MESSAGES = {
   'sidebar.mark_all_read_tip': 'Clear all {count} unread indicator(s) without opening',
   'sidebar.mark_unread': 'Mark as unread',
   'sidebar.no_sessions': 'No matching sessions',
+  'sidebar.no_sessions_yet': 'No sessions yet',
   'sidebar.show_more': 'Show {count} more',
   'sidebar.show_less': 'Show less',
   'sidebar.priority_empty': 'All caught up — no urgent approvals, replies, or active runs.',

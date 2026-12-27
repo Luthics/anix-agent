@@ -69,7 +69,7 @@ import type {
   SessionSnapshot,
 } from '../types';
 import { AsyncQuestionsBanner } from './AsyncQuestionsBanner';
-import { BotChatFeed } from './BotChatFeed';
+import { Timeline } from './Timeline';
 
 interface BotsViewProps {
   isMobile: boolean;
@@ -96,6 +96,8 @@ interface BotsViewProps {
   /** Approval / Elicitation banners rendered above the composer when active. */
   liveOverlaysSlot: ReactNode;
   liveComposerSlot: ReactNode;
+  /** Quote highlighted text from Bot pure chat directly into the composer. */
+  onQuoteText?: (quotedMarkdown: string) => void;
   /** Prefill composer when user interacts with a `:::ui` card inside Bot pure chat. */
   onPrefillReply?: (text: string) => void;
   /** Monotonic tick bumped on SSE / notification updates to refresh proactive messages & goals. */
@@ -162,6 +164,7 @@ export function BotsView({
   liveChatBound,
   liveOverlaysSlot,
   liveComposerSlot,
+  onQuoteText,
   onPrefillReply,
   refreshTick = 0,
   sessionQuestions,
@@ -1175,20 +1178,24 @@ export function BotsView({
               </div>
             )}
 
-            {/* Main Pure Minimalist Chat Area (BotChatFeed OR Clean Welcome Hero) */}
+            {/* Main Pure Minimalist Chat Area (unified Timeline in botView mode OR Clean Welcome Hero) */}
             <div className="anix-bots-chat-stage">
               {hasVisiblePureChat ? (
                 <>
-                  <BotChatFeed
-                    botName={detail.bot.name}
-                    botMessages={botMessages}
-                    goals={botGoals}
+                  <Timeline
                     snapshot={liveChatBound ? activeSnapshot : null}
                     activeNodeId={effectiveNodeId}
-                    onInspectSession={(sid) => {
-                      const target = sid || detail.bot.session_id;
-                      if (target) onOpenUnderlyingSession(effectiveNodeId, target);
+                    botView={{
+                      botId: detail.bot.id,
+                      botName: detail.bot.name,
+                      botMessages,
+                      goals: botGoals,
+                      onInspectSession: (sid) => {
+                        const target = sid || detail.bot.session_id;
+                        if (target) onOpenUnderlyingSession(effectiveNodeId, target);
+                      },
                     }}
+                    onQuoteText={onQuoteText}
                     onPrefillReply={onPrefillReply}
                   />
                   {liveOverlaysSlot}

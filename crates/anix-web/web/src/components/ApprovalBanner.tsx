@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Maximize2, Minimize2, ShieldAlert } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import type { ApprovalDecision, ApprovalSummary } from '../types';
+import { PromptCard } from './PromptCard';
 
 interface ApprovalBannerProps {
   approvals: ApprovalSummary[];
@@ -31,16 +32,18 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
 
   return (
     <div className="anix-approval-outer">
-      <div className={`anix-approval-card${isExpanded ? ' is-expanded' : ''}`}>
-        <div className="anix-approval-strip">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-            <ShieldAlert size={15} style={{ flex: 'none' }} />
-            <span>
-              Command approval required [{front.worker_id}]
-              {approvals.length > 1 ? ` · +${approvals.length - 1} queued` : ''}
-            </span>
-          </span>
-          <span className="anix-approval-strip-meta">
+      <PromptCard
+        tone="warn"
+        expanded={isExpanded}
+        icon={<ShieldAlert size={15} style={{ flex: 'none' }} />}
+        title={
+          <>
+            Command approval required [{front.worker_id}]
+            {approvals.length > 1 ? ` · +${approvals.length - 1} queued` : ''}
+          </>
+        }
+        meta={
+          <>
             <span className="anix-approval-cwd" title={front.cwd}>
               {front.cwd}
             </span>
@@ -54,11 +57,10 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 <span>{isExpanded ? 'Collapse' : `Expand (${lineCount}L)`}</span>
               </button>
             )}
-          </span>
-        </div>
-
-        <div className="anix-approval-body">
-          {isEditing ? (
+          </>
+        }
+        body={
+          isEditing ? (
             <>
               <textarea
                 className="anix-approval-editor"
@@ -77,30 +79,19 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                   }
                 }}
               />
-              <span className="anix-approval-editor-hint">
-                {t('approval.editor_hint')}
-              </span>
+              <span className="anix-approval-editor-hint">{t('approval.editor_hint')}</span>
             </>
           ) : (
             <pre className="anix-approval-cmd">$ {front.cmd}</pre>
-          )}
-        </div>
-
-        <div className="anix-approval-actions">
-          {isEditing ? (
+          )
+        }
+        actions={
+          isEditing ? (
             <>
-              <button
-                type="button"
-                className="anix-btn-ghost"
-                onClick={() => setEditingId(null)}
-              >
+              <button type="button" className="anix-btn-ghost" onClick={() => setEditingId(null)}>
                 {t('common.cancel')}
               </button>
-              <button
-                type="button"
-                className="anix-btn-primary"
-                onClick={submitEdited}
-              >
+              <button type="button" className="anix-btn-primary" onClick={submitEdited}>
                 {t('approval.run_edited')}
               </button>
             </>
@@ -139,7 +130,9 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                   <button
                     type="button"
                     className="anix-btn-ghost"
-                    onClick={() => onResolve(front.approval_id, { action: 'allow_always_persistent' })}
+                    onClick={() =>
+                      onResolve(front.approval_id, { action: 'allow_always_persistent' })
+                    }
                   >
                     {t('approval.always')}
                   </button>
@@ -153,9 +146,9 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 {t('approval.allow_once')}
               </button>
             </>
-          )}
-        </div>
-      </div>
+          )
+        }
+      />
     </div>
   );
 }

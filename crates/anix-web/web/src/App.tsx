@@ -2554,6 +2554,7 @@ export function App() {
               ) : null
             }
             liveComposerSlot={activeBotSessionBound ? composerElement('docked') : null}
+            onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
             onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}
             refreshTick={botRefreshTick + notifications.length}
             sessionQuestions={sessionQuestions}

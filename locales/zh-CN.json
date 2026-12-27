@@ -73,6 +73,7 @@
     "sidebar.mark_all_read_tip": "一键消除全部 {count} 条未读白点",
     "sidebar.mark_unread": "标为未读",
     "sidebar.no_sessions": "没有匹配的会话",
+    "sidebar.no_sessions_yet": "暂无会话",
     "sidebar.show_more": "展开其余 {count} 条",
     "sidebar.show_less": "收起",
     "sidebar.priority_empty": "全部已处理——当前没有待审批、未读回复或运行中的任务。",

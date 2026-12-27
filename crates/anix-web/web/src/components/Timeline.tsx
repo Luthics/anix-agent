@@ -2,11 +2,13 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
+  BellRing,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FilePenLine,
   FilePlus2,
   FileText,
@@ -23,13 +25,23 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Sparkles,
+  Target,
   Terminal,
   Wrench,
 } from 'lucide-react';
 import { resolveMediaUrl } from '../api';
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
+import { projectBotPureChat, type BotFeedEntry } from '../lib/botChatProjection';
 import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../lib/clipboard';
-import { fmtBytes, fmtDuration, fmtTokens, folderBaseName, shortModelLabel } from '../lib/format';
+import {
+  fmtBytes,
+  fmtDuration,
+  fmtRelativeTime,
+  fmtTokens,
+  folderBaseName,
+  shortModelLabel,
+} from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { splitMessageSegments } from '../lib/liveUi';
 import { renderMarkdownHtml, resolveMarkdownImageSrc } from '../lib/markdown';
@@ -50,13 +62,22 @@ import {
   type ProjectedProcessGroupRow,
   type ProjectedTurnSummaryRow,
 } from '../lib/transcriptProjection';
-import type { SessionSnapshot, TimelineItem } from '../types';
+import type { BotGoalDto, BotMessageDto, SessionSnapshot, TimelineItem } from '../types';
 import { FilePreviewModal, type FilePreviewTarget } from './FilePreviewModal';
 import { PlanChecklist } from './PlanChecklist';
 import { RunningTasksDrawer } from './RunningTasksDrawer';
 
+export interface BotTimelineViewConfig {
+  botId: string;
+  botName: string;
+  botMessages: BotMessageDto[];
+  goals: BotGoalDto[];
+  onInspectSession: (sessionId?: string) => void;
+}
+
 interface TimelineProps {
-  snapshot: SessionSnapshot;
+  snapshot: SessionSnapshot | null;
+  botView?: BotTimelineViewConfig | null;
   activeNodeId?: string | null;
   transcriptMode?: TranscriptMode;
   foldedReplies?: FoldedRepliesMode;
@@ -458,6 +479,63 @@ const MarkdownSegment = memo(function MarkdownSegment({
   return <div ref={bodyRef} dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
+const RichMessageContent = memo(function RichMessageContent({
+  text,
+  streaming,
+  nodeId,
+  sessionId,
+  onPrefillReply,
+}: {
+  text: string;
+  streaming: boolean;
+  nodeId?: string | null;
+  sessionId?: string | null;
+  onPrefillReply?: (text: string) => void;
+}) {
+  const displayText = useAdaptiveStreamingText(text, streaming);
+  const segments = useMemo(() => {
+    if (displayText.indexOf(':::') === -1) return null;
+    const parsed = splitMessageSegments(displayText);
+    return parsed.some((s) => s.kind === 'ui') ? parsed : null;
+  }, [displayText]);
+
+  if (segments) {
+    return (
+      <div className="anix-assistant-body">
+        {segments.map((seg, idx) =>
+          seg.kind === 'ui' ? (
+            <AnixLiveUi
+              key={`ui-${seg.blockIndex}`}
+              source={seg.source}
+              streaming={streaming}
+              closed={seg.closed}
+              onPrefillReply={onPrefillReply}
+            />
+          ) : (
+            <MarkdownSegment
+              key={`md-${idx}`}
+              text={seg.text}
+              streaming={streaming}
+              nodeId={nodeId}
+              sessionId={sessionId}
+            />
+          ),
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className="anix-assistant-body">
+      <MarkdownSegment
+        text={displayText}
+        streaming={streaming}
+        nodeId={nodeId}
+        sessionId={sessionId}
+      />
+    </div>
+  );
+});
+
 const AssistantRow = memo(function AssistantRow({
   text,
   streaming,
@@ -483,48 +561,17 @@ const AssistantRow = memo(function AssistantRow({
   outputTokens?: number | null;
   onPrefillReply?: (text: string) => void;
 }) {
-  const displayText = useAdaptiveStreamingText(text, streaming);
-  const segments = useMemo(() => {
-    if (displayText.indexOf(':::') === -1) return null;
-    const parsed = splitMessageSegments(displayText);
-    return parsed.some((s) => s.kind === 'ui') ? parsed : null;
-  }, [displayText]);
   const modelLabel = model ? shortModelLabel(provider || '', model) : '';
   const hasUsage = (inputTokens ?? 0) > 0 || (outputTokens ?? 0) > 0;
   return (
     <div>
-      {segments ? (
-        <div className="anix-assistant-body">
-          {segments.map((seg, idx) =>
-            seg.kind === 'ui' ? (
-              <AnixLiveUi
-                key={`ui-${seg.blockIndex}`}
-                source={seg.source}
-                streaming={streaming}
-                closed={seg.closed}
-                onPrefillReply={onPrefillReply}
-              />
-            ) : (
-              <MarkdownSegment
-                key={`md-${idx}`}
-                text={seg.text}
-                streaming={streaming}
-                nodeId={nodeId}
-                sessionId={sessionId}
-              />
-            ),
-          )}
-        </div>
-      ) : (
-        <div className="anix-assistant-body">
-          <MarkdownSegment
-            text={displayText}
-            streaming={streaming}
-            nodeId={nodeId}
-            sessionId={sessionId}
-          />
-        </div>
-      )}
+      <RichMessageContent
+        text={text}
+        streaming={streaming}
+        nodeId={nodeId}
+        sessionId={sessionId}
+        onPrefillReply={onPrefillReply}
+      />
       {!streaming && text.trim().length > 0 && (
         <div
           className={`anix-msg-actions${isLast ? ' visible' : ''}`}
@@ -542,6 +589,138 @@ const AssistantRow = memo(function AssistantRow({
           )}
         </div>
       )}
+    </div>
+  );
+});
+
+const BotFeedRow = memo(function BotFeedRow({
+  entry,
+  isLast,
+  goalTitles,
+  nodeId,
+  sessionId,
+  onInspectSession,
+  onPrefillReply,
+}: {
+  entry: BotFeedEntry;
+  isLast: boolean;
+  goalTitles: Map<string, string>;
+  nodeId?: string | null;
+  sessionId?: string | null;
+  onInspectSession: (sessionId?: string) => void;
+  onPrefillReply?: (text: string) => void;
+}) {
+  const { t } = useI18n();
+  if (entry.kind === 'rollover') {
+    return (
+      <div className="anix-bot-rollover-divider" role="separator">
+        <span className="anix-bot-rollover-line" />
+        <span className="anix-bot-rollover-pill">
+          <Layers size={11.5} />
+          <span>{entry.text || t('bots.rollover_btn')}</span>
+          {entry.previousSessionId && (
+            <button
+              type="button"
+              className="anix-bot-rollover-link"
+              onClick={() => onInspectSession(entry.previousSessionId ?? undefined)}
+              title={entry.previousSessionId}
+            >
+              <span>{t('bots.rollover_inspect_prev')}</span>
+              <ExternalLink size={10.5} />
+            </button>
+          )}
+        </span>
+        <span className="anix-bot-rollover-line" />
+      </div>
+    );
+  }
+
+  if (entry.kind === 'user') {
+    return (
+      <div className="anix-user-row">
+        <div className="anix-user-bubble">
+          {entry.media && entry.media.length > 0 && (
+            <div className="anix-user-media-grid">
+              {entry.media.map((m) => {
+                const src = resolveMediaUrl(m.url, nodeId ?? null);
+                return (
+                  <a
+                    key={m.id}
+                    href={src}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="anix-user-media-link"
+                    title={m.filename}
+                  >
+                    <img
+                      src={src}
+                      alt={m.filename}
+                      className="anix-user-media-img"
+                      loading="lazy"
+                    />
+                  </a>
+                );
+              })}
+            </div>
+          )}
+          {entry.text && <div>{entry.text}</div>}
+        </div>
+        <div className="anix-msg-actions">
+          <CopyIconButton text={entry.text} title={t('timeline.copy_message')} />
+        </div>
+      </div>
+    );
+  }
+
+  if (entry.kind === 'assistant') {
+    return (
+      <AssistantRow
+        text={entry.text}
+        streaming={Boolean(entry.streaming)}
+        isLast={isLast}
+        compactMetrics
+        nodeId={nodeId}
+        sessionId={sessionId}
+        onPrefillReply={onPrefillReply}
+      />
+    );
+  }
+
+  const level = entry.level || 'ambient';
+  const goalTitle = entry.goalId ? goalTitles.get(entry.goalId) : undefined;
+  return (
+    <div className={`anix-bot-proactive-card is-${level}`}>
+      <div className="anix-bot-proactive-head">
+        <span className="anix-bot-proactive-badge">
+          {level === 'interrupt' ? <BellRing size={11.5} /> : <Sparkles size={11.5} />}
+          <span>
+            {level === 'interrupt'
+              ? t('bots.proactive_interrupt')
+              : level === 'digest'
+                ? t('bots.proactive_digest')
+                : t('bots.proactive_badge')}
+          </span>
+        </span>
+        {entry.title && <span className="anix-bot-proactive-title">{entry.title}</span>}
+        {goalTitle && (
+          <span className="anix-bot-proactive-goal" title={goalTitle}>
+            <Target size={10.5} />
+            <span>{goalTitle}</span>
+          </span>
+        )}
+        <span className="anix-bot-proactive-spacer" />
+        {entry.ts && <span className="anix-bot-proactive-ts">{fmtRelativeTime(entry.ts)}</span>}
+        <CopyIconButton text={entry.text} title={t('timeline.copy_message')} />
+      </div>
+      <div className="anix-bot-proactive-body">
+        <RichMessageContent
+          text={entry.text}
+          streaming={false}
+          nodeId={nodeId}
+          sessionId={sessionId}
+          onPrefillReply={onPrefillReply}
+        />
+      </div>
     </div>
   );
 });
@@ -1158,6 +1337,7 @@ const TimelineRow = memo(function TimelineRow({
 
 export function Timeline({
   snapshot,
+  botView = null,
   activeNodeId = null,
   transcriptMode = 'standard',
   foldedReplies = 'all',
@@ -1210,12 +1390,22 @@ export function Timeline({
   const [expandedTurnIds, setExpandedTurnIds] = useState<Set<string>>(() => new Set());
   const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(() => new Set());
 
-  const items = snapshot.timeline.items;
-  const sessionId = snapshot.session_id;
-  const focusedWorker = snapshot.workers.find((w) => w.worker_id === snapshot.focused_worker);
+  const items = snapshot?.timeline.items ?? [];
+  const sessionId = snapshot?.session_id ?? '';
+  const focusedWorker = snapshot?.workers.find((w) => w.worker_id === snapshot.focused_worker);
   const isBusy = Boolean(focusedWorker?.busy);
   const acpProfile =
-    snapshot.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+    snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+  const resetScopeId = botView ? `bot:${botView.botId}` : sessionId;
+
+  const botGoalTitles = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!botView) return map;
+    for (const g of botView.goals) {
+      map.set(g.id, g.title);
+    }
+    return map;
+  }, [botView]);
 
   const { humanUserIndexByItemId, lastHumanUserItemId } = useMemo(() => {
     const map = new Map<string, number>();
@@ -1278,7 +1468,7 @@ export function Timeline({
       document.removeEventListener('selectionchange', clearIfCollapsed);
       el?.removeEventListener('scroll', onScrollHide);
     };
-  }, [onQuoteText, sessionId]);
+  }, [onQuoteText, resetScopeId]);
 
   const toggleExpanded = useCallback((id: string) => {
     setExpandedIds((prev) => {
@@ -1309,21 +1499,40 @@ export function Timeline({
 
   const projectedRows = useMemo(
     () =>
-      projectTimelineRows({
-        items,
-        isBusy,
-        mode: transcriptMode,
-        foldedReplies,
-        expandedTurnIds,
-        expandedGroupIds,
-      }),
-    [items, isBusy, transcriptMode, foldedReplies, expandedTurnIds, expandedGroupIds],
+      botView
+        ? []
+        : projectTimelineRows({
+            items,
+            isBusy,
+            mode: transcriptMode,
+            foldedReplies,
+            expandedTurnIds,
+            expandedGroupIds,
+          }),
+    [botView, items, isBusy, transcriptMode, foldedReplies, expandedTurnIds, expandedGroupIds],
   );
 
+  const botFeed = useMemo(
+    () => (botView ? projectBotPureChat(botView.botMessages, snapshot) : null),
+    [botView, snapshot],
+  );
+
+  const rowCount = botFeed ? botFeed.entries.length : projectedRows.length;
+
   const virtualizer = useVirtualizer({
-    count: projectedRows.length,
+    count: rowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: (i) => {
+      if (botFeed) {
+        const entry = botFeed.entries[i];
+        if (!entry) return 60;
+        if (entry.kind === 'rollover') return 36;
+        if (entry.kind === 'user') return 68;
+        if (entry.kind === 'proactive') {
+          return Math.min(360, Math.max(96, Math.ceil((entry.text.length || 120) / 3.2)));
+        }
+        return Math.min(440, Math.max(72, Math.ceil((entry.text.length || 120) / 3.5)));
+      }
       const row = projectedRows[i];
       if (!row) return 60;
       if (row.kind === 'turn_summary' || row.kind === 'process_group') return 30;
@@ -1336,7 +1545,7 @@ export function Timeline({
       return Math.min(440, Math.max(72, Math.ceil((it.text?.length || 120) / 3.5)));
     },
     overscan: 8,
-    getItemKey: (i) => projectedRows[i]?.key ?? i,
+    getItemKey: (i) => (botFeed ? botFeed.entries[i]?.id ?? i : projectedRows[i]?.key ?? i),
   });
 
   const totalSize = virtualizer.getTotalSize();
@@ -1385,33 +1594,34 @@ export function Timeline({
     setExpandedIds(new Set());
     setExpandedTurnIds(new Set());
     setExpandedGroupIds(new Set());
-    if (projectedRows.length > 0) {
-      virtualizer.scrollToIndex(projectedRows.length - 1, { align: 'end' });
+    if (rowCount > 0) {
+      virtualizer.scrollToIndex(rowCount - 1, { align: 'end' });
       pinScrollToBottom();
     } else {
       programmaticScrollRef.current = false;
     }
-  }, [sessionId, activeNodeId]);
+  }, [resetScopeId, activeNodeId]);
 
   // Preserve reading position after "Show earlier history" prepends older turns.
   useEffect(() => {
     const anchorId = anchorItemIdRef.current;
-    if (!anchorId) return;
+    if (!anchorId || botFeed) return;
     const idx = findProjectedRowIndexForItem(projectedRows, anchorId);
     if (idx > 0) {
       anchorItemIdRef.current = null;
       stickBottomRef.current = false;
       virtualizer.scrollToIndex(idx, { align: 'start' });
     }
-  }, [projectedRows, virtualizer]);
+  }, [projectedRows, botFeed, virtualizer]);
 
-  const lastSeq = snapshot.timeline.seq;
+  const lastSeq = snapshot?.timeline.seq ?? 0;
+  const botMsgCount = botView?.botMessages.length ?? 0;
   // Keep viewport pinned to the exact bottom as dynamic rows measure (`totalSize`), streaming
   // tokens arrive (`lastSeq`), or a newly opened session finishes hydrating.
   useLayoutEffect(() => {
-    if (!stickBottomRef.current || anchorItemIdRef.current || projectedRows.length === 0) return;
+    if (!stickBottomRef.current || anchorItemIdRef.current || rowCount === 0) return;
     pinScrollToBottom();
-  }, [sessionId, activeNodeId, totalSize, projectedRows.length, lastSeq, isBusy, pinScrollToBottom]);
+  }, [resetScopeId, activeNodeId, totalSize, rowCount, lastSeq, botMsgCount, isBusy, pinScrollToBottom]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -1435,7 +1645,7 @@ export function Timeline({
         stickBottomRef.current = false;
         onFollowingBottomChange?.(false);
       }
-      setShowJump(dist > 24 && projectedRows.length > 0);
+      setShowJump(dist > 24 && rowCount > 0);
       return;
     }
     const atBottom = dist < 48;
@@ -1446,9 +1656,9 @@ export function Timeline({
       }
       setShowJump(false);
     } else if (!stickBottomRef.current) {
-      setShowJump(projectedRows.length > 0);
+      setShowJump(rowCount > 0);
     }
-  }, [projectedRows.length, onFollowingBottomChange]);
+  }, [rowCount, onFollowingBottomChange]);
 
   const handleMediaLoadCapture = useCallback(
     (e: React.SyntheticEvent<HTMLDivElement>) => {
@@ -1466,11 +1676,11 @@ export function Timeline({
     stickBottomRef.current = true;
     onFollowingBottomChange?.(true);
     setShowJump(false);
-    if (projectedRows.length > 0) {
-      virtualizer.scrollToIndex(projectedRows.length - 1, { align: 'end' });
+    if (rowCount > 0) {
+      virtualizer.scrollToIndex(rowCount - 1, { align: 'end' });
     }
     pinScrollToBottom();
-  }, [projectedRows.length, virtualizer, pinScrollToBottom, onFollowingBottomChange]);
+  }, [rowCount, virtualizer, pinScrollToBottom, onFollowingBottomChange]);
 
   const handleContainerClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const rawEl = e.target as HTMLElement | null;
@@ -1570,7 +1780,7 @@ export function Timeline({
   }, []);
 
   return (
-    <div className="anix-chat-frame">
+    <div className={`anix-chat-frame${botView ? ' is-bot-pure' : ''}`}>
       <div
         ref={scrollRef}
         className="anix-chat-scroll"
@@ -1588,7 +1798,7 @@ export function Timeline({
         onClick={handleContainerClick}
       >
         <div className="anix-chat-column">
-          {snapshot.timeline.truncated && onLoadEarlier && (
+          {!botView && snapshot?.timeline.truncated && onLoadEarlier && (
             <div
               style={{
                 display: 'flex',
@@ -1625,7 +1835,7 @@ export function Timeline({
               </button>
             </div>
           )}
-          {snapshot.acp_replay_pending && (
+          {!botView && snapshot?.acp_replay_pending && (
             <div
               className="anix-running-footer"
               style={{ marginTop: 0, marginBottom: 16, paddingTop: 0 }}
@@ -1644,139 +1854,194 @@ export function Timeline({
               position: 'relative',
             }}
           >
-            {virtualizer.getVirtualItems().map((vRow) => {
-              const row = projectedRows[vRow.index];
-              if (!row) return null;
-              const isProcess =
-                row.kind === 'turn_summary' ||
-                row.kind === 'process_group' ||
-                row.item.kind === 'tool_call' ||
-                row.item.kind === 'reasoning' ||
-                row.item.kind === 'notice' ||
-                row.item.kind === 'compact';
-              const gapClass =
-                row.kind === 'turn_summary' && !row.open
-                  ? 'gap-turn-summary'
-                  : isProcess
-                    ? 'gap-process'
-                    : 'gap-response';
-              const nestedClass =
-                (row.kind === 'item' || row.kind === 'process_group') && row.nested
-                  ? ' nested'
-                  : '';
+            {botFeed && botView
+              ? virtualizer.getVirtualItems().map((vRow) => {
+                  const entry = botFeed.entries[vRow.index];
+                  if (!entry) return null;
+                  return (
+                    <div
+                      key={vRow.key}
+                      data-index={vRow.index}
+                      ref={virtualizer.measureElement}
+                      className="anix-flow-row gap-response"
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                    >
+                      <BotFeedRow
+                        entry={entry}
+                        isLast={vRow.index === botFeed.entries.length - 1}
+                        goalTitles={botGoalTitles}
+                        nodeId={activeNodeId}
+                        sessionId={sessionId || null}
+                        onInspectSession={botView.onInspectSession}
+                        onPrefillReply={onPrefillReply}
+                      />
+                    </div>
+                  );
+                })
+              : snapshot &&
+                virtualizer.getVirtualItems().map((vRow) => {
+                  const row = projectedRows[vRow.index];
+                  if (!row) return null;
+                  const isProcess =
+                    row.kind === 'turn_summary' ||
+                    row.kind === 'process_group' ||
+                    row.item.kind === 'tool_call' ||
+                    row.item.kind === 'reasoning' ||
+                    row.item.kind === 'notice' ||
+                    row.item.kind === 'compact';
+                  const gapClass =
+                    row.kind === 'turn_summary' && !row.open
+                      ? 'gap-turn-summary'
+                      : isProcess
+                        ? 'gap-process'
+                        : 'gap-response';
+                  const nestedClass =
+                    (row.kind === 'item' || row.kind === 'process_group') && row.nested
+                      ? ' nested'
+                      : '';
 
-              return (
-                <div
-                  key={vRow.key}
-                  data-index={vRow.index}
-                  ref={virtualizer.measureElement}
-                  className={`anix-flow-row ${gapClass}${nestedClass}`}
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    width: '100%',
-                    transform: `translateY(${vRow.start}px)`,
-                  }}
-                >
-                  {row.kind === 'turn_summary' ? (
-                    <TurnSummaryRow row={row} onToggle={toggleTurnExpanded} />
-                  ) : row.kind === 'process_group' ? (
-                    <ProcessGroupRow
-                      row={row}
-                      transcriptMode={transcriptMode}
-                      onToggle={toggleGroupExpanded}
-                    />
-                  ) : (
-                    <TimelineRow
-                      item={row.item}
-                      isLast={vRow.index === projectedRows.length - 1}
-                      compactMetrics={compactMetrics}
-                      nodeId={activeNodeId}
-                      sessionId={sessionId}
-                      expanded={
-                        ((row.item.kind === 'reasoning' && expandThinkingByDefault) ||
-                          (row.item.kind === 'tool_call' && expandToolsByDefault))
-                          ? !expandedIds.has(row.item.id)
-                          : expandedIds.has(row.item.id)
-                      }
-                      onToggleExpanded={toggleExpanded}
-                      onHydrateItem={onHydrateItem}
-                      onInspectCompaction={
-                        snapshot.capabilities.supports_wal_tree ? onInspectCompaction : undefined
-                      }
-                      humanTurnIndex={
-                        snapshot.timeline.truncated
-                          ? null
-                          : (humanUserIndexByItemId.get(row.item.id) ?? null)
-                      }
-                      canRewindMessage={Boolean(
-                        onRewindAndEditMessage &&
-                          snapshot.capabilities.supports_wal_tree &&
-                          snapshot.capabilities.supports_rewind &&
-                          !isBusy &&
-                          humanUserIndexByItemId.has(row.item.id),
+                  return (
+                    <div
+                      key={vRow.key}
+                      data-index={vRow.index}
+                      ref={virtualizer.measureElement}
+                      className={`anix-flow-row ${gapClass}${nestedClass}`}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                    >
+                      {row.kind === 'turn_summary' ? (
+                        <TurnSummaryRow row={row} onToggle={toggleTurnExpanded} />
+                      ) : row.kind === 'process_group' ? (
+                        <ProcessGroupRow
+                          row={row}
+                          transcriptMode={transcriptMode}
+                          onToggle={toggleGroupExpanded}
+                        />
+                      ) : (
+                        <TimelineRow
+                          item={row.item}
+                          isLast={vRow.index === projectedRows.length - 1}
+                          compactMetrics={compactMetrics}
+                          nodeId={activeNodeId}
+                          sessionId={sessionId}
+                          expanded={
+                            (row.item.kind === 'reasoning' && expandThinkingByDefault) ||
+                            (row.item.kind === 'tool_call' && expandToolsByDefault)
+                              ? !expandedIds.has(row.item.id)
+                              : expandedIds.has(row.item.id)
+                          }
+                          onToggleExpanded={toggleExpanded}
+                          onHydrateItem={onHydrateItem}
+                          onInspectCompaction={
+                            snapshot.capabilities.supports_wal_tree
+                              ? onInspectCompaction
+                              : undefined
+                          }
+                          humanTurnIndex={
+                            snapshot.timeline.truncated
+                              ? null
+                              : (humanUserIndexByItemId.get(row.item.id) ?? null)
+                          }
+                          canRewindMessage={Boolean(
+                            onRewindAndEditMessage &&
+                              snapshot.capabilities.supports_wal_tree &&
+                              snapshot.capabilities.supports_rewind &&
+                              !isBusy &&
+                              humanUserIndexByItemId.has(row.item.id),
+                          )}
+                          canForkMessage={Boolean(
+                            onForkFromMessage &&
+                              snapshot.capabilities.supports_fork &&
+                              !isBusy &&
+                              humanUserIndexByItemId.has(row.item.id) &&
+                              (snapshot.capabilities.supports_wal_tree ||
+                                row.item.id === lastHumanUserItemId),
+                          )}
+                          forkingSession={forkingSession}
+                          onRewindMessage={onRewindAndEditMessage}
+                          onForkMessage={onForkFromMessage}
+                          onPrefillReply={onPrefillReply}
+                        />
                       )}
-                      canForkMessage={Boolean(
-                        onForkFromMessage &&
-                          snapshot.capabilities.supports_fork &&
-                          !isBusy &&
-                          humanUserIndexByItemId.has(row.item.id) &&
-                          (snapshot.capabilities.supports_wal_tree ||
-                            row.item.id === lastHumanUserItemId),
-                      )}
-                      forkingSession={forkingSession}
-                      onRewindMessage={onRewindAndEditMessage}
-                      onForkMessage={onForkFromMessage}
-                      onPrefillReply={onPrefillReply}
-                    />
-                  )}
-                </div>
-              );
-            })}
+                    </div>
+                  );
+                })}
           </div>
 
-          {(() => {
-            const lastProjected = projectedRows[projectedRows.length - 1];
-            const hasTrailingLiveGroup =
-              transcriptMode !== 'detailed' &&
-              lastProjected?.kind === 'process_group' &&
-              lastProjected.running;
-            const hasBackgroundOrSubagent = Boolean(
-              (focusedWorker?.background_tasks?.length ?? 0) > 0 ||
-                (focusedWorker?.active_subagents?.length ?? 0) > 0,
-            );
-            const showFooter =
-              (isBusy || hasBackgroundOrSubagent) &&
-              !snapshot.acp_replay_pending &&
-              (!hasTrailingLiveGroup || Boolean(focusedWorker?.compacting) || hasBackgroundOrSubagent);
-            if (!showFooter) return null;
-            const footerLabel = focusedWorker?.compacting
-              ? 'Compacting context…'
-              : focusedWorker?.receiving_reasoning
-                ? transcriptMode === 'compact'
-                  ? 'Thinking…'
-                  : 'Thinking deeply…'
-                : focusedWorker?.active_tools.length
+          {botFeed && botView ? (
+            botFeed.showWorkingIndicator ? (
+              <div className="anix-bot-working-bar" role="status" aria-live="polite">
+                <Loader2 size={14} className="anix-spin anix-bot-working-ico" />
+                <span>
+                  {botFeed.workingInBackground ? t('bots.working_bg') : t('bots.working_direct')}
+                </span>
+                <button
+                  type="button"
+                  className="anix-bot-working-inspect"
+                  onClick={() => botView.onInspectSession()}
+                >
+                  <span>{t('bots.view_progress_link')}</span>
+                  <ExternalLink size={11} />
+                </button>
+              </div>
+            ) : null
+          ) : (
+            snapshot &&
+            (() => {
+              const lastProjected = projectedRows[projectedRows.length - 1];
+              const hasTrailingLiveGroup =
+                transcriptMode !== 'detailed' &&
+                lastProjected?.kind === 'process_group' &&
+                lastProjected.running;
+              const hasBackgroundOrSubagent = Boolean(
+                (focusedWorker?.background_tasks?.length ?? 0) > 0 ||
+                  (focusedWorker?.active_subagents?.length ?? 0) > 0,
+              );
+              const showFooter =
+                (isBusy || hasBackgroundOrSubagent) &&
+                !snapshot.acp_replay_pending &&
+                (!hasTrailingLiveGroup ||
+                  Boolean(focusedWorker?.compacting) ||
+                  hasBackgroundOrSubagent);
+              if (!showFooter) return null;
+              const footerLabel = focusedWorker?.compacting
+                ? 'Compacting context…'
+                : focusedWorker?.receiving_reasoning
                   ? transcriptMode === 'compact'
-                    ? `${liveLabelForCategory(focusedWorker.active_tools[0].category ?? 'tools')}…`
-                    : `Running ${focusedWorker.active_tools[0].name}…`
-                  : focusedWorker?.background_tasks?.length
-                    ? `Background: ${focusedWorker.background_tasks[0].title || focusedWorker.background_tasks[0].kind}…`
-                    : transcriptMode === 'compact'
-                      ? 'Working…'
-                      : 'Deep diving…';
-            return (
-              <RunningTasksDrawer
-                sessionId={sessionId}
-                activeNodeId={activeNodeId}
-                focusedWorker={focusedWorker}
-                footerLabel={footerLabel}
-                isBusy={isBusy}
-                onOpenTasksView={onOpenTasksView}
-              />
-            );
-          })()}
+                    ? 'Thinking…'
+                    : 'Thinking deeply…'
+                  : focusedWorker?.active_tools.length
+                    ? transcriptMode === 'compact'
+                      ? `${liveLabelForCategory(focusedWorker.active_tools[0].category ?? 'tools')}…`
+                      : `Running ${focusedWorker.active_tools[0].name}…`
+                    : focusedWorker?.background_tasks?.length
+                      ? `Background: ${focusedWorker.background_tasks[0].title || focusedWorker.background_tasks[0].kind}…`
+                      : transcriptMode === 'compact'
+                        ? 'Working…'
+                        : 'Deep diving…';
+              return (
+                <RunningTasksDrawer
+                  sessionId={sessionId}
+                  activeNodeId={activeNodeId}
+                  focusedWorker={focusedWorker}
+                  footerLabel={footerLabel}
+                  isBusy={isBusy}
+                  onOpenTasksView={onOpenTasksView}
+                />
+              );
+            })()
+          )}
         </div>
       </div>
 
@@ -1812,7 +2077,7 @@ export function Timeline({
       <FilePreviewModal
         target={previewTarget}
         nodeId={activeNodeId}
-        sessionId={snapshot.session_id}
+        sessionId={sessionId || null}
         onClose={() => setPreviewTarget(null)}
         onNavigate={(next) => setPreviewTarget(next)}
       />
