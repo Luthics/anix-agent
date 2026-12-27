@@ -48,10 +48,15 @@ export interface BotPureChatProjection {
   entries: BotFeedEntry[];
   /** Number of hidden background/system turns in the active session (useful for subtle tooltip). */
   hiddenBackgroundTurns: number;
-  /** True when the bot is actively working on the current session with no live streaming assistant bubble yet. */
+  /** True when the bot is actively working on the current session. */
   showWorkingIndicator: boolean;
   /** True when the active work appears to be a background wakeup rather than a direct user turn. */
   workingInBackground: boolean;
+  /**
+   * True when the most recent direct human turn finished (`!busy`) with raw underlying output
+   * but zero explicit `bot say` messages afterward (subtle hint to inspect the debug session).
+   */
+  silentTurnHint: boolean;
 }
 
 function parseTsMs(ts?: string | null, fallbackUnix?: number): number {
@@ -70,15 +75,16 @@ function isHumanOrigin(item: Extract<TimelineItem, { kind: 'user_message' }>): b
 }
 
 /**
- * Pure projection for the Bot's ultra-clean daily conversation view.
+ * Pure projection for the Bot's ultra-clean daily conversation view (Silent-by-Default · Explicit
+ * `bot say` Only).
  *
  * Rules:
- * 1. Preserves archived human/bot turns and subtle Roll-over dividers from `botMessages`.
- * 2. Shows explicit proactive messages sent by the Bot via `bot say` (`kind === 'proactive'`).
- * 3. From the active underlying `SessionSnapshot`, keeps ONLY direct human turns and each
- *    human turn's final (or currently streaming) `assistant_message`.
- * 4. Completely suppresses background wakeup envelopes (`workflow` / `agent` / `subagent`),
- *    intermediate `reasoning`, `tool_call`, and system `notice` clutter.
+ * 1. Preserves archived human/bot entries and subtle Roll-over dividers from `botMessages`.
+ * 2. Shows ONLY explicit Bot-to-Human messages sent via `anix-agent bot say` (`kind === 'proactive'`),
+ *    supporting multiple real-time messages within a single long-running turn.
+ * 3. From the active underlying `SessionSnapshot`, keeps ONLY direct human `user_message`s
+ *    (including mid-turn steering messages). Raw `assistant_message`, `reasoning`, `tool_call`,
+ *    and background wakeup envelopes stay strictly hidden inside the underlying debug session.
  */
 export function projectBotPureChat(
   botMessages: readonly BotMessageDto[],
@@ -141,11 +147,13 @@ export function projectBotPureChat(
     }
   }
 
-  // 2. Extract pure direct-human dialogue from the live active underlying session.
+  // 2. Extract ONLY direct human user prompts from the live active underlying session.
+  //    Raw assistant replies stay strictly in the debug session; bots speak via `bot say`.
   const currentShiftEntries: BotFeedEntry[] = [];
   let hiddenBackgroundTurns = 0;
   let lastTurnWasHuman = false;
-  let hasActiveStreamingReply = false;
+  let lastHumanTurnHadRawOutput = false;
+  let lastHumanUserMs = -1;
 
   if (snapshot && snapshot.timeline.items.length > 0) {
     const items = snapshot.timeline.items;
@@ -176,44 +184,34 @@ export function projectBotPureChat(
         continue;
       }
 
-      // Emit direct human message(s) in this turn (including steering follow-ups from human).
-      let finalAssistant: Extract<TimelineItem, { kind: 'assistant_message' }> | null = null;
+      let turnHadRawAssistant = false;
       for (const it of turn) {
         if (it.kind === 'user_message' && isHumanOrigin(it)) {
           if (it.text.trim() || (it.media && it.media.length > 0)) {
+            const ms = parseTsMs(it.ts);
+            if (ms >= lastHumanUserMs) {
+              lastHumanUserMs = ms;
+            }
             currentShiftEntries.push({
               kind: 'user',
               id: `live:${it.id}`,
               text: it.text,
               ts: it.ts,
-              sortMs: parseTsMs(it.ts),
+              sortMs: ms,
               media: it.media,
             });
           }
-        } else if (it.kind === 'assistant_message') {
-          if (it.text.trim().length > 0 || it.streaming) {
-            finalAssistant = it;
-          }
+        } else if (it.kind === 'assistant_message' && it.text.trim().length > 0) {
+          turnHadRawAssistant = true;
         }
       }
-
-      if (finalAssistant && finalAssistant.text.trim().length > 0) {
-        if (finalAssistant.streaming) {
-          hasActiveStreamingReply = true;
-        }
-        currentShiftEntries.push({
-          kind: 'assistant',
-          id: `live:${finalAssistant.id}`,
-          text: finalAssistant.text,
-          ts: finalAssistant.ts,
-          sortMs: parseTsMs(finalAssistant.ts),
-          streaming: Boolean(finalAssistant.streaming),
-        });
+      if (tIdx === rawTurns.length - 1) {
+        lastHumanTurnHadRawOutput = turnHadRawAssistant;
       }
     }
   }
 
-  // 3. Interleave post-rollover explicit proactive messages (`bot say`) cleanly with current shift.
+  // 3. Interleave post-rollover explicit `bot say` messages cleanly with human turns.
   const postProactive: BotFeedEntry[] = [];
   for (const m of postRollover) {
     if (m.kind !== 'proactive') continue;
@@ -234,7 +232,7 @@ export function projectBotPureChat(
   } else if (currentShiftEntries.length === 0) {
     entries.push(...postProactive);
   } else {
-    // Stable chronological merge preserving relative order within each stream.
+    // Stable chronological merge favoring human message on equal-second timestamps.
     let i = 0;
     let j = 0;
     while (i < currentShiftEntries.length && j < postProactive.length) {
@@ -249,13 +247,18 @@ export function projectBotPureChat(
   }
 
   const isBusy = Boolean(snapshot?.workers.some((w) => w.busy));
-  const showWorkingIndicator = isBusy && !hasActiveStreamingReply;
+  const showWorkingIndicator = isBusy;
   const workingInBackground = showWorkingIndicator && !lastTurnWasHuman;
+  const hasSayAfterLastHuman =
+    lastHumanUserMs >= 0 && postProactive.some((p) => p.sortMs >= lastHumanUserMs);
+  const silentTurnHint =
+    !isBusy && lastTurnWasHuman && lastHumanTurnHadRawOutput && !hasSayAfterLastHuman;
 
   return {
     entries,
     hiddenBackgroundTurns,
     showWorkingIndicator,
     workingInBackground,
+    silentTurnHint,
   };
 }

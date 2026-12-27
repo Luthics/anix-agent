@@ -42,6 +42,7 @@ import {
   deleteTrigger,
   ensureBotSession,
   fetchBotDetail,
+  fetchBotMessages,
   respondBotRequest,
   rolloverBotSession,
   toggleTrigger,
@@ -343,8 +344,10 @@ export function BotsView({
     void refreshDetail(selectedBotId, effectiveNodeId);
   }, [refreshDetail, selectedBotId, effectiveNodeId, refreshTick]);
 
-  // Gently refresh Bot messages/goals when underlying session finishes a turn
+  // Gently refresh Bot messages/goals when underlying session finishes a turn, AND stream
+  // mid-turn `bot say` replies live as soon as the session timeline advances while busy!
   const activeBusy = Boolean(activeSnapshot?.workers.some((w) => w.busy));
+  const activeTimelineSeq = activeSnapshot?.timeline.seq ?? 0;
   const prevBusyRef = useRef(activeBusy);
   useEffect(() => {
     if (prevBusyRef.current && !activeBusy && selectedBotId) {
@@ -352,6 +355,38 @@ export function BotsView({
     }
     prevBusyRef.current = activeBusy;
   }, [activeBusy, selectedBotId, refreshDetail]);
+
+  const refreshMessagesOnly = useCallback(
+    async (botId: string, targetNode: string | null) => {
+      try {
+        const res = await fetchBotMessages(botId, 200, targetNode);
+        setDetail((prev) =>
+          prev && prev.bot.id === botId ? { ...prev, messages: res.messages ?? [] } : prev,
+        );
+      } catch {
+        // Ignore transient poll errors while turn is running.
+      }
+    },
+    [],
+  );
+
+  // Instant mid-turn refresh whenever a tool call (like `anix-agent bot say`) advances timeline.seq.
+  useEffect(() => {
+    if (!selectedBotId || !activeBusy) return;
+    const timer = window.setTimeout(() => {
+      void refreshMessagesOnly(selectedBotId, effectiveNodeId);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [selectedBotId, effectiveNodeId, activeBusy, activeTimelineSeq, refreshMessagesOnly]);
+
+  // Lightweight fallback cadence while busy (captures background `bot say` even if seq pauses).
+  useEffect(() => {
+    if (!selectedBotId || !activeBusy) return;
+    const iv = window.setInterval(() => {
+      void refreshMessagesOnly(selectedBotId, effectiveNodeId);
+    }, 2500);
+    return () => window.clearInterval(iv);
+  }, [selectedBotId, effectiveNodeId, activeBusy, refreshMessagesOnly]);
 
   // Bind the active Bot's underlying persistent session to App's live WebSocket chat!
   useEffect(() => {

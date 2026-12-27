@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use workbench_core::bots::{BotExportScope, BotStore, build_bot_wakeup_context_with_goals};
+use workbench_core::bots::{
+    ANIX_BOT_RUNTIME_CTX_ID, ANIX_BOT_RUNTIME_CTX_VERSION, BotExportScope, BotStore,
+    build_bot_identity_context, build_bot_runtime_contract_prompt, build_bot_state_context,
+};
 use workbench_core::peer_store::PeerStore;
 use workbench_core::plugins::{
     InstalledPlugin, build_plugins_catalog_context, discover_plugins, resolve_contained_plugin_path,
@@ -338,7 +341,10 @@ impl WorkbenchEngine {
                 }
             }
 
-            // 2b. Always-On Bot incremental identity & MEMORY.md injection (`bot:<id>`).
+            // 2b. Always-On Bot 3-tier KV-Cache-friendly context injection:
+            //   Tier 1: `core:bot-runtime` (version-gated, 0 tokens until Anix runtime version bumps)
+            //   Tier 2: `bot:<id>:identity` (hash-gated on name/description/instructions/memory_path)
+            //   Tier 3: `bot:<id>:state` (hash-gated on dynamic Goals + MEMORY.md + rollover recap)
             if wid == "main"
                 && let Some(bot_id) = sess
                     .meta
@@ -359,6 +365,16 @@ impl WorkbenchEngine {
                     ctx_blocks.push(block);
                     meta_ctx_dirty = true;
                 }
+                let runtime_prompt = build_bot_runtime_contract_prompt();
+                if let Some(block) = apply_incremental_context(
+                    &mut sess.meta.injected_contexts,
+                    ANIX_BOT_RUNTIME_CTX_ID,
+                    ANIX_BOT_RUNTIME_CTX_VERSION,
+                    &runtime_prompt,
+                ) {
+                    ctx_blocks.push(block);
+                    meta_ctx_dirty = true;
+                }
                 let bot_store = BotStore::open_default();
                 if let Ok(bot_spec) = bot_store.load(bot_id) {
                     let mem_md = bot_store.read_memory(&bot_spec.id);
@@ -369,23 +385,34 @@ impl WorkbenchEngine {
                     } else {
                         bot_store.recent_rollover_recap(&bot_spec.id, 6)
                     };
-                    let bot_ctx = build_bot_wakeup_context_with_goals(
-                        &bot_spec,
-                        &mem_path,
-                        &mem_md,
-                        &open_goals,
-                        &rollover_recap,
-                    );
-                    let hash = context_content_hash(&bot_ctx);
-                    let ctx_key = format!("bot:{}", bot_spec.id);
+
+                    let identity_ctx = build_bot_identity_context(&bot_spec, &mem_path);
+                    let identity_hash = context_content_hash(&identity_ctx);
+                    let identity_key = format!("bot:{}:identity", bot_spec.id);
                     if let Some(block) = apply_incremental_context(
                         &mut sess.meta.injected_contexts,
-                        &ctx_key,
-                        &hash,
-                        &bot_ctx,
+                        &identity_key,
+                        &identity_hash,
+                        &identity_ctx,
                     ) {
                         ctx_blocks.push(block);
                         meta_ctx_dirty = true;
+                    }
+
+                    let state_ctx =
+                        build_bot_state_context(&open_goals, &rollover_recap, &mem_md);
+                    if !state_ctx.trim().is_empty() {
+                        let state_hash = context_content_hash(&state_ctx);
+                        let state_key = format!("bot:{}:state", bot_spec.id);
+                        if let Some(block) = apply_incremental_context(
+                            &mut sess.meta.injected_contexts,
+                            &state_key,
+                            &state_hash,
+                            &state_ctx,
+                        ) {
+                            ctx_blocks.push(block);
+                            meta_ctx_dirty = true;
+                        }
                     }
                 }
             }

@@ -47,7 +47,7 @@ function makeSnapshot(items: SessionSnapshot['timeline']['items'], busy = false)
 }
 
 describe('projectBotPureChat', () => {
-  it('hides background workflow turns, reasoning, and tools while keeping pure human dialogue + proactive bot say', () => {
+  it('stays silent by default (hiding raw assistant_message) and interleaves multiple mid-turn bot say messages chronologically', () => {
     const snap = makeSnapshot([
       {
         seq: 1,
@@ -95,33 +95,34 @@ describe('projectBotPureChat', () => {
       },
       {
         seq: 6,
-        id: 'hu-a1',
-        ts: '2026-12-27T02:00:02Z',
-        kind: 'assistant_message',
-        worker_id: 'main',
-        text: 'Let me run a quick command first.',
-      },
-      {
-        seq: 7,
         id: 'hu-t1',
         ts: '2026-12-27T02:00:03Z',
         kind: 'tool_call',
         worker_id: 'main',
         tool_call_id: 'tc2',
         name: 'shell',
-        cmd: 'ls',
+        cmd: 'anix-agent bot say curator "Got it, checking logs now..."',
       },
       {
-        seq: 8,
+        seq: 7,
         id: 'hu-a2',
-        ts: '2026-12-27T02:00:04Z',
+        ts: '2026-12-27T02:00:10Z',
         kind: 'assistant_message',
         worker_id: 'main',
-        text: 'All quiet — no new transcripts yet!',
+        text: 'Internal summary that must NEVER leak into clean Bot chat.',
       },
     ]);
 
     const botMessages: BotMessageDto[] = [
+      {
+        id: 'bm_ack',
+        bot_id: 'curator',
+        kind: 'proactive',
+        text: 'Got it, checking logs now...',
+        level: 'ambient',
+        created_at_unix: 1798336803,
+        ts: '2026-12-27T02:00:03Z',
+      },
       {
         id: 'bm_1',
         bot_id: 'curator',
@@ -137,11 +138,42 @@ describe('projectBotPureChat', () => {
 
     const res = projectBotPureChat(botMessages, snap);
     expect(res.hiddenBackgroundTurns).toBe(1);
-    expect(res.entries.map((e) => e.kind)).toEqual(['user', 'assistant', 'proactive']);
+    // Raw assistant_message is suppressed; only human prompt + explicit bot say messages appear!
+    expect(res.entries.map((e) => e.kind)).toEqual(['user', 'proactive', 'proactive']);
     expect(res.entries[0].text).toBe('hi, any updates?');
-    // Only final assistant reply of human turn is kept, not intermediate narration.
-    expect(res.entries[1].text).toBe('All quiet — no new transcripts yet!');
+    expect(res.entries[1].text).toBe('Got it, checking logs now...');
     expect(res.entries[2].text).toBe('Found 3 new meeting recordings and drafted the summary.');
+    expect(res.silentTurnHint).toBe(false);
+  });
+
+  it('surfaces silentTurnHint when a direct human turn ends with zero bot say calls', () => {
+    const snap = makeSnapshot(
+      [
+        {
+          seq: 1,
+          id: 'hu-1',
+          ts: '2026-12-27T02:00:00Z',
+          kind: 'user_message',
+          worker_id: 'main',
+          text: 'ping',
+          origin: { kind: 'human' },
+        },
+        {
+          seq: 2,
+          id: 'hu-a1',
+          ts: '2026-12-27T02:00:02Z',
+          kind: 'assistant_message',
+          worker_id: 'main',
+          text: 'Forgot to call bot say!',
+        },
+      ],
+      false,
+    );
+
+    const res = projectBotPureChat([], snap);
+    expect(res.entries.map((e) => e.kind)).toEqual(['user']);
+    expect(res.silentTurnHint).toBe(true);
+    expect(res.showWorkingIndicator).toBe(false);
   });
 
   it('preserves archived pre-rollover conversation seamlessly before live session messages', () => {

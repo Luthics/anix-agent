@@ -1988,14 +1988,15 @@ pub(super) async fn api_rollover_bot_session(
         let mut to_append: Vec<BotMessage> = Vec::new();
 
         if let Some(ref prev_sid) = old_sid {
+            // Under explicit `bot say`-only chat, Bot outward messages are already persisted as
+            // `Proactive` entries in `messages.jsonl`; only archive human `UserMessage` prompts so
+            // raw hidden debug assistant text never leaks into the clean Bot feed after rollover.
             let pairs = state_clone.engine.extract_pure_human_turns(prev_sid, 120);
             for (is_user, ts, text) in pairs {
-                let kind = if is_user {
-                    BotMessageKind::ArchiveUser
-                } else {
-                    BotMessageKind::ArchiveAssistant
-                };
-                let mut m = BotMessage::new(bot.id.clone(), kind, text);
+                if !is_user {
+                    continue;
+                }
+                let mut m = BotMessage::new(bot.id.clone(), BotMessageKind::ArchiveUser, text);
                 m.session_id = Some(prev_sid.clone());
                 if !ts.is_empty() {
                     m.ts = ts;

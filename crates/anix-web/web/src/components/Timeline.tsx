@@ -688,6 +688,21 @@ const BotFeedRow = memo(function BotFeedRow({
 
   const level = entry.level || 'ambient';
   const goalTitle = entry.goalId ? goalTitles.get(entry.goalId) : undefined;
+  // Plain everyday `bot say` replies (default ambient level without title/goal) render as sleek
+  // conversational prose, while titled, goal-tagged, digest, or urgent messages render as cards.
+  if (level === 'ambient' && !entry.title && !goalTitle) {
+    return (
+      <AssistantRow
+        text={entry.text}
+        streaming={false}
+        isLast={isLast}
+        compactMetrics
+        nodeId={nodeId}
+        sessionId={sessionId}
+        onPrefillReply={onPrefillReply}
+      />
+    );
+  }
   return (
     <div className={`anix-bot-proactive-card is-${level}`}>
       <div className="anix-bot-proactive-head">
@@ -1986,6 +2001,18 @@ export function Timeline({
                 <span>
                   {botFeed.workingInBackground ? t('bots.working_bg') : t('bots.working_direct')}
                 </span>
+                <button
+                  type="button"
+                  className="anix-bot-working-inspect"
+                  onClick={() => botView.onInspectSession()}
+                >
+                  <span>{t('bots.view_progress_link')}</span>
+                  <ExternalLink size={11} />
+                </button>
+              </div>
+            ) : botFeed.silentTurnHint ? (
+              <div className="anix-bot-working-bar" role="status" style={{ opacity: 0.78 }}>
+                <span>{t('bots.silent_turn_hint')}</span>
                 <button
                   type="button"
                   className="anix-bot-working-inspect"
