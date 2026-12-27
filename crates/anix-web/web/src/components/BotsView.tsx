@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Circle,
   Clock,
@@ -183,9 +184,24 @@ export function BotsView({
   const [rosterNodeFilter, setRosterNodeFilter] = useState<string | null>(null);
   const [createTargetNodeId, setCreateTargetNodeId] = useState<string | null>(null);
   const [detail, setDetail] = useState<BotDetailDto | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileRosterOpen, setMobileRosterOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('profile');
   const shellRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isMobile) setMobileRosterOpen(false);
+  }, [isMobile]);
+
+  useEffect(() => {
+    if (!mobileRosterOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileRosterOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileRosterOpen]);
   const [rosterWidth, setRosterWidth] = useState<number>(() => {
     try {
       const raw = Number(window.localStorage.getItem('anix.bots_roster_width.v1'));
@@ -317,8 +333,10 @@ export function BotsView({
     async (botId: string | null, hostOverride?: string | null) => {
       if (!botId) {
         setDetail(null);
+        setDetailLoading(false);
         return;
       }
+      setDetailLoading(true);
       const targetNode = hostOverride !== undefined ? hostOverride : effectiveNodeId;
       try {
         const d = await fetchBotDetail(botId, targetNode);
@@ -335,6 +353,8 @@ export function BotsView({
         setMemoryDraft(d.memory ?? '');
       } catch {
         setDetail(null);
+      } finally {
+        setDetailLoading(false);
       }
     },
     [effectiveNodeId],
@@ -635,6 +655,7 @@ export function BotsView({
   const openCreateModal = () => {
     const defaultHost =
       rosterNodeFilter && rosterNodeFilter !== localGatewayId ? rosterNodeFilter : null;
+    setMobileRosterOpen(false);
     setCreateTargetNodeId(defaultHost);
     setCreateOpen(true);
   };
@@ -840,16 +861,47 @@ export function BotsView({
     selectedEntry && !selectedEntry.isLocal
       ? selectedEntry.nodeId
       : effectiveNodeId;
+  // On mobile, never stack the Bot roster bar above the live chat:
+  // - When a Bot is selected (or loading), keep a single 48px chat header and open the roster as a bottom sheet on demand.
+  // - Only when no Bot is loaded/selected, render the roster full-screen as the landing list.
+  const showMobileFullRoster = isMobile && !detail && (!selectedBotId || !detailLoading);
+  const showMobileRosterSheet = isMobile && !showMobileFullRoster;
 
   return (
     <div ref={shellRef} className={`anix-bots-shell${rosterDragging ? ' is-resizing-col' : ''}`}>
-      {/* Column 2: Dynamic Context Secondary Pane — Cluster-Aggregated Bot Roster */}
-      <aside className="anix-bots-list-pane" style={isMobile ? undefined : { width: rosterWidth }}>
+      {showMobileRosterSheet && mobileRosterOpen && (
+        <div
+          className="anix-mobile-backdrop anix-bots-sheet-backdrop"
+          onClick={() => setMobileRosterOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Column 2: Desktop Secondary Pane / Mobile On-Demand Bottom Sheet */}
+      <aside
+        className={`anix-bots-list-pane${showMobileRosterSheet ? ` mobile-sheet${mobileRosterOpen ? ' open' : ''}` : ''}${showMobileFullRoster ? ' mobile-full' : ''}`}
+        style={isMobile ? undefined : { width: rosterWidth }}
+        aria-hidden={showMobileRosterSheet && !mobileRosterOpen ? true : undefined}
+      >
+        {showMobileRosterSheet && (
+          <div
+            className="anix-sheet-handle-row"
+            onClick={() => setMobileRosterOpen(false)}
+            aria-hidden="true"
+          >
+            <span className="anix-sheet-handle" />
+          </div>
+        )}
         <div className="anix-bots-list-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            {isMobile && (
-              <button type="button" className="anix-icon-btn" onClick={onOpenMobileMenu}>
-                <Menu size={16} />
+            {showMobileFullRoster && (
+              <button
+                type="button"
+                className="anix-icon-btn anix-mobile-menu-btn"
+                onClick={onOpenMobileMenu}
+                aria-label="Open menu"
+              >
+                <Menu size={18} />
               </button>
             )}
             <span className="anix-bots-list-title">{t('nav.bots')}</span>
@@ -878,6 +930,16 @@ export function BotsView({
             >
               <Plus size={15} />
             </button>
+            {showMobileRosterSheet && (
+              <button
+                type="button"
+                className="anix-icon-btn"
+                onClick={() => setMobileRosterOpen(false)}
+                aria-label={t('common.close')}
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -948,7 +1010,10 @@ export function BotsView({
                 >
                   <button
                     type="button"
-                    onClick={() => onSelectBot(item.bot.id, entry.hostNodeId)}
+                    onClick={() => {
+                      onSelectBot(item.bot.id, entry.hostNodeId);
+                      if (isMobile) setMobileRosterOpen(false);
+                    }}
                     className={`anix-bots-roster-item${active ? ' active' : ''}`}
                   >
                     <span className="anix-bots-avatar">
@@ -1023,44 +1088,107 @@ export function BotsView({
       )}
 
       {/* Column 3: Grok-Bot Standalone Live Chat Window */}
+      {!showMobileFullRoster && (
       <section className="anix-bots-chat-pane">
         {!detail ? (
-          <div className="anix-bots-chat-empty">
-            <span className="anix-bots-hero-avatar">
-              <Bot size={22} strokeWidth={1.7} />
-            </span>
-            <h2>{t('bots.title')}</h2>
-            <p>{t('bots.select_hint')}</p>
-            <button type="button" className="anix-btn primary" onClick={openCreateModal}>
-              <Plus size={14} />
-              <span>{t('bots.new_btn')}</span>
-            </button>
-          </div>
+          isMobile ? (
+            <>
+              <header className="anix-bots-chat-hdr">
+                <div className="anix-bots-chat-hdr-left">
+                  <button
+                    type="button"
+                    className="anix-icon-btn anix-mobile-menu-btn"
+                    onClick={onOpenMobileMenu}
+                    aria-label="Open menu"
+                  >
+                    <Menu size={18} />
+                  </button>
+                  <button
+                    type="button"
+                    className="anix-bots-mobile-switcher"
+                    onClick={() => setMobileRosterOpen(true)}
+                  >
+                    <span className="anix-bots-chat-name">
+                      {selectedEntry?.item.bot.name || t('nav.bots')}
+                    </span>
+                    <ChevronDown size={14} className="anix-bots-mobile-chevron" />
+                  </button>
+                </div>
+              </header>
+              <div className="anix-bots-chat-empty">
+                <span>{t('common.loading')}</span>
+              </div>
+            </>
+          ) : (
+            <div className="anix-bots-chat-empty">
+              <span className="anix-bots-hero-avatar">
+                <Bot size={22} strokeWidth={1.7} />
+              </span>
+              <h2>{t('bots.title')}</h2>
+              <p>{t('bots.select_hint')}</p>
+              <button type="button" className="anix-btn primary" onClick={openCreateModal}>
+                <Plus size={14} />
+                <span>{t('bots.new_btn')}</span>
+              </button>
+            </div>
+          )
         ) : (
           <>
             {/* Minimal Chat Header */}
             <header className="anix-bots-chat-hdr">
               <div className="anix-bots-chat-hdr-left">
-                <span className="anix-bots-avatar" style={{ marginTop: 0 }}>
-                  <Bot size={16} strokeWidth={1.8} />
-                  <span className={`anix-bots-avatar-dot ${detail.state}`} />
-                </span>
-                <div className="anix-bots-chat-hdr-copy">
-                  <div className="anix-bots-chat-hdr-row">
-                    <span className="anix-bots-chat-name">{detail.bot.name}</span>
-                    <span className={`anix-bots-state-pill ${detail.state}`}>
-                      <span className="dot" />
-                      {stateLabel(detail.state)}
+                {isMobile && (
+                  <button
+                    type="button"
+                    className="anix-icon-btn anix-mobile-menu-btn"
+                    onClick={onOpenMobileMenu}
+                    aria-label="Open menu"
+                  >
+                    <Menu size={18} />
+                  </button>
+                )}
+                {isMobile ? (
+                  <button
+                    type="button"
+                    data-testid="bot-mobile-switcher"
+                    className="anix-bots-mobile-switcher"
+                    aria-expanded={mobileRosterOpen}
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      setMobileRosterOpen(true);
+                    }}
+                  >
+                    <span className="anix-bots-avatar" style={{ marginTop: 0 }}>
+                      <Bot size={15} strokeWidth={1.8} />
+                      <span className={`anix-bots-avatar-dot ${detail.state}`} />
                     </span>
-                    <code className="anix-bots-slug-chip">@{detail.bot.id}</code>
-                    {activeHostDisplay && (
-                      <span className="anix-bots-host-chip" title={activeHostDisplay}>
-                        <Server size={10.5} />
-                        <span>{activeHostDisplay}</span>
-                      </span>
-                    )}
-                  </div>
-                </div>
+                    <span className="anix-bots-chat-name">{detail.bot.name}</span>
+                    <ChevronDown size={13.5} className="anix-bots-mobile-chevron" />
+                  </button>
+                ) : (
+                  <>
+                    <span className="anix-bots-avatar" style={{ marginTop: 0 }}>
+                      <Bot size={16} strokeWidth={1.8} />
+                      <span className={`anix-bots-avatar-dot ${detail.state}`} />
+                    </span>
+                    <div className="anix-bots-chat-hdr-copy">
+                      <div className="anix-bots-chat-hdr-row">
+                        <span className="anix-bots-chat-name">{detail.bot.name}</span>
+                        <span className={`anix-bots-state-pill ${detail.state}`}>
+                          <span className="dot" />
+                          {stateLabel(detail.state)}
+                        </span>
+                        <code className="anix-bots-slug-chip">@{detail.bot.id}</code>
+                        {activeHostDisplay && (
+                          <span className="anix-bots-host-chip" title={activeHostDisplay}>
+                            <Server size={10.5} />
+                            <span>{activeHostDisplay}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="anix-bots-chat-hdr-actions">
@@ -1095,7 +1223,7 @@ export function BotsView({
                 )}
                 <button
                   type="button"
-                  className={`anix-btn subtle sm${activeBotPinned ? ' is-active' : ''}`}
+                  className={`anix-btn subtle sm anix-bots-hdr-pin${activeBotPinned ? ' is-active' : ''}`}
                   title={activeBotPinned ? t('sidebar.nav_unpin') : t('sidebar.nav_pin')}
                   onClick={() => onTogglePinBot(detail.bot.id, effectiveNodeId)}
                 >
@@ -1105,7 +1233,10 @@ export function BotsView({
                   type="button"
                   data-testid="bot-config-btn"
                   className={`anix-btn sm anix-bots-hdr-btn${drawerOpen ? ' primary' : ''}`}
-                  onClick={() => setDrawerOpen((v) => !v)}
+                  onClick={() => {
+                    setMobileRosterOpen(false);
+                    setDrawerOpen((v) => !v);
+                  }}
                 >
                   <SlidersHorizontal size={13} />
                   <span className="anix-bots-hdr-btn-lbl">{t('bots.config_drawer_btn')}</span>
@@ -1429,8 +1560,16 @@ export function BotsView({
           </>
         )}
       </section>
+      )}
 
       {/* Collapsible Right Bot Config Drawer (default closed so chat is pure) */}
+      {detail && drawerOpen && isMobile && (
+        <div
+          className="anix-mobile-backdrop anix-bots-drawer-backdrop"
+          onClick={() => setDrawerOpen(false)}
+          aria-hidden="true"
+        />
+      )}
       {detail && drawerOpen && (
         <aside className="anix-bots-drawer" aria-label={t('bots.config_drawer_btn')}>
           <div className="anix-bots-drawer-hdr">

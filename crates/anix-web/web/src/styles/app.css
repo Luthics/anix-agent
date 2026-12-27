@@ -15731,82 +15731,96 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   }
 }
 
+.anix-bots-sheet-backdrop {
+  z-index: 55;
+}
+
+.anix-bots-drawer-backdrop {
+  z-index: 115;
+}
+
+.anix-bots-mobile-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px 4px 4px;
+  border-radius: 10px;
+  border: none;
+  background: transparent;
+  color: var(--anix-alias-label-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 110ms ease;
+}
+
+.anix-bots-mobile-switcher:hover,
+.anix-bots-mobile-switcher:active {
+  background: var(--anix-alias-interactive-bg-hover);
+}
+
+.anix-bots-mobile-chevron {
+  flex-shrink: 0;
+  color: var(--anix-alias-label-tertiary);
+}
+
 @media (max-width: 768px) {
-  .anix-bots-shell {
-    flex-direction: column;
-  }
-
-  .anix-bots-list-pane {
+  .anix-bots-list-pane.mobile-full {
     width: 100% !important;
-    max-height: none;
+    flex: 1;
     border-right: none;
-    border-bottom: 0.5px solid var(--anix-alias-border-l2);
+    border-bottom: none;
   }
 
-  .anix-bots-list-hdr {
+  .anix-bots-list-pane.mobile-sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    width: 100% !important;
+    max-height: 76dvh;
+    border-right: none;
+    border-top: 0.5px solid var(--anix-alias-border-l3);
+    border-radius: 18px 18px 0 0;
+    box-shadow: none;
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    transform: translateY(105%);
+    pointer-events: none;
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .anix-bots-list-pane.mobile-sheet.open {
+    box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.28);
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  .anix-bots-list-pane.mobile-sheet .anix-bots-list-hdr {
     height: 44px;
-    padding: 0 10px 0 10px;
+    padding: 0 10px 0 16px;
   }
 
-  .anix-bots-list-scroll {
-    flex-direction: row;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding: 6px 10px 8px;
-    gap: 6px;
-    scrollbar-width: none;
+  .anix-bots-list-pane.mobile-full .anix-bots-list-hdr {
+    height: 48px;
+    padding: 0 10px;
   }
 
-  .anix-bots-list-scroll::-webkit-scrollbar {
-    display: none;
-  }
-
-  .anix-bots-roster-wrap {
-    flex-shrink: 0;
-  }
-
-  .anix-bots-roster-wrap .anix-bots-roster-item {
-    width: auto;
-    padding: 6px 10px;
-    gap: 7px;
-    border-radius: 999px;
-    border: 0.5px solid var(--anix-alias-border-l2);
-    background: var(--anix-alias-bg-base);
-  }
-
-  .anix-bots-roster-wrap .anix-bots-roster-item.active {
-    background: var(--anix-specific-sidebar-nav-item-active);
-    border-color: var(--anix-alias-border-l3);
-  }
-
-  .anix-bots-roster-meta-row,
-  .anix-bots-roster-slug,
-  .anix-bots-roster-pin {
-    display: none !important;
-  }
-
-  .anix-bots-roster-wrap .anix-bots-avatar {
-    width: 22px;
-    height: 22px;
-    border-radius: 7px;
-  }
-
-  .anix-bots-roster-wrap .anix-bots-avatar svg {
-    width: 13px;
-    height: 13px;
+  .anix-bots-list-pane .anix-bots-roster-pin {
+    opacity: 0.72;
   }
 
   .anix-bots-chat-hdr {
     height: 48px;
     padding: 0 10px;
-    gap: 8px;
+    gap: 6px;
     flex-wrap: nowrap;
     overflow: hidden;
   }
 
   .anix-bots-chat-hdr-left {
-    gap: 8px;
+    gap: 4px;
     flex: 1;
     min-width: 0;
   }
@@ -15823,17 +15837,26 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   }
 
   .anix-bots-chat-name {
-    font-size: 13.5px;
+    font-size: 14px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
   }
 
+  .anix-bots-mobile-switcher .anix-bots-avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    flex-shrink: 0;
+  }
+
   .anix-bots-slug-chip,
   .anix-bots-state-pill,
+  .anix-bots-host-chip,
   .anix-bots-hdr-btn-lbl,
-  .anix-bots-hdr-ext {
+  .anix-bots-hdr-ext,
+  .anix-bots-hdr-pin {
     display: none !important;
   }
 
