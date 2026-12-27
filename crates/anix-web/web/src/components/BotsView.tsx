@@ -42,7 +42,6 @@ import {
   deleteTrigger,
   ensureBotSession,
   fetchBotDetail,
-  fetchBots,
   respondBotRequest,
   rolloverBotSession,
   toggleTrigger,
@@ -52,6 +51,12 @@ import {
   upsertTrigger,
   wakeBot,
 } from '../api';
+import {
+  botEntryKey,
+  botEntryMatches,
+  filterClusterBots,
+  type ClusterBotEntry,
+} from '../hooks/useClusterBots';
 import { projectBotPureChat } from '../lib/botChatProjection';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtBytes, fmtRelativeTime } from '../lib/format';
@@ -62,7 +67,6 @@ import type {
   BotDetailDto,
   BotGoalDto,
   BotGoalStatus,
-  BotListItemDto,
   BotRequestDto,
   BotRuntimeState,
   GlobalMeshNode,
@@ -76,16 +80,17 @@ interface BotsViewProps {
   onOpenMobileMenu: () => void;
   gateways: GlobalMeshNode[];
   localGatewayId: string | null;
+  /** Host node of the currently selected Bot (`null` = local host). */
   selectedNodeId: string | null;
-  onSelectNodeId: (nodeId: string | null) => void;
   selectedBotId: string | null;
-  onSelectBotId: (botId: string | null) => void;
-  /** Live bots list synced from App (shared with PrimaryRail). */
-  bots: BotListItemDto[];
-  onBotsChanged: () => void;
-  /** Pinned nav IDs in the PrimaryRail so any bot can be pinned/unpinned directly. */
+  onSelectBot: (botId: string | null, hostNodeId: string | null) => void;
+  /** Cluster-aggregated live bots list synced from App (shared with PrimaryRail & Cmd+K). */
+  bots: ClusterBotEntry[];
+  botsLoading?: boolean;
+  onRefreshBots: (targetHostNodeId?: string | null | 'all') => Promise<void>;
+  /** Pinned nav IDs in the PrimaryRail so any bot (local or remote) can be pinned/unpinned directly. */
   pinnedNavIds: ReadonlySet<string>;
-  onTogglePinBot: (botId: string) => void;
+  onTogglePinBot: (botId: string, hostNodeId?: string | null) => void;
   /** Notify App of the currently viewed bot's bound session so live WebSocket chat binds to it. */
   onBindBotSession: (hostNodeId: string | null, sessionId: string | null) => void;
   /** Escape hatch: jump straight to the underlying debug Session (thoughts, tools, raw wakeups). */
@@ -151,11 +156,11 @@ export function BotsView({
   gateways,
   localGatewayId,
   selectedNodeId,
-  onSelectNodeId,
   selectedBotId,
-  onSelectBotId,
-  bots: externalBots,
-  onBotsChanged,
+  onSelectBot,
+  bots: clusterBots,
+  botsLoading = false,
+  onRefreshBots,
   pinnedNavIds,
   onTogglePinBot,
   onBindBotSession,
@@ -173,8 +178,9 @@ export function BotsView({
   onToast,
 }: BotsViewProps) {
   const { t } = useI18n();
-  const [localBots, setLocalBots] = useState<BotListItemDto[]>(externalBots);
-  const [loading, setLoading] = useState(externalBots.length === 0);
+  /** Optional node filter for the roster (`null` = All online nodes aggregated). */
+  const [rosterNodeFilter, setRosterNodeFilter] = useState<string | null>(null);
+  const [createTargetNodeId, setCreateTargetNodeId] = useState<string | null>(null);
   const [detail, setDetail] = useState<BotDetailDto | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('profile');
@@ -275,39 +281,46 @@ export function BotsView({
 
   const effectiveNodeId = selectedNodeId === localGatewayId ? null : selectedNodeId;
 
-  useEffect(() => {
-    if (effectiveNodeId === null && externalBots.length > 0) {
-      setLocalBots(externalBots);
-      setLoading(false);
-    }
-  }, [effectiveNodeId, externalBots]);
+  const visibleBots = useMemo(
+    () => filterClusterBots(clusterBots, rosterNodeFilter),
+    [clusterBots, rosterNodeFilter],
+  );
 
-  const refreshList = useCallback(async () => {
-    try {
-      const res = await fetchBots(effectiveNodeId);
-      const list = res.bots ?? [];
-      setLocalBots(list);
-      if (!selectedBotId && list.length > 0) {
-        onSelectBotId(list[0].bot.id);
-      }
-      if (effectiveNodeId === null) {
-        onBotsChanged();
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setLoading(false);
+  const selectedEntry = useMemo(
+    () =>
+      selectedBotId
+        ? (clusterBots.find((e) => botEntryMatches(e, selectedBotId, effectiveNodeId)) ?? null)
+        : null,
+    [clusterBots, selectedBotId, effectiveNodeId],
+  );
+
+  // Auto-select the first visible Bot when entering `/bots` with no active selection.
+  useEffect(() => {
+    if (!selectedBotId && visibleBots.length > 0) {
+      onSelectBot(visibleBots[0].item.bot.id, visibleBots[0].hostNodeId);
     }
-  }, [effectiveNodeId, onBotsChanged, onSelectBotId, onToast, selectedBotId]);
+  }, [onSelectBot, selectedBotId, visibleBots]);
+
+  const refreshList = useCallback(
+    async (target: string | null | 'all' = effectiveNodeId) => {
+      try {
+        await onRefreshBots(target);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [effectiveNodeId, onRefreshBots, onToast],
+  );
 
   const refreshDetail = useCallback(
-    async (botId: string | null) => {
+    async (botId: string | null, hostOverride?: string | null) => {
       if (!botId) {
         setDetail(null);
         return;
       }
+      const targetNode = hostOverride !== undefined ? hostOverride : effectiveNodeId;
       try {
-        const d = await fetchBotDetail(botId, effectiveNodeId);
+        const d = await fetchBotDetail(botId, targetNode);
         setDetail(d);
         setEditName(d.bot.name);
         setEditDesc(d.bot.description);
@@ -327,12 +340,8 @@ export function BotsView({
   );
 
   useEffect(() => {
-    void refreshList();
-  }, [refreshList]);
-
-  useEffect(() => {
-    void refreshDetail(selectedBotId);
-  }, [refreshDetail, selectedBotId, refreshTick]);
+    void refreshDetail(selectedBotId, effectiveNodeId);
+  }, [refreshDetail, selectedBotId, effectiveNodeId, refreshTick]);
 
   // Gently refresh Bot messages/goals when underlying session finishes a turn
   const activeBusy = Boolean(activeSnapshot?.workers.some((w) => w.busy));
@@ -588,12 +597,21 @@ export function BotsView({
     }
   };
 
+  const openCreateModal = () => {
+    const defaultHost =
+      rosterNodeFilter && rosterNodeFilter !== localGatewayId ? rosterNodeFilter : null;
+    setCreateTargetNodeId(defaultHost);
+    setCreateOpen(true);
+  };
+
   const handleCreateBot = async () => {
     const cleanId = newId.trim().toLowerCase();
     if (!cleanId) {
       onToast(t('bots.err_id_required'), 'error');
       return;
     }
+    const targetHost =
+      createTargetNodeId && createTargetNodeId !== localGatewayId ? createTargetNodeId : null;
     setCreating(true);
     try {
       const created = await createBot(
@@ -610,7 +628,7 @@ export function BotsView({
             muted_in_sidebar: true,
           },
         },
-        effectiveNodeId,
+        targetHost,
       );
       setCreateOpen(false);
       setNewId('');
@@ -619,8 +637,8 @@ export function BotsView({
       setNewInstr('');
       setNewAcp('');
       onToast(t('bots.toast_created', { id: created.bot.id }), 'success');
-      await refreshList();
-      onSelectBotId(created.bot.id);
+      await refreshList(targetHost);
+      onSelectBot(created.bot.id, targetHost);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -680,9 +698,9 @@ export function BotsView({
       await deleteBot(detail.bot.id, true, effectiveNodeId);
       onToast(t('bots.toast_deleted', { id: detail.bot.id }), 'success');
       setDrawerOpen(false);
-      onSelectBotId(null);
+      onSelectBot(null, null);
       setDetail(null);
-      await refreshList();
+      await refreshList(effectiveNodeId);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -782,11 +800,15 @@ export function BotsView({
     }
   };
 
-  const activeBotPinned = detail ? pinnedNavIds.has(botNavId(detail.bot.id)) : false;
+  const activeBotPinned = detail ? pinnedNavIds.has(botNavId(detail.bot.id, effectiveNodeId)) : false;
+  const activeHostDisplay =
+    selectedEntry && !selectedEntry.isLocal
+      ? selectedEntry.nodeId
+      : effectiveNodeId;
 
   return (
     <div ref={shellRef} className={`anix-bots-shell${rosterDragging ? ' is-resizing-col' : ''}`}>
-      {/* Column 2: Dynamic Context Secondary Pane — Bot Roster */}
+      {/* Column 2: Dynamic Context Secondary Pane — Cluster-Aggregated Bot Roster */}
       <aside className="anix-bots-list-pane" style={isMobile ? undefined : { width: rosterWidth }}>
         <div className="anix-bots-list-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -796,15 +818,17 @@ export function BotsView({
               </button>
             )}
             <span className="anix-bots-list-title">{t('nav.bots')}</span>
-            {localBots.length > 0 && <span className="anix-bots-tab-count">{localBots.length}</span>}
+            {visibleBots.length > 0 && (
+              <span className="anix-bots-tab-count">{visibleBots.length}</span>
+            )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
             <button
               type="button"
               className="anix-icon-btn"
               onClick={() => {
-                void refreshList();
-                if (selectedBotId) void refreshDetail(selectedBotId);
+                void refreshList('all');
+                if (selectedBotId) void refreshDetail(selectedBotId, effectiveNodeId);
               }}
               title={t('common.refresh')}
             >
@@ -813,7 +837,7 @@ export function BotsView({
             <button
               type="button"
               className="anix-icon-btn"
-              onClick={() => setCreateOpen(true)}
+              onClick={openCreateModal}
               title={t('bots.new_btn')}
               aria-label={t('bots.new_btn')}
             >
@@ -827,13 +851,25 @@ export function BotsView({
             <Server size={12.5} />
             <select
               className="anix-input"
-              value={selectedNodeId ?? localGatewayId ?? ''}
+              value={rosterNodeFilter ?? '__all__'}
               onChange={(e) => {
                 const val = e.target.value;
-                onSelectNodeId(val === localGatewayId || !val ? null : val);
-                onSelectBotId(null);
+                const nextFilter = val === '__all__' || !val ? null : val;
+                setRosterNodeFilter(nextFilter);
+                const nextVisible = filterClusterBots(clusterBots, nextFilter);
+                if (
+                  nextVisible.length > 0 &&
+                  !nextVisible.some((entry) =>
+                    botEntryMatches(entry, selectedBotId, effectiveNodeId),
+                  )
+                ) {
+                  onSelectBot(nextVisible[0].item.bot.id, nextVisible[0].hostNodeId);
+                }
               }}
             >
+              <option value="__all__">
+                {t('sidebar.all_nodes_online', { count: onlineGateways.length })}
+              </option>
               {onlineGateways.map((g) => (
                 <option key={g.id} value={g.id}>
                   {g.id === localGatewayId ? `${g.id} (${t('common.this_computer')})` : g.id}
@@ -844,11 +880,11 @@ export function BotsView({
         )}
 
         <div className="anix-bots-list-scroll">
-          {loading ? (
+          {botsLoading ? (
             <div className="anix-bots-empty" style={{ border: 'none', padding: '24px 12px' }}>
               {t('common.loading')}
             </div>
-          ) : localBots.length === 0 ? (
+          ) : visibleBots.length === 0 ? (
             <div className="anix-bots-empty" style={{ padding: '24px 12px' }}>
               <span className="anix-bots-empty-ico">
                 <Bot size={18} />
@@ -857,21 +893,27 @@ export function BotsView({
               <button
                 type="button"
                 className="anix-btn primary sm"
-                onClick={() => setCreateOpen(true)}
+                onClick={openCreateModal}
               >
                 <Plus size={13} />
                 <span>{t('bots.new_btn')}</span>
               </button>
             </div>
           ) : (
-            localBots.map((item) => {
-              const active = item.bot.id === selectedBotId;
-              const isPinned = pinnedNavIds.has(botNavId(item.bot.id));
+            visibleBots.map((entry) => {
+              const item = entry.item;
+              const active = botEntryMatches(entry, selectedBotId, effectiveNodeId);
+              const isPinned = pinnedNavIds.has(botNavId(item.bot.id, entry.hostNodeId));
+              const showNodeTag =
+                onlineGateways.length > 1 && rosterNodeFilter === null && !entry.isLocal;
               return (
-                <div key={item.bot.id} className="anix-bots-roster-wrap">
+                <div
+                  key={botEntryKey(entry.hostNodeId, item.bot.id)}
+                  className="anix-bots-roster-wrap"
+                >
                   <button
                     type="button"
-                    onClick={() => onSelectBotId(item.bot.id)}
+                    onClick={() => onSelectBot(item.bot.id, entry.hostNodeId)}
                     className={`anix-bots-roster-item${active ? ' active' : ''}`}
                   >
                     <span className="anix-bots-avatar">
@@ -898,7 +940,15 @@ export function BotsView({
                           )}
                         </span>
                       </span>
-                      <span className="anix-bots-roster-slug">@{item.bot.id}</span>
+                      <span className="anix-bots-roster-meta-row">
+                        <span className="anix-bots-roster-slug">@{item.bot.id}</span>
+                        {showNodeTag && (
+                          <span className="anix-bots-node-pill" title={entry.nodeId}>
+                            <Server size={9.5} />
+                            <span>{entry.nodeId}</span>
+                          </span>
+                        )}
+                      </span>
                     </span>
                   </button>
                   <button
@@ -907,7 +957,7 @@ export function BotsView({
                     title={isPinned ? t('sidebar.nav_unpin') : t('sidebar.nav_pin')}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onTogglePinBot(item.bot.id);
+                      onTogglePinBot(item.bot.id, entry.hostNodeId);
                     }}
                   >
                     {isPinned ? <PinOff size={11.5} /> : <Pin size={11.5} />}
@@ -946,7 +996,7 @@ export function BotsView({
             </span>
             <h2>{t('bots.title')}</h2>
             <p>{t('bots.select_hint')}</p>
-            <button type="button" className="anix-btn primary" onClick={() => setCreateOpen(true)}>
+            <button type="button" className="anix-btn primary" onClick={openCreateModal}>
               <Plus size={14} />
               <span>{t('bots.new_btn')}</span>
             </button>
@@ -968,6 +1018,12 @@ export function BotsView({
                       {stateLabel(detail.state)}
                     </span>
                     <code className="anix-bots-slug-chip">@{detail.bot.id}</code>
+                    {activeHostDisplay && (
+                      <span className="anix-bots-host-chip" title={activeHostDisplay}>
+                        <Server size={10.5} />
+                        <span>{activeHostDisplay}</span>
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1006,7 +1062,7 @@ export function BotsView({
                   type="button"
                   className={`anix-btn subtle sm${activeBotPinned ? ' is-active' : ''}`}
                   title={activeBotPinned ? t('sidebar.nav_unpin') : t('sidebar.nav_pin')}
-                  onClick={() => onTogglePinBot(detail.bot.id)}
+                  onClick={() => onTogglePinBot(detail.bot.id, effectiveNodeId)}
                 >
                   {activeBotPinned ? <PinOff size={13} /> : <Pin size={13} />}
                 </button>
@@ -2064,6 +2120,25 @@ export function BotsView({
               </button>
             </div>
             <div className="anix-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {onlineGateways.length > 1 && (
+                <label className="anix-bots-field">
+                  <span className="anix-bots-field-label">{t('bots.field_host_node')}</span>
+                  <select
+                    className="anix-input"
+                    value={createTargetNodeId ?? localGatewayId ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCreateTargetNodeId(val === localGatewayId || !val ? null : val);
+                    }}
+                  >
+                    {onlineGateways.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.id === localGatewayId ? `${g.id} (${t('common.this_computer')})` : g.id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <div className="anix-bots-grid-2">
                 <label className="anix-bots-field">
                   <span className="anix-bots-field-label">{t('bots.field_id')}</span>

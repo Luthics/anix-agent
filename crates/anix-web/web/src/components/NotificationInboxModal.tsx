@@ -30,7 +30,7 @@ interface NotificationInboxModalProps {
   onAck: (id: string) => void;
   onDelete: (id: string) => void;
   onHandToAgent: (rec: NotificationRecordDto) => void;
-  onOpenBot?: (botId: string) => void;
+  onOpenBot?: (botId: string, fromNode?: string | null) => void;
 }
 
 function formatTime(ms: number): string {
@@ -300,7 +300,7 @@ export function NotificationInboxModal({
                         type="button"
                         className="anix-btn primary"
                         onClick={() => {
-                          onOpenBot(rec.bot_id!);
+                          onOpenBot(rec.bot_id!, rec.from_node || null);
                           onClose();
                         }}
                         style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}

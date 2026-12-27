@@ -15780,6 +15780,7 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
     border-color: var(--anix-alias-border-l3);
   }
 
+  .anix-bots-roster-meta-row,
   .anix-bots-roster-slug,
   .anix-bots-roster-pin {
     display: none !important;
@@ -15871,6 +15872,52 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
+}
+
+.anix-bots-roster-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.anix-bots-node-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 112px;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  font-family: var(--anix-font-family-code);
+  font-size: 10px;
+  color: var(--anix-alias-label-tertiary);
+  background: var(--anix-alias-bg-tertiary);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anix-bots-node-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.anix-bots-host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--anix-font-family-code);
+  font-size: 11px;
+  color: var(--anix-alias-label-secondary);
+  background: var(--anix-alias-bg-tertiary);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 

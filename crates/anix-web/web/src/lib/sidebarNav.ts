@@ -1,3 +1,4 @@
+import { toClusterBotEntry, type ClusterBotEntry } from '../hooks/useClusterBots';
 import type { BotListItemDto, BotRuntimeState, InstalledPluginDto, PluginMenuSpecDto } from '../types';
 
 export type CoreNavView = 'bots' | 'schedules' | 'hive' | 'tasks' | 'workflows' | 'usage';
@@ -45,6 +46,9 @@ export type SidebarNavItem =
       id: `bot:${string}`;
       kind: 'bot';
       botId: string;
+      hostNodeId: string | null;
+      nodeId: string;
+      isLocal: boolean;
       name: string;
       description: string;
       state: BotRuntimeState;
@@ -75,10 +79,10 @@ export interface ResolvedSidebarNav {
 }
 
 const VALID_NAV_ID_RE =
-  /^(core:(bots|schedules|hive|tasks|workflows|usage)|settings:(display|plugins|providers|anix|agent|cluster|security)|bot:[a-z0-9][a-z0-9._-]{0,63}|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
+  /^(core:(bots|schedules|hive|tasks|workflows|usage)|settings:(display|plugins|providers|anix|agent|cluster|security)|bot:[A-Za-z0-9][A-Za-z0-9._-]{0,63}(:[a-z0-9][a-z0-9._-]{0,63})?|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
 
-export function botNavId(botId: string): `bot:${string}` {
-  return `bot:${botId}`;
+export function botNavId(botId: string, hostNodeId?: string | null): `bot:${string}` {
+  return hostNodeId ? `bot:${hostNodeId}:${botId}` : `bot:${botId}`;
 }
 
 export function pluginNavId(pluginId: string, menuId?: string | null): `plugin:${string}` {
@@ -103,7 +107,7 @@ export function sanitizeSidebarPinnedNavIds(raw: unknown): string[] | null {
 /** Build the unified catalog of navigable core views, bots, installed UI plugins & settings. */
 export function buildSidebarNavRegistry(
   installedPlugins: readonly InstalledPluginDto[],
-  bots: readonly BotListItemDto[] = [],
+  bots: readonly (BotListItemDto | ClusterBotEntry)[] = [],
 ): SidebarNavItem[] {
   const coreItems: SidebarNavItem[] = CORE_NAV_VIEWS.map((view) => ({
     id: `core:${view}` as const,
@@ -151,15 +155,22 @@ export function buildSidebarNavRegistry(
       });
     }
   }
-  const botItems: SidebarNavItem[] = bots.map((b) => ({
-    id: botNavId(b.bot.id),
-    kind: 'bot',
-    botId: b.bot.id,
-    name: b.bot.name || b.bot.id,
-    description: b.bot.description || '',
-    state: b.state,
-    pendingRequests: b.pending_requests ?? 0,
-  }));
+  const botItems: SidebarNavItem[] = bots.map((raw) => {
+    const entry = toClusterBotEntry(raw);
+    const b = entry.item;
+    return {
+      id: botNavId(b.bot.id, entry.hostNodeId),
+      kind: 'bot',
+      botId: b.bot.id,
+      hostNodeId: entry.hostNodeId,
+      nodeId: entry.nodeId,
+      isLocal: entry.isLocal,
+      name: b.bot.name || b.bot.id,
+      description: b.bot.description || '',
+      state: b.state,
+      pendingRequests: b.pending_requests ?? 0,
+    };
+  });
   const settingsItems: SidebarNavItem[] = SETTINGS_NAV_VIEWS.map((section) => ({
     id: `settings:${section}` as const,
     kind: 'settings',
@@ -194,7 +205,7 @@ export function resolveSidebarNav(
   installedPlugins: readonly InstalledPluginDto[],
   savedPinnedIds: readonly string[] | null,
   hostDefaultPinnedNav?: readonly string[] | null,
-  bots: readonly BotListItemDto[] = [],
+  bots: readonly (BotListItemDto | ClusterBotEntry)[] = [],
 ): ResolvedSidebarNav {
   const catalog = buildSidebarNavRegistry(installedPlugins, bots);
   const byId = new Map<string, SidebarNavItem>();
@@ -288,7 +299,7 @@ export function resolveCtrlDigitTarget(
   savedPinnedIds: readonly string[] | null,
   digit: number,
   hostDefaultPinnedNav?: readonly string[] | null,
-  bots: readonly BotListItemDto[] = [],
+  bots: readonly (BotListItemDto | ClusterBotEntry)[] = [],
 ): NavShortcutTarget | null {
   if (!Number.isInteger(digit) || digit < 1 || digit > 9) return null;
   if (digit === 1) return { kind: 'chat' };
@@ -302,7 +313,7 @@ export function getCtrlDigitForNavId(
   savedPinnedIds: readonly string[] | null,
   navId: 'chat' | string,
   hostDefaultPinnedNav?: readonly string[] | null,
-  bots: readonly BotListItemDto[] = [],
+  bots: readonly (BotListItemDto | ClusterBotEntry)[] = [],
 ): number | null {
   if (navId === 'chat') return 1;
   const resolved = resolveSidebarNav(installedPlugins, savedPinnedIds, hostDefaultPinnedNav, bots);

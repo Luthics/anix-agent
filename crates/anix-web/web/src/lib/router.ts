@@ -1,6 +1,7 @@
 export type AppRoute =
   | {
       view: 'bots';
+      nodeId: string | null;
       botId: string | null;
     }
   | {
@@ -76,6 +77,7 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
   if (segs[0] === 'bots') {
     return {
       view: 'bots',
+      nodeId: null,
       botId: segs[1] || null,
     };
   }
@@ -135,6 +137,13 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
 
   if (segs[0] === 'nodes' && segs[1]) {
     const nodeId = segs[1];
+    if (segs[2] === 'bots') {
+      return {
+        view: 'bots',
+        nodeId,
+        botId: segs[3] || null,
+      };
+    }
     const sessionId = segs[2] === 's' && segs[3] ? segs[3] : null;
     return {
       view: 'chat',
@@ -161,6 +170,10 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
 /** Serialize an `AppRoute` back to a clean root-relative URL path. */
 export function formatAppRoute(route: AppRoute): string {
   if (route.view === 'bots') {
+    if (route.nodeId) {
+      const base = `/nodes/${encodeURIComponent(route.nodeId)}/bots`;
+      return route.botId ? `${base}/${encodeURIComponent(route.botId)}` : base;
+    }
     return route.botId ? `/bots/${encodeURIComponent(route.botId)}` : '/bots';
   }
   if (route.view === 'schedules') {

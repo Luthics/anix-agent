@@ -912,6 +912,7 @@ export const EN_MESSAGES = {
   'bots.tab_timers': 'Timers',
   'bots.tab_memory': 'Memory',
   'bots.field_id': 'Bot ID (slug)',
+  'bots.field_host_node': 'Host Node',
   'bots.field_name': 'Display Name',
   'bots.field_export': 'Export Scope',
   'bots.field_acp': 'ACP Profile (optional)',

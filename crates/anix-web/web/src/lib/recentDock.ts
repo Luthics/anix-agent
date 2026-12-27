@@ -8,6 +8,7 @@ export type RecentDockItem =
       id: `bot:${string}`;
       kind: 'bot';
       botId: string;
+      hostNodeId?: string | null;
       label: string;
       subtitle?: string;
       updatedAt: number;
@@ -59,7 +60,7 @@ export type RecentDockInput =
 export function makeRecentDockId(input: RecentDockInput): RecentDockItem['id'] {
   switch (input.kind) {
     case 'bot':
-      return `bot:${input.botId}`;
+      return input.hostNodeId ? `bot:${input.hostNodeId}:${input.botId}` : `bot:${input.botId}`;
     case 'session':
       return `session:${input.hostNodeId ?? 'local'}:${input.sessionId}`;
     case 'plugin': {
@@ -79,7 +80,7 @@ export function makeRecentDockId(input: RecentDockInput): RecentDockItem['id'] {
 export function pinnableNavIdForRecent(item: RecentDockItem): string | null {
   switch (item.kind) {
     case 'bot':
-      return `bot:${item.botId}`;
+      return item.hostNodeId ? `bot:${item.hostNodeId}:${item.botId}` : `bot:${item.botId}`;
     case 'settings':
       return `settings:${item.section}`;
     case 'core':

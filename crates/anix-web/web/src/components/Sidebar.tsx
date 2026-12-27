@@ -129,7 +129,7 @@ interface SidebarProps {
   activeSettingsSection?: SettingsNavView | null;
   /** Hide top workspace nav & utility footer when Desktop renders the Lark PrimaryRail. */
   hidePrimaryNav?: boolean;
-  onSelectBot?: (botId: string) => void;
+  onSelectBot?: (botId: string, hostNodeId?: string | null) => void;
   displayPrefs: DisplayPrefs;
   onChangeSidebarPinnedNavIds?: (ids: string[] | null) => void;
   activeLightNodeId?: string | null;
@@ -310,16 +310,17 @@ export function Sidebar({
       };
     }
     if (item.kind === 'bot') {
+      const hostHint = !item.isLocal ? ` · ${item.nodeId}` : '';
       return {
         label: item.name,
-        title: withShortcut(`${item.name} (@${item.botId})`),
+        title: withShortcut(`${item.name} (@${item.botId}${hostHint})`),
         icon: <Bot size={iconSize} strokeWidth={1.75} />,
         isActive: activeView === 'bots',
         badge: item.pendingRequests > 0 ? String(item.pendingRequests) : null,
         badgeDot: false,
         badgeTone: item.pendingRequests > 0 ? 'warn' : null,
         onActivate: () => {
-          onSelectBot?.(item.botId);
+          onSelectBot?.(item.botId, item.hostNodeId);
           if (isMobile) onCloseMobile();
         },
       };

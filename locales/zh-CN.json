@@ -868,6 +868,7 @@
     "bots.tab_timers": "自定时",
     "bots.tab_memory": "记忆",
     "bots.field_id": "Bot 标识（英文 slug）",
+    "bots.field_host_node": "宿主节点",
     "bots.field_name": "显示名称",
     "bots.field_export": "导出范围",
     "bots.field_acp": "ACP 后端配置（可选）",

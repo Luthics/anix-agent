@@ -37,7 +37,6 @@ import {
   deleteSession,
   detachSession,
   fetchAuthStatus,
-  fetchBots,
   fetchHiveNotifications,
   fetchInstalledPlugins,
   fetchSessionQuestions,
@@ -51,6 +50,7 @@ import {
   type NotificationRecordDto,
 } from './api';
 import { useAttentionTracker } from './hooks/useAttentionTracker';
+import { botEntryMatches, useClusterBots } from './hooks/useClusterBots';
 import { useClusterEvents } from './hooks/useClusterEvents';
 import { useClusterSessions } from './hooks/useClusterSessions';
 import { usePluginBadges } from './hooks/usePluginBadges';
@@ -95,7 +95,6 @@ import {
 import { useI18n } from './lib/i18n';
 import type {
   AsyncQuestionDto,
-  BotListItemDto,
   GlobalMeshNode,
   InstalledPluginDto,
   PluginNotifyDto,
@@ -157,7 +156,9 @@ export function App() {
   const [selectedBotId, setSelectedBotId] = useState<string | null>(() =>
     initialRoute.view === 'bots' ? initialRoute.botId : null,
   );
-  const [botNodeId, setBotNodeId] = useState<string | null>(null);
+  const [botNodeId, setBotNodeId] = useState<string | null>(() =>
+    initialRoute.view === 'bots' ? initialRoute.nodeId : null,
+  );
   const [scheduleNodeId, setScheduleNodeId] = useState<string | null>(() =>
     initialRoute.view === 'schedules' ? initialRoute.scheduleNodeId : null,
   );
@@ -229,7 +230,6 @@ export function App() {
   });
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
-  const [botsList, setBotsList] = useState<BotListItemDto[]>([]);
   const [recentDockItems, setRecentDockItems] = useState<RecentDockItem[]>(() =>
     loadRecentDockItems(),
   );
@@ -252,15 +252,6 @@ export function App() {
       saveRecentDockItems(next);
       return next;
     });
-  }, []);
-
-  const refreshBotsList = useCallback(async () => {
-    try {
-      const res = await fetchBots(null);
-      setBotsList(res.bots ?? []);
-    } catch {
-      // ignore if daemon older or offline
-    }
   }, []);
   const [watchedNotifyKeys, setWatchedNotifyKeys] = useState<Set<string>>(() => {
     try {
@@ -348,6 +339,17 @@ export function App() {
     clusterEvents.sessionsByNode,
     clusterEvents.streamLive,
   );
+  const {
+    bots: botsList,
+    loading: botsLoading,
+    refreshBots: refreshBotsList,
+  } = useClusterBots({
+    enabled: !authRequired,
+    gateways: hiveMesh.gateways,
+    localGatewayId,
+    localNodeIdFallback: clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? host?.hostname ?? null,
+    refreshTick: botRefreshTick,
+  });
   const handleChangeSidebarViewMode = useCallback((mode: SidebarViewMode) => {
     setSidebarViewMode(mode);
     try {
@@ -952,7 +954,7 @@ export function App() {
   useEffect(() => {
     const targetPath =
       activeView === 'bots'
-        ? formatAppRoute({ view: 'bots', botId: selectedBotId })
+        ? formatAppRoute({ view: 'bots', nodeId: botNodeId, botId: selectedBotId })
         : activeView === 'schedules'
           ? formatAppRoute({ view: 'schedules', scheduleNodeId })
           : activeView === 'hive'
@@ -1021,6 +1023,7 @@ export function App() {
       }, 3000);
       if (route.view === 'bots') {
         setActiveView('bots');
+        setBotNodeId(route.nodeId);
         setSelectedBotId(route.botId);
         return;
       }
@@ -1159,44 +1162,44 @@ export function App() {
   );
 
   const handleSelectBot = useCallback(
-    (botId: string) => {
-      setBotNodeId(null);
+    (botId: string, hostNodeId?: string | null) => {
+      const resolvedNode =
+        hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
+      setBotNodeId(resolvedNode);
       setSelectedBotId(botId);
       handleChangeView('bots');
-      const matched = botsList.find((b) => b.bot.id === botId);
+      const matched = botsList.find((e) => botEntryMatches(e, botId, resolvedNode));
       recordRecent({
         kind: 'bot',
         botId,
-        label: matched?.bot.name || botId,
-        subtitle: `@${botId}`,
+        hostNodeId: resolvedNode,
+        label: matched?.item.bot.name || botId,
+        subtitle: resolvedNode ? `@${botId} · ${resolvedNode}` : `@${botId}`,
       });
     },
-    [botsList, handleChangeView, recordRecent],
+    [botsList, handleChangeView, localGatewayId, recordRecent],
   );
 
   const handleTogglePinBot = useCallback(
-    (botId: string) => {
+    (botId: string, hostNodeId?: string | null) => {
+      const resolvedNode =
+        hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
       const next = togglePinSidebarNav(
         installedPlugins,
         displayPrefs.sidebarPinnedNavIds,
-        botNavId(botId),
+        botNavId(botId, resolvedNode),
         host?.default_pinned_nav ?? null,
       );
       updateDisplayPrefs({ sidebarPinnedNavIds: next });
     },
-    [displayPrefs.sidebarPinnedNavIds, host?.default_pinned_nav, installedPlugins, updateDisplayPrefs],
+    [
+      displayPrefs.sidebarPinnedNavIds,
+      host?.default_pinned_nav,
+      installedPlugins,
+      localGatewayId,
+      updateDisplayPrefs,
+    ],
   );
-
-  useEffect(() => {
-    if (authRequired) return;
-    void refreshBotsList();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void refreshBotsList();
-      }
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [authRequired, refreshBotsList]);
 
   const activeQuestionSessionId = snapshot?.session_id ?? null;
 
@@ -1251,12 +1254,14 @@ export function App() {
   // Track recent visits in Lark Rail Recent Dock
   useEffect(() => {
     if (activeView === 'bots' && selectedBotId) {
-      const matched = botsList.find((b) => b.bot.id === selectedBotId);
+      const resolvedNode = botNodeId && botNodeId !== localGatewayId ? botNodeId : null;
+      const matched = botsList.find((e) => botEntryMatches(e, selectedBotId, resolvedNode));
       recordRecent({
         kind: 'bot',
         botId: selectedBotId,
-        label: matched?.bot.name || selectedBotId,
-        subtitle: `@${selectedBotId}`,
+        hostNodeId: resolvedNode,
+        label: matched?.item.bot.name || selectedBotId,
+        subtitle: resolvedNode ? `@${selectedBotId} · ${resolvedNode}` : `@${selectedBotId}`,
       });
     } else if (activeView === 'plugin' && activePluginId) {
       const plug = installedPlugins.find((p) => p.id === activePluginId);
@@ -1276,8 +1281,10 @@ export function App() {
     activePluginMenuId,
     activePluginSubpath,
     activeView,
+    botNodeId,
     botsList,
     installedPlugins,
+    localGatewayId,
     recordRecent,
     selectedBotId,
   ]);
@@ -1311,7 +1318,7 @@ export function App() {
   const handleActivateRecent = useCallback(
     (item: RecentDockItem) => {
       if (item.kind === 'bot') {
-        handleSelectBot(item.botId);
+        handleSelectBot(item.botId, item.hostNodeId ?? null);
       } else if (item.kind === 'session') {
         handleOpenAgentSession(item.hostNodeId, item.sessionId);
       } else if (item.kind === 'plugin') {
@@ -1558,7 +1565,7 @@ export function App() {
             } else if (target.kind === 'core') {
               handleChangeView(target.view);
             } else if (target.kind === 'bot') {
-              handleSelectBot(target.botId);
+              handleSelectBot(target.botId, target.hostNodeId);
             } else if (target.kind === 'settings') {
               if (target.section === 'security') {
                 setSecurityInitialTab('nodes');
@@ -2214,6 +2221,7 @@ export function App() {
           onToggleExpanded={toggleRailExpanded}
           activeView={activeView}
           activeBotId={selectedBotId}
+          activeBotNodeId={botNodeId}
           activePluginId={activePluginId}
           activePluginMenuId={activePluginMenuId}
           activeSettingsSection={
@@ -2511,14 +2519,15 @@ export function App() {
             gateways={hiveMesh.gateways}
             localGatewayId={localGatewayId}
             selectedNodeId={botNodeId}
-            onSelectNodeId={(nid) => {
-              setBotNodeId(nid);
-              setSelectedBotId(null);
-            }}
             selectedBotId={selectedBotId}
-            onSelectBotId={setSelectedBotId}
+            onSelectBot={(bid, nid) => {
+              const resolved = nid && nid !== localGatewayId ? nid : null;
+              setBotNodeId(resolved);
+              setSelectedBotId(bid);
+            }}
             bots={botsList}
-            onBotsChanged={() => void refreshBotsList()}
+            botsLoading={botsLoading}
+            onRefreshBots={(target) => refreshBotsList(target)}
             pinnedNavIds={pinnedRailIdSet}
             onTogglePinBot={handleTogglePinBot}
             onBindBotSession={handleBindBotSession}
@@ -2696,8 +2705,8 @@ export function App() {
                 if (!rawSrc.startsWith('bot:')) return null;
                 const bid = rawSrc.slice(4).trim();
                 if (!bid) return null;
-                const match = botsList.find((b) => b.bot.id === bid);
-                return { id: bid, name: match?.bot.name ?? bid };
+                const match = botsList.find((e) => botEntryMatches(e, bid, activeNodeId));
+                return { id: bid, name: match?.item.bot.name ?? bid };
               })()}
               onOpenBoundBot={(bid) => {
                 setBotNodeId(activeNodeId);
@@ -3162,9 +3171,10 @@ export function App() {
         notifications={notifications}
         hasActiveSession={snapshot !== null}
         onClose={() => setInboxModalOpen(false)}
-        onOpenBot={(botId) => {
-          setSelectedBotId(botId);
-          handleChangeView('bots');
+        onOpenBot={(botId, fromNode) => {
+          const resolvedNode =
+            fromNode && fromNode !== localGatewayId ? fromNode : null;
+          handleSelectBot(botId, resolvedNode);
         }}
         onAck={(id) => {
           void ackHiveNotification(id)
@@ -3210,7 +3220,7 @@ export function App() {
         nodeId={activeNodeId}
         onClose={() => setPromoteBotOpen(false)}
         onPromoted={(item) => {
-          void refreshBotsList();
+          void refreshBotsList(activeNodeId);
           setBotRefreshTick((n) => n + 1);
           setBotNodeId(activeNodeId);
           setSelectedBotId(item.bot.id);

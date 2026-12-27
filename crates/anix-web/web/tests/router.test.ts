@@ -22,9 +22,20 @@ describe('parseAppRoute & formatAppRoute', () => {
   });
 
   test('parses hive, usage, iot, and legacy #/hive hash routes', () => {
-    expect(parseAppRoute('/bots')).toEqual({ view: 'bots', botId: null });
+    expect(parseAppRoute('/bots')).toEqual({ view: 'bots', nodeId: null, botId: null });
     expect(parseAppRoute('/bots/ops-watchdog')).toEqual({
       view: 'bots',
+      nodeId: null,
+      botId: 'ops-watchdog',
+    });
+    expect(parseAppRoute('/nodes/cdn-01/bots')).toEqual({
+      view: 'bots',
+      nodeId: 'cdn-01',
+      botId: null,
+    });
+    expect(parseAppRoute('/nodes/cdn-01/bots/ops-watchdog')).toEqual({
+      view: 'bots',
+      nodeId: 'cdn-01',
       botId: 'ops-watchdog',
     });
     expect(parseAppRoute('/schedules')).toEqual({ view: 'schedules', scheduleNodeId: null });
@@ -88,8 +99,10 @@ describe('parseAppRoute & formatAppRoute', () => {
       { view: 'chat', nodeId: null, sessionId: 's-local-1' },
       { view: 'chat', nodeId: 'node with space', sessionId: null },
       { view: 'chat', nodeId: 'node/a', sessionId: 's-1' },
-      { view: 'bots', botId: null },
-      { view: 'bots', botId: 'ops-watchdog' },
+      { view: 'bots', nodeId: null, botId: null },
+      { view: 'bots', nodeId: null, botId: 'ops-watchdog' },
+      { view: 'bots', nodeId: 'cdn-01', botId: null },
+      { view: 'bots', nodeId: 'cdn-01', botId: 'ops-watchdog' },
       { view: 'schedules', scheduleNodeId: null },
       { view: 'schedules', scheduleNodeId: 'debian-dev' },
       { view: 'hive', selectedHiveNodeId: null },

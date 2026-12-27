@@ -25,6 +25,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import { botEntryKey, type ClusterBotEntry } from '../hooks/useClusterBots';
 import {
   type ClusterSessionEntry,
   isSessionPriority,
@@ -47,7 +48,7 @@ import {
   formatCtrlDigitShortcut,
   getCtrlDigitForNavId,
 } from '../lib/sidebarNav';
-import type { BotListItemDto, GlobalMeshNode, InstalledPluginDto } from '../types';
+import type { GlobalMeshNode, InstalledPluginDto } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
 
@@ -58,8 +59,8 @@ interface CommandPaletteModalProps {
   onClose: () => void;
   activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
   installedPlugins?: InstalledPluginDto[];
-  bots?: BotListItemDto[];
-  onSelectBot?: (botId: string) => void;
+  bots?: ClusterBotEntry[];
+  onSelectBot?: (botId: string, hostNodeId?: string | null) => void;
   canPromoteToBot?: boolean;
   onPromoteToBot?: () => void;
   sidebarPinnedNavIds?: string[] | null;
@@ -539,20 +540,24 @@ export function CommandPaletteModal({
             ]
           : []),
         ...(onSelectBot
-          ? bots.map((b) => ({
-              id: `act:bot:${b.bot.id}`,
-              title: b.bot.name,
-              subtitle:
-                b.bot.description ||
-                `@${b.bot.id}${
-                  (b.open_goals_count ?? 0) > 0
+          ? bots.map((entry) => {
+              const b = entry.item;
+              const hostSuffix = !entry.isLocal ? ` · ${entry.nodeId}` : '';
+              return {
+                id: `act:bot:${botEntryKey(entry.hostNodeId, b.bot.id)}`,
+                title: b.bot.name,
+                subtitle:
+                  (b.bot.description
+                    ? `${entry.isLocal ? '' : `[${entry.nodeId}] `}${b.bot.description}`
+                    : `@${b.bot.id}${hostSuffix}`) +
+                  ((b.open_goals_count ?? 0) > 0
                     ? ` · ${t('bots.roster_goals', { count: b.open_goals_count ?? 0 })}`
-                    : ''
-                }`,
-              icon: <Bot size={15} />,
-              searchText: `bot ${b.bot.id} ${b.bot.name} ${b.bot.description} ${(b.bot.tags ?? []).join(' ')}`.toLowerCase(),
-              onSelect: () => runAndClose(() => onSelectBot(b.bot.id)),
-            }))
+                    : ''),
+                icon: <Bot size={15} />,
+                searchText: `bot ${b.bot.id} ${b.bot.name} ${entry.nodeId} ${b.bot.description} ${(b.bot.tags ?? []).join(' ')}`.toLowerCase(),
+                onSelect: () => runAndClose(() => onSelectBot(b.bot.id, entry.hostNodeId)),
+              };
+            })
           : []),
         {
           id: 'act:schedules',

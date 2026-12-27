@@ -43,9 +43,10 @@ import {
   type SettingsNavView,
   type SidebarNavItem,
 } from '../lib/sidebarNav';
+import type { ClusterBotEntry } from '../hooks/useClusterBots';
 import type { SettingsTab } from './SettingsModal';
 import type { ThemePref } from '../hooks/useTheme';
-import type { BotListItemDto, InstalledPluginDto, PluginBadgeDto, PrincipalDto } from '../types';
+import type { InstalledPluginDto, PluginBadgeDto, PrincipalDto } from '../types';
 
 export interface PrimaryRailProps {
   expanded: boolean;
@@ -53,13 +54,14 @@ export interface PrimaryRailProps {
   onToggleExpanded: () => void;
   activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage' | 'plugin';
   activeBotId: string | null;
+  activeBotNodeId?: string | null;
   activePluginId: string | null;
   activePluginMenuId: string | null;
   activeSettingsSection: SettingsNavView | null;
   chatPaneCollapsed: boolean;
   onToggleChatPane: () => void;
   onChangeView: (view: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
-  onSelectBot: (botId: string) => void;
+  onSelectBot: (botId: string, hostNodeId?: string | null) => void;
   onSelectPlugin: (pluginId: string, menuId?: string | null, subpath?: string | null) => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onOpenSecurity: () => void;
@@ -71,7 +73,7 @@ export interface PrimaryRailProps {
   hiveTotalCount: number;
   activeWorkflowCount: number;
   activeTasksCount: number;
-  bots: BotListItemDto[];
+  bots: ClusterBotEntry[];
   installedPlugins: InstalledPluginDto[];
   pluginBadges: Record<string, PluginBadgeDto>;
   hostDefaultPinnedNav: string[] | null;
@@ -93,6 +95,7 @@ export function PrimaryRail({
   onToggleExpanded,
   activeView,
   activeBotId,
+  activeBotNodeId = null,
   activePluginId,
   activePluginMenuId,
   activeSettingsSection,
@@ -186,7 +189,7 @@ export function PrimaryRail({
   );
 
   const totalPendingBotRequests = useMemo(
-    () => bots.reduce((acc, b) => acc + (b.pending_requests ?? 0), 0),
+    () => bots.reduce((acc, b) => acc + (b.item.pending_requests ?? 0), 0),
     [bots],
   );
 
@@ -223,15 +226,19 @@ export function PrimaryRail({
     const sz = popIconSize ?? iconSize;
 
     if (item.kind === 'bot') {
+      const hostHint = !item.isLocal ? ` · ${item.nodeId}` : '';
       return {
         label: item.name,
-        title: withSc(`${item.name} (@${item.botId})`),
+        title: withSc(`${item.name} (@${item.botId}${hostHint})`),
         icon: <Bot size={sz} strokeWidth={1.75} />,
-        isActive: activeView === 'bots' && activeBotId === item.botId,
+        isActive:
+          activeView === 'bots' &&
+          activeBotId === item.botId &&
+          (activeBotNodeId ?? null) === (item.hostNodeId ?? null),
         badge: item.pendingRequests > 0 ? String(item.pendingRequests) : null,
         badgeTone: item.pendingRequests > 0 ? 'warn' : null,
         statusDot: item.state,
-        onActivate: () => onSelectBot(item.botId),
+        onActivate: () => onSelectBot(item.botId, item.hostNodeId),
       };
     }
 
@@ -323,7 +330,13 @@ export function PrimaryRail({
           label: t('nav.bots'),
           title: withSc(t('sidebar.bots_tip')),
           icon: <Bot size={sz} strokeWidth={1.75} />,
-          isActive: activeView === 'bots' && !pinnedIdSet.has(`bot:${activeBotId ?? ''}`),
+          isActive:
+            activeView === 'bots' &&
+            !pinnedIdSet.has(
+              activeBotNodeId
+                ? `bot:${activeBotNodeId}:${activeBotId ?? ''}`
+                : `bot:${activeBotId ?? ''}`,
+            ),
           badge: totalPendingBotRequests > 0 ? String(totalPendingBotRequests) : null,
           badgeTone: totalPendingBotRequests > 0 ? 'warn' : null,
           statusDot: null,
@@ -731,7 +744,10 @@ export function PrimaryRail({
           {!recentCollapsed && visibleRecent.map((item) => {
             const pinnableId = pinnableNavIdForRecent(item);
             const isActive =
-              (item.kind === 'bot' && activeView === 'bots' && activeBotId === item.botId) ||
+              (item.kind === 'bot' &&
+                activeView === 'bots' &&
+                activeBotId === item.botId &&
+                (activeBotNodeId ?? null) === (item.hostNodeId ?? null)) ||
               (item.kind === 'plugin' &&
                 activeView === 'plugin' &&
                 activePluginId === item.pluginId &&
