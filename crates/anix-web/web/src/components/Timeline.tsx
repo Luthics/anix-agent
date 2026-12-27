@@ -25,7 +25,6 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
-  Sparkles,
   Target,
   Terminal,
   Wrench,
@@ -704,10 +703,14 @@ const BotFeedRow = memo(function BotFeedRow({
     );
   }
   return (
-    <div className={`anix-bot-proactive-card is-${level}`}>
-      <div className="anix-bot-proactive-head">
-        <span className="anix-bot-proactive-badge">
-          {level === 'interrupt' ? <BellRing size={11.5} /> : <Sparkles size={11.5} />}
+    <article className={`anix-bot-proactive is-${level}`}>
+      <div className="anix-bot-proactive-meta">
+        <span className="anix-bot-proactive-kind">
+          {level === 'interrupt' ? (
+            <BellRing size={11.5} className="anix-bot-proactive-ico" />
+          ) : (
+            <span className="anix-bot-proactive-dot" aria-hidden="true" />
+          )}
           <span>
             {level === 'interrupt'
               ? t('bots.proactive_interrupt')
@@ -716,17 +719,27 @@ const BotFeedRow = memo(function BotFeedRow({
                 : t('bots.proactive_badge')}
           </span>
         </span>
-        {entry.title && <span className="anix-bot-proactive-title">{entry.title}</span>}
         {goalTitle && (
-          <span className="anix-bot-proactive-goal" title={goalTitle}>
-            <Target size={10.5} />
-            <span>{goalTitle}</span>
-          </span>
+          <>
+            <span className="anix-bot-proactive-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="anix-bot-proactive-goal" title={goalTitle}>
+              <Target size={11} />
+              <span>{goalTitle}</span>
+            </span>
+          </>
         )}
-        <span className="anix-bot-proactive-spacer" />
-        {entry.ts && <span className="anix-bot-proactive-ts">{fmtRelativeTime(entry.ts)}</span>}
-        <CopyIconButton text={entry.text} title={t('timeline.copy_message')} />
+        {entry.ts && (
+          <>
+            <span className="anix-bot-proactive-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="anix-bot-proactive-ts">{fmtRelativeTime(entry.ts)}</span>
+          </>
+        )}
       </div>
+      {entry.title && <h3 className="anix-bot-proactive-title">{entry.title}</h3>}
       <div className="anix-bot-proactive-body">
         <RichMessageContent
           text={entry.text}
@@ -736,7 +749,15 @@ const BotFeedRow = memo(function BotFeedRow({
           onPrefillReply={onPrefillReply}
         />
       </div>
-    </div>
+      {entry.text.trim().length > 0 && (
+        <div
+          className={`anix-msg-actions${isLast ? ' visible' : ''}`}
+          style={{ marginTop: 8, marginLeft: -5 }}
+        >
+          <CopyIconButton text={entry.text} title={t('timeline.copy_message')} />
+        </div>
+      )}
+    </article>
   );
 });
 

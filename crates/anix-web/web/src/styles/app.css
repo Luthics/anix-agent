@@ -15975,90 +15975,80 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
 }
 
 .anix-bot-proactive-ts {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--anix-alias-label-caption);
   white-space: nowrap;
 }
 
-/* Explicit Proactive Bot Message Card (`bot say`) */
-.anix-bot-proactive-card {
-  position: relative;
-  border-radius: 13px;
-  border: 0.5px solid var(--anix-alias-border-l2);
-  background: color-mix(in srgb, var(--anix-alias-bg-layer-1) 92%, var(--anix-alias-state-business-primary) 4%);
-  padding: 12px 15px 13px 18px;
+/* Explicit Proactive Bot Message (`bot say --title / --level`) — calm editorial layout */
+.anix-bot-proactive {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  min-width: 0;
 }
 
-.anix-bot-proactive-card::before {
-  content: '';
-  position: absolute;
-  left: 6px;
-  top: 11px;
-  bottom: 11px;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--anix-alias-state-business-primary);
-  opacity: 0.85;
-}
-
-body[data-anix-dark] .anix-bot-proactive-card {
-  background: color-mix(in srgb, var(--anix-alias-bg-layer-1) 92%, var(--anix-alias-state-business-primary) 6%);
-  border-color: color-mix(in srgb, var(--anix-alias-state-business-primary) 28%, var(--anix-alias-border-l2));
-}
-
-.anix-bot-proactive-card.is-interrupt {
-  border-color: color-mix(in srgb, var(--anix-alias-state-warn-primary) 42%, var(--anix-alias-border-l2));
-  background: color-mix(in srgb, var(--anix-alias-state-warn-primary) 6%, var(--anix-alias-bg-layer-1));
-}
-
-.anix-bot-proactive-card.is-interrupt::before {
-  background: var(--anix-alias-state-warn-primary);
-}
-
-.anix-bot-proactive-card.is-digest {
+.anix-bot-proactive.is-digest {
+  padding: 15px 18px 13px;
+  border-radius: 12px;
+  border: 0.5px solid var(--anix-alias-border-l2);
   background: var(--anix-alias-bg-layer-1);
 }
 
-.anix-bot-proactive-card.is-digest::before {
-  background: var(--anix-alias-label-caption);
-  opacity: 0.5;
+.anix-bot-proactive.is-interrupt {
+  padding: 15px 18px 13px;
+  border-radius: 12px;
+  border: 0.5px solid color-mix(in srgb, var(--anix-alias-state-warn-primary) 34%, var(--anix-alias-border-l2));
+  background: color-mix(in srgb, var(--anix-alias-state-warn-primary) 5%, var(--anix-alias-bg-layer-1));
 }
 
-.anix-bot-proactive-head {
+.anix-bot-proactive-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
   flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 5px;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--anix-alias-label-tertiary);
 }
 
-.anix-bot-proactive-badge {
+.anix-bot-proactive-kind {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 560;
-  color: var(--anix-alias-state-business-primary);
-  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 12%, transparent);
-}
-
-.anix-bot-proactive-card.is-interrupt .anix-bot-proactive-badge {
-  color: var(--anix-alias-state-warn-primary);
-  background: color-mix(in srgb, var(--anix-alias-state-warn-primary) 14%, transparent);
-}
-
-.anix-bot-proactive-card.is-digest .anix-bot-proactive-badge {
+  gap: 6px;
+  font-weight: 500;
   color: var(--anix-alias-label-secondary);
-  background: var(--anix-alias-bg-tertiary);
+}
+
+.anix-bot-proactive-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--anix-alias-label-tertiary);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.anix-bot-proactive.is-interrupt .anix-bot-proactive-kind {
+  color: var(--anix-alias-state-warn-primary);
+}
+
+.anix-bot-proactive-ico {
+  flex-shrink: 0;
+}
+
+.anix-bot-proactive-sep {
+  color: var(--anix-alias-label-caption);
+  opacity: 0.65;
+  user-select: none;
 }
 
 .anix-bot-proactive-title {
-  font-size: 13px;
-  font-weight: 600;
+  margin: 0 0 10px;
+  font-size: 16px;
+  font-weight: 620;
+  line-height: 1.38;
+  letter-spacing: -0.015em;
   color: var(--anix-alias-label-primary);
 }
 
@@ -16066,12 +16056,8 @@ body[data-anix-dark] .anix-bot-proactive-card {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 220px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11px;
+  max-width: 240px;
   color: var(--anix-alias-label-secondary);
-  background: var(--anix-alias-bg-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -16082,14 +16068,20 @@ body[data-anix-dark] .anix-bot-proactive-card {
   text-overflow: ellipsis;
 }
 
-.anix-bot-proactive-spacer {
-  flex: 1;
+.anix-bot-proactive-body {
+  min-width: 0;
 }
 
-.anix-bot-proactive-body {
-  font-size: 14px;
-  line-height: 1.62;
-  color: var(--anix-alias-label-primary);
+@media (max-width: 768px) {
+  .anix-bot-proactive.is-digest,
+  .anix-bot-proactive.is-interrupt {
+    padding: 13px 14px 11px;
+  }
+
+  .anix-bot-proactive-title {
+    font-size: 15px;
+    margin-bottom: 8px;
+  }
 }
 
 /* Subtle Session Roll-over Divider */
