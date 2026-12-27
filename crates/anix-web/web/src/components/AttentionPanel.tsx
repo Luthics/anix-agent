@@ -1,12 +1,14 @@
 import { useCallback, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
+  Bot,
   ChevronDown,
   ChevronRight,
   Download,
   Monitor,
   Pause,
   Play,
+  Puzzle,
   Smartphone,
   Trash2,
 } from 'lucide-react';
@@ -22,9 +24,18 @@ import {
   type HourlyRhythmMode,
   type LocalTimelineBlock,
 } from '../lib/attentionMath';
+import {
+  parseAttentionLogicalId,
+  resolvePluginAttentionNavigation,
+} from '../lib/attentionTargets';
 import { fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
-import type { AttentionKind, AttentionReportDto, AttentionSpanDto } from '../types';
+import type {
+  AttentionKind,
+  AttentionReportDto,
+  AttentionSpanDto,
+  InstalledPluginDto,
+} from '../types';
 
 export interface AttentionPanelProps {
   reports: Array<{ nodeId: string; isLocal: boolean; report: AttentionReportDto }>;
@@ -33,6 +44,9 @@ export interface AttentionPanelProps {
   trackAttention: boolean;
   onToggleTrackAttention: (enabled: boolean) => void;
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
+  onOpenBot?: (botId: string, hostNodeId?: string | null) => void;
+  onOpenPlugin?: (pluginId: string, menuId?: string | null, subpath?: string | null) => void;
+  installedPlugins?: InstalledPluginDto[];
   onRefresh: () => void;
   onToast?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -65,16 +79,6 @@ function colorForBlock(span: AttentionSpanDto, mode: ColorMode): string {
   return KIND_COLORS[span.kind] || KIND_COLORS.reading;
 }
 
-function labelForSpan(span: AttentionSpanDto): string {
-  if (span.session_title?.trim()) return span.session_title.trim();
-  if (span.session_id?.trim()) return span.session_id.trim();
-  if (span.view === 'hive') return 'Hive Topology';
-  if (span.view === 'workflows') return 'Workflows';
-  if (span.view === 'usage') return 'Usage & Attention';
-  if (span.view === 'iot') return 'IoT Console';
-  return 'Workbench';
-}
-
 export function AttentionPanel({
   reports,
   selectedNodeId,
@@ -82,10 +86,49 @@ export function AttentionPanel({
   trackAttention,
   onToggleTrackAttention,
   onOpenSession,
+  onOpenBot,
+  onOpenPlugin,
+  installedPlugins = [],
   onRefresh,
   onToast,
 }: AttentionPanelProps) {
   const { t } = useI18n();
+  const labelForSpan = useCallback(
+    (span: AttentionSpanDto): string => {
+      if (span.session_title?.trim()) return span.session_title.trim();
+      if (span.session_id?.trim()) {
+        const parsed = parseAttentionLogicalId(span.session_id);
+        if (parsed.kind === 'bot') return `Bot · ${parsed.botId}`;
+        if (parsed.kind === 'plugin') {
+          const plug = installedPlugins.find((p) => p.id === parsed.pluginId);
+          const plugName = plug?.attention?.label || plug?.name || parsed.pluginId;
+          return parsed.itemId ? `${plugName} · ${parsed.itemId}` : plugName;
+        }
+        return span.session_id.trim();
+      }
+      switch (span.view) {
+        case 'bots':
+          return t('attention.view_bots');
+        case 'schedules':
+          return t('attention.view_schedules');
+        case 'plugin':
+          return t('attention.view_plugin');
+        case 'tasks':
+          return t('attention.view_tasks');
+        case 'hive':
+          return t('attention.view_hive');
+        case 'workflows':
+          return t('nav.workflows');
+        case 'usage':
+          return t('attention.view_usage');
+        case 'iot':
+          return t('attention.view_iot');
+        default:
+          return t('attention.view_workbench');
+      }
+    },
+    [installedPlugins, t],
+  );
   const kindLabel = useCallback(
     (k: AttentionKind): string => {
       switch (k) {
@@ -143,6 +186,30 @@ export function AttentionPanel({
       return localGatewayIds.has(nodeId) ? null : nodeId;
     },
     [localGatewayIds],
+  );
+
+  const handleOpenAttentionTarget = useCallback(
+    (nodeId: string | null | undefined, sessionId: string) => {
+      const parsed = parseAttentionLogicalId(sessionId);
+      if (parsed.kind === 'bot') {
+        if (onOpenBot) {
+          onOpenBot(parsed.botId, resolveOpenTarget(nodeId));
+          return;
+        }
+      } else if (parsed.kind === 'plugin') {
+        if (onOpenPlugin) {
+          const nav = resolvePluginAttentionNavigation(
+            parsed.pluginId,
+            parsed.itemId,
+            installedPlugins,
+          );
+          onOpenPlugin(nav.pluginId, nav.menuId, nav.subpath);
+          return;
+        }
+      }
+      onOpenSession(resolveOpenTarget(nodeId), sessionId);
+    },
+    [installedPlugins, onOpenBot, onOpenPlugin, onOpenSession, resolveOpenTarget],
   );
 
   const readingPct =
@@ -484,10 +551,7 @@ export function AttentionPanel({
                                 e.stopPropagation();
                                 setHoveredBlock(blk);
                                 if (blk.span.session_id) {
-                                  onOpenSession(
-                                    resolveOpenTarget(blk.span.node_id),
-                                    blk.span.session_id,
-                                  );
+                                  handleOpenAttentionTarget(blk.span.node_id, blk.span.session_id);
                                 }
                               }}
                               title={`${fmtLocalClockRange(blk.startSec, blk.endSec)} (${fmtDurationSecs(blk.durationSecs)}) · ${KIND_LABELS[blk.span.kind]} · ${blk.span.device} · ${labelForSpan(blk.span)}`}
@@ -508,16 +572,16 @@ export function AttentionPanel({
                       <div className="anix-attn-day-detail">
                         {[...day.blocks].reverse().map((blk, i) => {
                           const openable = Boolean(blk.span.session_id);
+                          const parsedEntity = blk.span.session_id
+                            ? parseAttentionLogicalId(blk.span.session_id)
+                            : null;
                           return (
                             <div
                               key={`${blk.startSec}-${blk.endSec}-d-${i}`}
                               className={`anix-attn-detail-row${openable ? ' is-openable' : ''}`}
                               onClick={() => {
                                 if (blk.span.session_id) {
-                                  onOpenSession(
-                                    resolveOpenTarget(blk.span.node_id),
-                                    blk.span.session_id,
-                                  );
+                                  handleOpenAttentionTarget(blk.span.node_id, blk.span.session_id);
                                 }
                               }}
                             >
@@ -528,6 +592,18 @@ export function AttentionPanel({
                                 className="anix-usage-dot"
                                 style={{ background: colorForBlock(blk.span, colorMode) }}
                               />
+                              {parsedEntity?.kind === 'bot' && (
+                                <span className="anix-attn-entity-chip bot">
+                                  <Bot size={10} />
+                                  <span>{t('attention.badge_bot')}</span>
+                                </span>
+                              )}
+                              {parsedEntity?.kind === 'plugin' && (
+                                <span className="anix-attn-entity-chip plugin">
+                                  <Puzzle size={10} />
+                                  <span>{t('attention.badge_plugin')}</span>
+                                </span>
+                              )}
                               <span className="anix-attn-detail-title">
                                 {labelForSpan(blk.span)}
                               </span>
@@ -824,28 +900,56 @@ export function AttentionPanel({
             const readShare = s.total_secs > 0 ? Math.round((s.reading_secs / s.total_secs) * 100) : 0;
             const mobShare = s.total_secs > 0 ? Math.round((s.mobile_secs / s.total_secs) * 100) : 0;
             const targetNode = resolveOpenTarget(s.node_id);
-            const backendLabel = s.backend
-              ? BACKEND_DISPLAY_LABELS[s.backend] || s.backend
-              : 'Anix';
+            const parsedTarget = parseAttentionLogicalId(s.session_id);
+            const backendLabel =
+              parsedTarget.kind === 'plugin'
+                ? t('attention.badge_plugin')
+                : parsedTarget.kind === 'bot'
+                  ? s.backend && s.backend !== 'bot'
+                    ? `${t('attention.badge_bot')} · ${BACKEND_DISPLAY_LABELS[s.backend] || s.backend}`
+                    : t('attention.badge_bot')
+                  : s.backend
+                    ? BACKEND_DISPLAY_LABELS[s.backend] || s.backend
+                    : 'Anix';
             return (
               <div
                 key={`${s.node_id ?? 'local'}:${s.session_id}`}
                 className="anix-usage-session-item is-openable"
-                onClick={() => onOpenSession(targetNode, s.session_id)}
+                onClick={() => handleOpenAttentionTarget(s.node_id, s.session_id)}
                 title={`Open ${s.title}`}
               >
-                <span
-                  className="anix-usage-dot"
-                  style={{
-                    background:
-                      mobShare >= 50 ? DEVICE_COLORS.mobile : KIND_COLORS.reading,
-                  }}
-                />
+                {parsedTarget.kind === 'bot' ? (
+                  <span className="anix-attn-rank-ico bot">
+                    <Bot size={13} />
+                  </span>
+                ) : parsedTarget.kind === 'plugin' ? (
+                  <span className="anix-attn-rank-ico plugin">
+                    <Puzzle size={13} />
+                  </span>
+                ) : (
+                  <span
+                    className="anix-usage-dot"
+                    style={{
+                      background:
+                        mobShare >= 50 ? DEVICE_COLORS.mobile : KIND_COLORS.reading,
+                    }}
+                  />
+                )}
                 <div className="anix-usage-session-body">
-                  <span className="anix-usage-session-title">{s.title}</span>
+                  <span className="anix-usage-session-title">
+                    {s.title}
+                    {parsedTarget.kind === 'bot' && (
+                      <span className="anix-attn-entity-chip bot">{t('attention.badge_bot')}</span>
+                    )}
+                    {parsedTarget.kind === 'plugin' && (
+                      <span className="anix-attn-entity-chip plugin">
+                        {t('attention.badge_plugin')}
+                      </span>
+                    )}
+                  </span>
                   <span className="anix-usage-session-meta">
                     <span>{backendLabel}</span>
-                    {!selectedNodeId && targetNode && (
+                    {!selectedNodeId && targetNode && parsedTarget.kind !== 'plugin' && (
                       <>
                         <span>·</span>
                         <span>{targetNode}</span>

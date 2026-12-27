@@ -170,6 +170,7 @@ pub(super) async fn api_list_plugins(
                     "themes": p.manifest.themes,
                     "default_pinned": p.manifest.default_pinned,
                     "status": p.manifest.status,
+                    "attention": p.manifest.attention,
                     "bin": p.manifest.bin,
                     "context": p.manifest.context,
                     "auto_context": p.manifest.auto_context,

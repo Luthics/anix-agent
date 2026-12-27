@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Menu, Puzzle, RefreshCw } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import {
+  sanitizePluginAttentionMessage,
+  type PluginDynamicAttention,
+} from '../lib/attentionTargets';
+import {
   detectHostTheme,
   injectThemeIntoPluginDocument,
   readHostPluginThemeTokens,
@@ -55,7 +59,18 @@ interface PluginHostViewProps {
   onNotify?: (pluginId: string, notify: PluginNotifyDto) => void;
   onNavigate?: (target: PluginNavigateTarget) => void;
   onRecent?: (item: PluginRecentPayload) => void;
+  /** Report dynamic plugin attention context from `anix:attention` postMessage. */
+  onAttentionContext?: (ctx: PluginDynamicAttention | null) => void;
+  /** Keep-alive activity callback invoked by passive same-origin iframe interaction listeners. */
+  onPluginActivity?: (opts: { isTyping: boolean }) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
+}
+
+function isEditableIframeElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === 'TEXTAREA' || tag === 'INPUT') return true;
+  return (el as HTMLElement).isContentEditable === true;
 }
 
 export function PluginHostView({
@@ -76,10 +91,15 @@ export function PluginHostView({
   onNotify,
   onNavigate,
   onRecent,
+  onAttentionContext,
+  onPluginActivity,
   onToast,
 }: PluginHostViewProps) {
   const { t, resolvedLocale: locale } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeActivityCleanupRef = useRef<(() => void) | null>(null);
+  const onPluginActivityRef = useRef(onPluginActivity);
+  onPluginActivityRef.current = onPluginActivity;
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const resolvedView = useMemo(() => {
@@ -167,6 +187,74 @@ export function PluginHostView({
     );
   }, [activeNodeId, activeSessionId, isMobile, locale, plugin, resolvedView]);
 
+  // Clear stale dynamic plugin attention whenever switching plugin/menu or unmounting.
+  useEffect(() => {
+    onAttentionContext?.(null);
+    return () => {
+      onAttentionContext?.(null);
+      iframeActivityCleanupRef.current?.();
+      iframeActivityCleanupRef.current = null;
+    };
+  }, [pluginId, menuId, onAttentionContext]);
+
+  // Attach passive interaction keep-alive listeners to the same-origin plugin iframe document
+  // so focused reading/scrolling/typing inside any plugin never triggers the 75s idle timeout.
+  const bindIframeActivityListeners = useCallback(() => {
+    iframeActivityCleanupRef.current?.();
+    iframeActivityCleanupRef.current = null;
+
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+    let doc: Document | null = null;
+    try {
+      doc = iframe.contentDocument;
+    } catch {
+      return;
+    }
+    if (!doc) return;
+
+    let lastPingMs = 0;
+    const PING_THROTTLE_MS = 1_500;
+    const ping = (isTyping: boolean, force = false) => {
+      const now = Date.now();
+      if (!force && !isTyping && now - lastPingMs < PING_THROTTLE_MS) return;
+      lastPingMs = now;
+      onPluginActivityRef.current?.({ isTyping });
+    };
+
+    const onPointer = () => ping(false);
+    const onScrollOrWheel = () => ping(false);
+    const onKeydown = () => {
+      const typing = isEditableIframeElement(doc?.activeElement ?? null);
+      ping(typing, typing);
+    };
+
+    try {
+      doc.addEventListener('pointerdown', onPointer, { passive: true });
+      doc.addEventListener('touchstart', onPointer, { passive: true });
+      doc.addEventListener('wheel', onScrollOrWheel, { passive: true });
+      doc.addEventListener('scroll', onScrollOrWheel, { passive: true, capture: true });
+      doc.addEventListener('keydown', onKeydown, { passive: true });
+      iframeActivityCleanupRef.current = () => {
+        try {
+          doc?.removeEventListener('pointerdown', onPointer);
+          doc?.removeEventListener('touchstart', onPointer);
+          doc?.removeEventListener('wheel', onScrollOrWheel);
+          doc?.removeEventListener('scroll', onScrollOrWheel, true);
+          doc?.removeEventListener('keydown', onKeydown);
+        } catch {
+          // Ignore detached iframe document errors.
+        }
+      };
+    } catch {
+      // Ignore cross-origin or detached document errors.
+    }
+  }, []);
+
+  const handleIframeLoad = useCallback(() => {
+    postHostContext();
+    bindIframeActivityListeners();
+  }, [postHostContext, bindIframeActivityListeners]);
   // Propagate live theme toggles (`body[data-anix-dark]` & `data-anix-theme-id`), locale, and route/menu changes.
   useEffect(() => {
     postHostContext();
@@ -266,6 +354,13 @@ export function PluginHostView({
             subtitle: typeof payload.subtitle === 'string' ? payload.subtitle : undefined,
           });
         }
+      } else if (type === 'anix:attention' && plugin) {
+        const sanitized = sanitizePluginAttentionMessage(payload);
+        onAttentionContext?.({
+          pluginId: plugin.id,
+          menuId: resolvedView?.menuId ?? null,
+          ...sanitized,
+        });
       } else if (type === 'anix:navigate' && typeof payload.view === 'string') {
         const v = payload.view;
         if (
@@ -296,6 +391,7 @@ export function PluginHostView({
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
   }, [
+    onAttentionContext,
     onBadge,
     onComposePrompt,
     onCreateSession,
@@ -390,7 +486,7 @@ export function PluginHostView({
         className="anix-plugin-iframe"
         src={src}
         title={resolvedView.title}
-        onLoad={postHostContext}
+        onLoad={handleIframeLoad}
       />
     </div>
   );

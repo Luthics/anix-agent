@@ -19,6 +19,7 @@ import type {
   AttentionReportDto,
   DailyUsagePointDto,
   GlobalMeshNode,
+  InstalledPluginDto,
   ModelUsageBucketDto,
   NamedUsageBucketDto,
   NodeUsageStatsDto,
@@ -34,6 +35,9 @@ interface UsageDashboardProps {
   selectedNodeId: string | null; // null => All Hive
   onSelectNodeId: (nodeId: string | null) => void;
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
+  onOpenBot?: (botId: string, hostNodeId?: string | null) => void;
+  onOpenPlugin?: (pluginId: string, menuId?: string | null, subpath?: string | null) => void;
+  installedPlugins?: InstalledPluginDto[];
   trackAttention: boolean;
   onToggleTrackAttention: (enabled: boolean) => void;
   onToast?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -214,6 +218,9 @@ export function UsageDashboard({
   selectedNodeId,
   onSelectNodeId,
   onOpenSession,
+  onOpenBot,
+  onOpenPlugin,
+  installedPlugins = [],
   trackAttention,
   onToggleTrackAttention,
   onToast,
@@ -1134,6 +1141,9 @@ export function UsageDashboard({
               trackAttention={trackAttention}
               onToggleTrackAttention={onToggleTrackAttention}
               onOpenSession={onOpenSession}
+              onOpenBot={onOpenBot}
+              onOpenPlugin={onOpenPlugin}
+              installedPlugins={installedPlugins}
               onRefresh={handleRefresh}
               onToast={onToast}
             />

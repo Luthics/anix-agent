@@ -56,6 +56,12 @@ import { useClusterEvents } from './hooks/useClusterEvents';
 import { useClusterSessions } from './hooks/useClusterSessions';
 import { usePluginBadges } from './hooks/usePluginBadges';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
+import {
+  formatBotAttentionId,
+  formatBotAttentionTitle,
+  formatPluginAttentionId,
+  type PluginDynamicAttention,
+} from './lib/attentionTargets';
 import { copyTextToClipboard } from './lib/clipboard';
 import { cleanSessionTitle } from './lib/format';
 import {
@@ -243,6 +249,7 @@ export function App() {
   const [activeBotTargetSessionId, setActiveBotTargetSessionId] = useState<string | null>(null);
   const [promoteBotOpen, setPromoteBotOpen] = useState(false);
   const [botRefreshTick, setBotRefreshTick] = useState(0);
+  const [pluginAttention, setPluginAttention] = useState<PluginDynamicAttention | null>(null);
 
   const recordRecent = useCallback((input: RecentDockInput) => {
     setRecentDockItems((prev) => {
@@ -745,8 +752,8 @@ export function App() {
     markRead,
   ]);
 
-  // Track real human attention (reading, composing, reviewing approvals, browsing) on both
-  // desktop browsers and mobile Safari / Chrome / PWA.
+  // Track real human attention across Chats, first-class Bots (`bot:<id>`), and declarative/dynamic
+  // Plugins (`plugin:<id>[:<itemId>]`) on both desktop browsers and mobile Safari / Chrome / PWA.
   const activeAttentionSessionMeta = useMemo(() => {
     const sid = switchingSessionId ?? snapshot?.session_id ?? null;
     if (!sid) return null;
@@ -763,37 +770,209 @@ export function App() {
     return snapshot?.session_id ? 'anix' : null;
   }, [activeAttentionSessionMeta, snapshot?.import_source, snapshot?.session_id]);
 
-  useAttentionTracker({
+  const activeAttentionBotEntry = useMemo(() => {
+    if (activeView !== 'bots' || !selectedBotId) return null;
+    const effectiveBotNode = botNodeId && botNodeId !== localGatewayId ? botNodeId : null;
+    return botsList.find((e) => botEntryMatches(e, selectedBotId, effectiveBotNode)) ?? null;
+  }, [activeView, selectedBotId, botNodeId, localGatewayId, botsList]);
+
+  const activeAttentionPlugin = useMemo(
+    () =>
+      activeView === 'plugin' && activePluginId
+        ? (installedPlugins.find((p) => p.id === activePluginId) ?? null)
+        : null,
+    [activeView, activePluginId, installedPlugins],
+  );
+
+  const activeAttentionPluginMenu = useMemo(() => {
+    if (!activeAttentionPlugin?.menus?.length) return null;
+    return (
+      (activePluginMenuId
+        ? activeAttentionPlugin.menus.find((m) => m.id === activePluginMenuId)
+        : null) ?? activeAttentionPlugin.menus[0]
+    );
+  }, [activeAttentionPlugin, activePluginMenuId]);
+
+  const activeDynamicPluginAttention =
+    activeView === 'plugin' &&
+    activePluginId &&
+    pluginAttention &&
+    pluginAttention.pluginId === activePluginId
+      ? pluginAttention
+      : null;
+
+  const attentionEffectiveView = activeLightNodeId !== null ? 'iot' : activeView;
+
+  const attentionNodeId = useMemo(() => {
+    if (attentionEffectiveView === 'chat') return activeNodeId;
+    if (attentionEffectiveView === 'bots') {
+      if (activeAttentionBotEntry) return activeAttentionBotEntry.hostNodeId;
+      return botNodeId && botNodeId !== localGatewayId ? botNodeId : null;
+    }
+    if (attentionEffectiveView === 'usage') return usageNodeId;
+    if (attentionEffectiveView === 'tasks') return tasksNodeId;
+    return null;
+  }, [
+    attentionEffectiveView,
+    activeNodeId,
+    activeAttentionBotEntry,
+    botNodeId,
+    localGatewayId,
+    usageNodeId,
+    tasksNodeId,
+  ]);
+
+  const attentionSessionId = useMemo(() => {
+    if (attentionEffectiveView === 'chat') {
+      return switchingSessionId ?? snapshot?.session_id ?? null;
+    }
+    if (attentionEffectiveView === 'bots' && selectedBotId) {
+      return formatBotAttentionId(selectedBotId);
+    }
+    if (attentionEffectiveView === 'plugin' && activePluginId) {
+      const itemId = activeDynamicPluginAttention?.itemId ?? activeAttentionPluginMenu?.id ?? null;
+      return formatPluginAttentionId(activePluginId, itemId);
+    }
+    return null;
+  }, [
+    attentionEffectiveView,
+    switchingSessionId,
+    snapshot?.session_id,
+    selectedBotId,
+    activePluginId,
+    activeDynamicPluginAttention?.itemId,
+    activeAttentionPluginMenu?.id,
+  ]);
+
+  const attentionSessionTitle = useMemo(() => {
+    if (attentionEffectiveView === 'chat') {
+      return snapshot?.title ? cleanSessionTitle(snapshot.title, '') : null;
+    }
+    if (attentionEffectiveView === 'bots' && selectedBotId) {
+      return formatBotAttentionTitle(
+        activeAttentionBotEntry?.item.bot.name || selectedBotId,
+        selectedBotId,
+      );
+    }
+    if (attentionEffectiveView === 'plugin' && activePluginId) {
+      return (
+        activeDynamicPluginAttention?.title ||
+        activeAttentionPlugin?.attention?.label ||
+        activeAttentionPluginMenu?.label ||
+        activeAttentionPlugin?.name ||
+        activePluginId
+      );
+    }
+    return null;
+  }, [
+    attentionEffectiveView,
+    snapshot?.title,
+    selectedBotId,
+    activeAttentionBotEntry?.item.bot.name,
+    activePluginId,
+    activeDynamicPluginAttention?.title,
+    activeAttentionPlugin?.attention?.label,
+    activeAttentionPlugin?.name,
+    activeAttentionPluginMenu?.label,
+  ]);
+
+  const attentionCwd = useMemo(() => {
+    if (attentionEffectiveView === 'chat') {
+      return snapshot?.cwd ?? activeAttentionSessionMeta?.cwd ?? null;
+    }
+    if (attentionEffectiveView === 'bots') {
+      return activeAttentionBotEntry?.item.bot.binding.cwd ?? null;
+    }
+    return null;
+  }, [
+    attentionEffectiveView,
+    snapshot?.cwd,
+    activeAttentionSessionMeta?.cwd,
+    activeAttentionBotEntry?.item.bot.binding.cwd,
+  ]);
+
+  const attentionBackend = useMemo(() => {
+    if (attentionEffectiveView === 'chat') return activeAttentionBackend;
+    if (attentionEffectiveView === 'bots' && selectedBotId) {
+      const prof = activeAttentionBotEntry?.item.bot.binding.acp_profile?.trim();
+      return prof ? prof.toLowerCase() : 'bot';
+    }
+    if (attentionEffectiveView === 'plugin' && activePluginId) {
+      return 'plugin';
+    }
+    return null;
+  }, [
+    attentionEffectiveView,
+    activeAttentionBackend,
+    selectedBotId,
+    activeAttentionBotEntry?.item.bot.binding.acp_profile,
+    activePluginId,
+  ]);
+
+  const attentionHasPendingAction = useMemo(() => {
+    if (attentionEffectiveView === 'chat') {
+      return (
+        (snapshot?.pending_approvals?.length ?? 0) > 0 ||
+        (snapshot?.pending_elicitations?.length ?? 0) > 0 ||
+        sessionQuestions.some((q) => q.status === 'pending')
+      );
+    }
+    if (attentionEffectiveView === 'bots' && selectedBotId) {
+      const hasBotReqs = (activeAttentionBotEntry?.item.pending_requests ?? 0) > 0;
+      const boundToBot =
+        Boolean(activeBotTargetSessionId) && snapshot?.session_id === activeBotTargetSessionId;
+      const hasBoundApprovals =
+        boundToBot &&
+        ((snapshot?.pending_approvals?.length ?? 0) > 0 ||
+          (snapshot?.pending_elicitations?.length ?? 0) > 0 ||
+          sessionQuestions.some((q) => q.status === 'pending'));
+      return hasBotReqs || hasBoundApprovals;
+    }
+    return false;
+  }, [
+    attentionEffectiveView,
+    snapshot?.pending_approvals?.length,
+    snapshot?.pending_elicitations?.length,
+    snapshot?.session_id,
+    sessionQuestions,
+    selectedBotId,
+    activeAttentionBotEntry?.item.pending_requests,
+    activeBotTargetSessionId,
+  ]);
+
+  const attentionKindOverride = useMemo(() => {
+    if (attentionEffectiveView !== 'plugin') return null;
+    return (
+      activeDynamicPluginAttention?.kind ??
+      activeAttentionPlugin?.attention?.default_kind ??
+      'browsing'
+    );
+  }, [
+    attentionEffectiveView,
+    activeDynamicPluginAttention?.kind,
+    activeAttentionPlugin?.attention?.default_kind,
+  ]);
+
+  const attentionTrackIdle =
+    attentionEffectiveView === 'plugin'
+      ? (activeAttentionPlugin?.attention?.track_idle ?? true)
+      : true;
+
+  const notifyAttentionActivity = useAttentionTracker({
     enabled: displayPrefs.trackAttention,
     authRequired,
     isMobile,
-    view: activeLightNodeId !== null ? 'iot' : activeView,
-    nodeId:
-      activeView === 'chat'
-        ? activeNodeId
-        : activeView === 'usage'
-          ? usageNodeId
-          : activeView === 'tasks'
-            ? tasksNodeId
-            : null,
-    sessionId:
-      activeView === 'chat' && activeLightNodeId === null
-        ? (switchingSessionId ?? snapshot?.session_id ?? null)
-        : null,
-    sessionTitle:
-      activeView === 'chat' && activeLightNodeId === null && snapshot?.title
-        ? cleanSessionTitle(snapshot.title, '')
-        : null,
-    cwd:
-      activeView === 'chat' && activeLightNodeId === null
-        ? (snapshot?.cwd ?? activeAttentionSessionMeta?.cwd ?? null)
-        : null,
-    backend: activeView === 'chat' && activeLightNodeId === null ? activeAttentionBackend : null,
-    hasPendingAction:
-      activeView === 'chat' &&
-      activeLightNodeId === null &&
-      ((snapshot?.pending_approvals?.length ?? 0) > 0 ||
-        (snapshot?.pending_elicitations?.length ?? 0) > 0),
+    view: attentionEffectiveView,
+    nodeId: attentionNodeId,
+    sessionId: attentionSessionId,
+    sessionTitle: attentionSessionTitle,
+    cwd: attentionCwd,
+    backend: attentionBackend,
+    hasPendingAction: attentionHasPendingAction,
+    kindOverride: attentionKindOverride,
+    trackIdle: attentionTrackIdle,
+    externalActive:
+      attentionEffectiveView === 'plugin' ? (activeDynamicPluginAttention?.active ?? null) : null,
   });
 
   // Dynamic browser tab title `(N) ... · Anix` + live favicon unread/approval badge dot.
@@ -2667,6 +2846,8 @@ export function App() {
                 subtitle: item.subtitle,
               })
             }
+            onAttentionContext={setPluginAttention}
+            onPluginActivity={notifyAttentionActivity}
             onToast={pushToast}
           />
         </main>
@@ -2793,6 +2974,9 @@ export function App() {
             selectedNodeId={usageNodeId}
             onSelectNodeId={setUsageNodeId}
             onOpenSession={handleOpenAgentSession}
+            onOpenBot={handleSelectBot}
+            onOpenPlugin={handleSelectPlugin}
+            installedPlugins={installedPlugins}
             trackAttention={displayPrefs.trackAttention}
             onToggleTrackAttention={(enabled) => updateDisplayPrefs({ trackAttention: enabled })}
             onToast={pushToast}

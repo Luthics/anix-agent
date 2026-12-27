@@ -1318,6 +1318,12 @@ export interface ThemesListResponseDto {
   themes: ColorThemeDto[];
 }
 
+export interface PluginAttentionSpecDto {
+  default_kind?: AttentionKind | null;
+  label?: string | null;
+  track_idle?: boolean;
+}
+
 export interface InstalledPluginDto {
   id: string;
   name: string;
@@ -1329,6 +1335,7 @@ export interface InstalledPluginDto {
   themes?: Array<{ id: string; label: string; base: ThemeBaseKind; file: string }>;
   default_pinned?: boolean;
   status?: PluginStatusSpecDto | null;
+  attention?: PluginAttentionSpecDto | null;
   bin?: string | null;
   context?: string | null;
   auto_context?: boolean;

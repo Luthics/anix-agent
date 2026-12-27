@@ -10726,6 +10726,61 @@ body[data-anix-dark] .anix-usage-bar-row-fill {
   font-size: 10.5px;
 }
 
+.anix-attn-entity-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 560;
+  line-height: 1.4;
+  vertical-align: middle;
+  margin-left: 6px;
+  flex-shrink: 0;
+  background: var(--anix-alias-bg-layer-2);
+  color: var(--anix-alias-label-secondary);
+  border: 0.5px solid var(--anix-alias-border-l2);
+}
+
+.anix-attn-detail-row .anix-attn-entity-chip {
+  margin-left: 0;
+}
+
+.anix-attn-entity-chip.bot {
+  color: var(--anix-alias-state-business-primary);
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 11%, transparent);
+  border-color: color-mix(in srgb, var(--anix-alias-state-business-primary) 26%, transparent);
+}
+
+.anix-attn-entity-chip.plugin {
+  color: #8b6cf6;
+  background: color-mix(in srgb, #8b6cf6 11%, transparent);
+  border-color: color-mix(in srgb, #8b6cf6 26%, transparent);
+}
+
+.anix-attn-rank-ico {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--anix-alias-bg-layer-2);
+  color: var(--anix-alias-label-secondary);
+}
+
+.anix-attn-rank-ico.bot {
+  color: var(--anix-alias-state-business-primary);
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 12%, transparent);
+}
+
+.anix-attn-rank-ico.plugin {
+  color: #8b6cf6;
+  background: color-mix(in srgb, #8b6cf6 12%, transparent);
+}
+
 /* 24h Hourly Rhythm Chart */
 .anix-attn-rhythm-card {
   min-width: 0;

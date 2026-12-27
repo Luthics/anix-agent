@@ -57,6 +57,35 @@ fn default_theme_base() -> String {
     "both".to_owned()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Optional declarative Attention tracking metadata in `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginAttentionSpec {
+    /// Default attention kind while viewing this plugin (`reading` | `composing` | `reviewing` | `browsing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_kind: Option<String>,
+    /// Optional human-readable label override shown in Attention timelines & top rankings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Whether the host applies its 75s idle timeout while viewing this plugin (`true` default).
+    #[serde(default = "default_true")]
+    pub track_idle: bool,
+}
+
+/// Validate a plugin attention kind string (`reading` | `composing` | `reviewing` | `browsing`).
+pub fn validate_plugin_attention_kind(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "reading" | "composing" | "reviewing" | "browsing" => Ok(clean),
+        other => Err(format!(
+            "invalid plugin attention default_kind `{other}` (expected `reading`, `composing`, `reviewing`, or `browsing`)"
+        )),
+    }
+}
+
 /// Maximum number of sidebar navigation menus a single plugin may declare.
 pub const MAX_PLUGIN_MENUS: usize = 8;
 
@@ -328,6 +357,9 @@ pub struct PluginManifest {
     /// Optional declarative background status endpoint returning sidebar badges without iframe keep-alive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<PluginStatusSpec>,
+    /// Optional declarative Attention tracking policy (100% optional & backwards-compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<PluginAttentionSpec>,
     /// Optional relative path to executable CLI script/binary (e.g. `bin/tech-tree`).
     #[serde(default)]
     pub bin: Option<String>,
@@ -1086,6 +1118,19 @@ fn load_plugin_from_dir(dir: &Path) -> Result<InstalledPlugin, String> {
         st.interval_secs = st.interval_secs.clamp(10, 300);
         Some(st)
     });
+    manifest.attention = manifest.attention.map(|mut att| {
+        att.default_kind = att
+            .default_kind
+            .as_deref()
+            .and_then(|raw| validate_plugin_attention_kind(raw).ok());
+        att.label = att
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect());
+        att
+    });
 
     let has_ui = manifest
         .entry
@@ -1542,6 +1587,78 @@ mod tests {
         assert!(catalog.contains("`eidren`"));
         assert!(catalog.contains("/api/plugins/eidren/service"));
         assert!(!catalog.contains("`tokyo-theme`"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manifest_attention_parses_validates_and_stays_backwards_compatible() {
+        let root = std::env::temp_dir().join(format!(
+            "anix-plugin-attention-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let plugins_dir = root.join("plugins");
+
+        // 1. Valid declarative `attention` with explicit `default_kind`, `label`, and omitted `track_idle` (defaults true).
+        let src_ok = root.join("board");
+        fs::create_dir_all(src_ok.join("ui")).unwrap();
+        fs::write(src_ok.join("ui/index.html"), "<h1>Board</h1>").unwrap();
+        fs::write(
+            src_ok.join("manifest.json"),
+            r#"{
+              "id": "board",
+              "name": "Agent Board",
+              "entry": "ui/index.html",
+              "attention": {
+                "default_kind": "Reading",
+                "label": "  Agent Board  "
+              }
+            }"#,
+        )
+        .unwrap();
+        let p_ok = install_plugin_dir(&src_ok, &plugins_dir, None).unwrap();
+        let att = p_ok.manifest.attention.expect("parsed attention spec");
+        assert_eq!(att.default_kind.as_deref(), Some("reading"));
+        assert_eq!(att.label.as_deref(), Some("Agent Board"));
+        assert!(att.track_idle);
+
+        // 2. Invalid `default_kind` is sanitized to `None` cleanly while preserving `track_idle: false`.
+        let src_bad_kind = root.join("monitor");
+        fs::create_dir_all(src_bad_kind.join("ui")).unwrap();
+        fs::write(src_bad_kind.join("ui/index.html"), "<h1>Mon</h1>").unwrap();
+        fs::write(
+            src_bad_kind.join("manifest.json"),
+            r#"{
+              "id": "monitor",
+              "name": "Monitor",
+              "entry": "ui/index.html",
+              "attention": {
+                "default_kind": "gaming",
+                "label": "",
+                "track_idle": false
+              }
+            }"#,
+        )
+        .unwrap();
+        let p_bad = install_plugin_dir(&src_bad_kind, &plugins_dir, None).unwrap();
+        let att_bad = p_bad.manifest.attention.expect("sanitized attention spec");
+        assert!(att_bad.default_kind.is_none());
+        assert!(att_bad.label.is_none());
+        assert!(!att_bad.track_idle);
+        assert!(validate_plugin_attention_kind("reviewing").is_ok());
+        assert!(validate_plugin_attention_kind("gaming").is_err());
+
+        // 3. Legacy manifest omitting `attention` loads with `attention: None`.
+        let src_legacy = root.join("legacy-plug");
+        fs::create_dir_all(src_legacy.join("ui")).unwrap();
+        fs::write(src_legacy.join("ui/index.html"), "<h1>Legacy</h1>").unwrap();
+        fs::write(
+            src_legacy.join("manifest.json"),
+            r#"{ "id": "legacy-plug", "name": "Legacy", "entry": "ui/index.html" }"#,
+        )
+        .unwrap();
+        let p_legacy = install_plugin_dir(&src_legacy, &plugins_dir, None).unwrap();
+        assert!(p_legacy.manifest.attention.is_none());
 
         let _ = fs::remove_dir_all(root);
     }

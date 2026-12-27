@@ -326,10 +326,16 @@ export const EN_MESSAGES = {
   'attention.visit_one': '1 visit',
   'attention.visit_many': '{count} visits',
   'attention.read_dur': '{duration} read',
+  'attention.view_bots': 'Always-On Bots',
+  'attention.view_schedules': 'Schedules & Triggers',
+  'attention.view_plugin': 'Plugin',
+  'attention.view_tasks': 'Tasks & Processes',
   'attention.view_hive': 'Hive Topology',
   'attention.view_usage': 'Usage & Attention',
   'attention.view_iot': 'IoT Console',
   'attention.view_workbench': 'Workbench',
+  'attention.badge_bot': 'Bot',
+  'attention.badge_plugin': 'Plugin',
 
   // Settings Modal & Language Packs
   'settings.title': 'Settings',

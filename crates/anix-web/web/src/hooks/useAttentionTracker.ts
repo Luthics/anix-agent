@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { ApiError, postAttentionPulse } from '../api';
 import { sameSpanContext } from '../lib/attentionMath';
+import { computeAttentionKind, type AttentionViewKind } from '../lib/attentionTargets';
 import { readStorageString, writeStorageJson, writeStorageString } from '../lib/storage';
 import type {
   AttentionDevice,
@@ -31,13 +32,24 @@ export interface AttentionContextInput {
   enabled: boolean;
   authRequired: boolean;
   isMobile: boolean;
-  view: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage' | 'iot';
+  view: AttentionViewKind;
   nodeId: string | null;
   sessionId: string | null;
   sessionTitle: string | null;
   cwd: string | null;
   backend: string | null;
   hasPendingAction: boolean;
+  /** Optional kind override for declarative/dynamic plugin attention (reading/composing/reviewing/browsing). */
+  kindOverride?: AttentionKind | null;
+  /** Whether to apply the 75s idle timeout (`true` default; honors `manifest.attention.track_idle`). */
+  trackIdle?: boolean;
+  /** Optional explicit plugin active flag (`false` pauses active span without waiting for idle timeout). */
+  externalActive?: boolean | null;
+}
+
+export interface ExternalAttentionActivityOptions {
+  isTyping?: boolean;
+  active?: boolean;
 }
 
 interface LocalSpanTracker {
@@ -106,14 +118,20 @@ function isEditableElement(el: Element | null): boolean {
  * Tracks real human attention (pure reading, composing, reviewing approvals, browsing) on
  * both desktop browsers and mobile Safari / Chrome / PWA without counting locked screens or
  * idle background tabs.
+ *
+ * Returns a stable `notifyExternalActivity` callback so same-origin plugin iframes can keep
+ * attention alive and report typing state without being cut off at the 75s idle boundary.
  */
-export function useAttentionTracker(input: AttentionContextInput): void {
+export function useAttentionTracker(
+  input: AttentionContextInput,
+): (opts?: ExternalAttentionActivityOptions) => void {
   const ctxRef = useRef<AttentionContextInput>(input);
   ctxRef.current = input;
 
   const clientIdRef = useRef<string | null>(null);
   const lastInteractionMsRef = useRef<number>(Date.now());
   const lastTypingMsRef = useRef<number>(0);
+  const lastExternalTypingMsRef = useRef<number>(0);
   const lastThrottleMsRef = useRef<number>(0);
   const localSpanRef = useRef<LocalSpanTracker | null>(null);
   const unsupportedUntilRef = useRef<number>(0);
@@ -123,20 +141,37 @@ export function useAttentionTracker(input: AttentionContextInput): void {
   const actionsRef = useRef<{
     sendPulse: (active: boolean, tsMs?: number, keepalive?: boolean) => void;
     closeIfStale: (nowMs: number) => void;
+    isFocusedAndVisible: () => boolean;
   } | null>(null);
 
   if (!actionsRef.current) {
-    const computeKind = (ctx: AttentionContextInput, nowMs: number): AttentionKind => {
-      if (ctx.view !== 'chat') return 'browsing';
-      if (ctx.hasPendingAction) return 'reviewing';
+    const isFocusedAndVisible = (): boolean => {
+      if (typeof document === 'undefined') return false;
+      if (document.visibilityState !== 'visible') return false;
+      // On desktop, require window focus so side-by-side unfocused windows don't count.
+      // On mobile Safari/Chrome/PWA, `visibilityState === 'visible'` is authoritative.
       if (
+        detectDevice(ctxRef.current.isMobile) === 'desktop' &&
+        typeof document.hasFocus === 'function'
+      ) {
+        return document.hasFocus();
+      }
+      return true;
+    };
+
+    const computeKind = (ctx: AttentionContextInput, nowMs: number): AttentionKind => {
+      const hostTyping =
         nowMs - lastTypingMsRef.current <= TYPING_WINDOW_MS &&
         typeof document !== 'undefined' &&
-        isEditableElement(document.activeElement)
-      ) {
-        return 'composing';
-      }
-      return 'reading';
+        isEditableElement(document.activeElement);
+      const iframeTyping =
+        ctx.view === 'plugin' && nowMs - lastExternalTypingMsRef.current <= TYPING_WINDOW_MS;
+      return computeAttentionKind({
+        view: ctx.view,
+        hasPendingAction: ctx.hasPendingAction,
+        isTyping: hostTyping || iframeTyping,
+        kindOverride: ctx.kindOverride ?? null,
+      });
     };
 
     const bufferUnsyncedTail = (span: LocalSpanTracker, clientId: string): void => {
@@ -173,15 +208,17 @@ export function useAttentionTracker(input: AttentionContextInput): void {
       const kind = computeKind(ctx, tsMs);
       const view = ctx.view;
 
+      const isIndexedView =
+        ctx.view === 'chat' || ctx.view === 'bots' || ctx.view === 'plugin';
       const curDesc = {
         device,
         kind,
         view,
         node_id: ctx.nodeId,
-        session_id: ctx.view === 'chat' ? ctx.sessionId : null,
-        session_title: ctx.view === 'chat' ? ctx.sessionTitle : null,
-        cwd: ctx.view === 'chat' ? ctx.cwd : null,
-        backend: ctx.view === 'chat' ? ctx.backend : null,
+        session_id: isIndexedView ? ctx.sessionId : null,
+        session_title: isIndexedView ? ctx.sessionTitle : null,
+        cwd: isIndexedView ? ctx.cwd : null,
+        backend: isIndexedView ? ctx.backend : null,
       };
 
       const prevSpan = localSpanRef.current;
@@ -291,13 +328,39 @@ export function useAttentionTracker(input: AttentionContextInput): void {
     };
 
     const closeIfStale = (nowMs: number): void => {
+      if (ctxRef.current.trackIdle === false) return;
       if (localSpanRef.current && nowMs - lastInteractionMsRef.current > IDLE_TIMEOUT_MS) {
         sendPulse(false, lastInteractionMsRef.current, false);
       }
     };
 
-    actionsRef.current = { sendPulse, closeIfStale };
+    actionsRef.current = { sendPulse, closeIfStale, isFocusedAndVisible };
   }
+
+  const notifyExternalActivity = useCallback((opts?: ExternalAttentionActivityOptions): void => {
+    const ctx = ctxRef.current;
+    if (!ctx.enabled || ctx.authRequired) return;
+    const now = Date.now();
+    if (opts?.active === false) {
+      if (localSpanRef.current) {
+        actionsRef.current?.sendPulse(false, now, false);
+      }
+      return;
+    }
+    if (opts?.isTyping) {
+      lastExternalTypingMsRef.current = now;
+    }
+    actionsRef.current?.closeIfStale(now);
+    const wasIdle = !localSpanRef.current;
+    lastInteractionMsRef.current = now;
+    if (
+      (wasIdle || opts?.isTyping) &&
+      ctx.externalActive !== false &&
+      actionsRef.current?.isFocusedAndVisible()
+    ) {
+      actionsRef.current?.sendPulse(true, now);
+    }
+  }, []);
 
   // Primary lifecycle, interaction listeners, and periodic heartbeat timer.
   useEffect(() => {
@@ -402,13 +465,20 @@ export function useAttentionTracker(input: AttentionContextInput): void {
 
     const timer = window.setInterval(() => {
       const now = Date.now();
+      const ctx = ctxRef.current;
+      if (ctx.externalActive === false) {
+        if (localSpanRef.current) {
+          actionsRef.current?.sendPulse(false, now);
+        }
+        return;
+      }
       if (!isFocusedAndVisible()) {
         if (localSpanRef.current) {
           actionsRef.current?.sendPulse(false, Math.min(now, lastInteractionMsRef.current + 5_000));
         }
         return;
       }
-      if (now - lastInteractionMsRef.current > IDLE_TIMEOUT_MS) {
+      if (ctx.trackIdle !== false && now - lastInteractionMsRef.current > IDLE_TIMEOUT_MS) {
         actionsRef.current?.sendPulse(false, lastInteractionMsRef.current);
         return;
       }
@@ -448,12 +518,23 @@ export function useAttentionTracker(input: AttentionContextInput): void {
     };
   }, [input.enabled, input.authRequired]);
 
-  // Immediately emit a context transition pulse when the user switches view, node, session, or approval state.
+  // Immediately emit a context transition pulse when the user switches view, node, session, bot,
+  // plugin item, or approval state.
   useEffect(() => {
     if (!input.enabled || input.authRequired) return;
     const now = Date.now();
+    if (input.externalActive === false) {
+      if (localSpanRef.current) {
+        actionsRef.current?.sendPulse(false, now);
+      }
+      return;
+    }
     if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
-    if (detectDevice(input.isMobile) === 'desktop' && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+    if (
+      detectDevice(input.isMobile) === 'desktop' &&
+      typeof document.hasFocus === 'function' &&
+      !document.hasFocus()
+    ) {
       return;
     }
     actionsRef.current?.closeIfStale(now);
@@ -466,6 +547,11 @@ export function useAttentionTracker(input: AttentionContextInput): void {
     input.view,
     input.nodeId,
     input.sessionId,
+    input.sessionTitle,
     input.hasPendingAction,
+    input.kindOverride,
+    input.externalActive,
   ]);
+
+  return notifyExternalActivity;
 }
