@@ -88,6 +88,16 @@ pub struct AgentConfig {
     pub expand_details: bool,
     /// Whether bare `anix-agent` automatically resumes the most recent session in `cwd`.
     pub auto_resume_last: bool,
+    /// Whether busy regular (non-Bot) sessions automatically resume after a daemon restart/crash
+    /// (subject to crash-loop, staleness TTL, and user-cancel guardrails; default: `true`).
+    pub auto_resume_sessions: bool,
+    /// Whether busy Always-On Bot sessions automatically resume after a daemon restart/crash
+    /// (subject to the same guardrails; default: `true`).
+    pub auto_resume_bots: bool,
+    /// Maximum automatic resume attempts per interrupted `turn_id` before circuit-breaking (default: `2`).
+    pub inflight_max_resume_attempts: u32,
+    /// Maximum seconds since interruption before skipping blind auto-resume and notifying human (default: `1800`).
+    pub inflight_stale_secs: u64,
     /// Number of recent turns replayed on `-r` / `/resume`.
     pub replay_turns: usize,
     /// Shell executable used to run inline `! <cmd>` commands (defaults to `$SHELL` or `/bin/sh`).
@@ -149,6 +159,10 @@ impl Default for AgentConfig {
             bang_mode: BangMode::Attach,
             expand_details: false,
             auto_resume_last: false,
+            auto_resume_sessions: true,
+            auto_resume_bots: true,
+            inflight_max_resume_attempts: crate::inflight::DEFAULT_INFLIGHT_MAX_RESUME_ATTEMPTS,
+            inflight_stale_secs: crate::inflight::DEFAULT_INFLIGHT_STALE_SECS,
             replay_turns: 8,
             bang_shell,
             always_allowed_commands: Vec::new(),
@@ -579,6 +593,35 @@ impl AgentConfig {
                 let b = parse_bool(value)?;
                 self.auto_resume_last = b;
                 Ok(format!("auto_resume_last = {b}"))
+            }
+            "auto_resume_sessions" => {
+                let b = parse_bool(value)?;
+                self.auto_resume_sessions = b;
+                Ok(format!("auto_resume_sessions = {b}"))
+            }
+            "auto_resume_bots" => {
+                let b = parse_bool(value)?;
+                self.auto_resume_bots = b;
+                Ok(format!("auto_resume_bots = {b}"))
+            }
+            "inflight_max_resume_attempts" => {
+                let n: u32 = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid integer `{value}`"))?;
+                self.inflight_max_resume_attempts = n.min(10);
+                Ok(format!(
+                    "inflight_max_resume_attempts = {}",
+                    self.inflight_max_resume_attempts
+                ))
+            }
+            "inflight_stale_secs" => {
+                let n: u64 = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid integer `{value}`"))?;
+                self.inflight_stale_secs = n.min(86_400);
+                Ok(format!("inflight_stale_secs = {}", self.inflight_stale_secs))
             }
             "replay_turns" => {
                 let n: usize = value

@@ -3,12 +3,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anix_proto::trace::ContextWatermark;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 use workbench_core::approve::{
@@ -20,6 +21,11 @@ use workbench_core::attention::{
 use workbench_core::config::{AgentConfig, AgentState};
 use workbench_core::import::{
     ImportSource, ImportedRole, discover_all_sessions, find_dsh_session_file, load_external_session,
+};
+use workbench_core::inflight::{
+    InflightRecoveryPolicy, InflightShutdownReason, InflightTurnRecord, clear_inflight_turn,
+    load_inflight_turn, mark_inflight_user_cancelled_and_clear, save_inflight_turn,
+    scan_inflight_turns,
 };
 use workbench_core::models::{
     ModelsCacheFile, ModelsFile, evaluate_session_cost, format_money, query_anix_models,
@@ -98,6 +104,34 @@ pub struct EngineRuntimeInventory {
     pub daemon_pid: u32,
     pub sessions: Vec<EngineSessionRuntimeInfo>,
     pub mux_servers: Vec<anix_acp::mux::MuxServerProcessInfo>,
+}
+
+/// Summary of one currently busy session returned by [`WorkbenchEngine::drain_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusySessionInfo {
+    pub session_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_profile: Option<String>,
+    pub busy_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_summary: Option<String>,
+}
+
+/// Live drain state and active busy-session snapshot (`GET/POST /api/daemon/drain`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainStatus {
+    pub ok: bool,
+    pub draining: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_since_unix: Option<i64>,
+    pub busy_count: usize,
+    pub busy_sessions: Vec<BusySessionInfo>,
+    pub inflight_count: usize,
 }
 
 /// Options passed from `anix-web` CLI to initialize [`WorkbenchEngine`].
@@ -405,6 +439,13 @@ pub struct WorkbenchEngine {
     retention_in_flight: Arc<AtomicBool>,
     /// Last Unix timestamp when the periodic retention sweep check ran (avoids per-second stat I/O).
     retention_last_check_unix: Arc<AtomicU64>,
+    /// Graceful drain mode flag (`POST /api/daemon/drain` / `anix-agent daemon restart --drain`).
+    draining: Arc<AtomicBool>,
+    /// Unix timestamp when drain mode was entered (`0` when not draining).
+    drain_since_unix: Arc<AtomicI64>,
+    /// Set to `true` at the start of `Engine::shutdown()` so worker teardown events never erase
+    /// shutdown-stamped `inflight.json` checkpoints.
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl WorkbenchEngine {
@@ -663,6 +704,9 @@ impl WorkbenchEngine {
             models_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             retention_in_flight: Arc::new(AtomicBool::new(false)),
             retention_last_check_unix: Arc::new(AtomicU64::new(0)),
+            draining: Arc::new(AtomicBool::new(false)),
+            drain_since_unix: Arc::new(AtomicI64::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         };
         let pump_engine = engine.clone();
         thread::Builder::new()
@@ -966,7 +1010,272 @@ impl WorkbenchEngine {
         }
     }
 
+    /// Returns `true` when the daemon is in graceful `--drain` mode (Bot supervisor must pause
+    /// claiming new events from `inbox/new/` while currently busy sessions finish naturally).
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Enable or cancel graceful drain mode and return the live [`DrainStatus`] snapshot.
+    pub fn set_draining(&self, enabled: bool) -> DrainStatus {
+        if enabled {
+            if !self.draining.swap(true, Ordering::AcqRel) {
+                self.drain_since_unix
+                    .store(workbench_proto::now_unix_secs(), Ordering::Release);
+            }
+        } else {
+            self.draining.store(false, Ordering::Release);
+            self.drain_since_unix.store(0, Ordering::Release);
+        }
+        self.drain_status()
+    }
+
+    /// Snapshot current drain flag and all currently busy sessions across the host.
+    pub fn drain_status(&self) -> DrainStatus {
+        let draining = self.draining.load(Ordering::Acquire);
+        let since = self.drain_since_unix.load(Ordering::Acquire);
+        let drain_since_unix = if draining && since > 0 {
+            Some(since)
+        } else {
+            None
+        };
+        let now = Instant::now();
+        let (busy_sessions, inflight_count) = {
+            let guard = self.lock_inner();
+            let mut busy = Vec::new();
+            let mut inflight_count = 0usize;
+            let open_ids: Vec<String> = guard
+                .host
+                .open_session_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            for sid in open_ids {
+                let Some(sess) = guard.host.session(&sid) else {
+                    continue;
+                };
+                if sess.active_inflight.is_some() {
+                    inflight_count += 1;
+                }
+                let busy_worker = sess.workers.values().find(|st| {
+                    st.handle.busy
+                        || st.active_cycle_running
+                        || st.awaiting_user_cycle
+                        || st.compacting
+                });
+                if let Some(st) = busy_worker {
+                    let busy_secs = st
+                        .busy_since
+                        .map(|t| now.saturating_duration_since(t).as_secs())
+                        .unwrap_or(0);
+                    let bot_id = sess
+                        .active_inflight
+                        .as_ref()
+                        .and_then(|r| r.bot_id.clone())
+                        .or_else(|| {
+                            sess.meta
+                                .workflow_run_id
+                                .as_deref()
+                                .and_then(|r| r.strip_prefix("bot:"))
+                                .map(ToOwned::to_owned)
+                        });
+                    busy.push(BusySessionInfo {
+                        session_id: sess.meta.id.clone(),
+                        title: sess.meta.title.clone(),
+                        bot_id,
+                        acp_profile: sess.meta.acp_profile.clone(),
+                        busy_secs,
+                        turn_id: sess.active_inflight.as_ref().map(|r| r.turn_id.clone()),
+                        prompt_summary: sess
+                            .active_inflight
+                            .as_ref()
+                            .map(|r| r.prompt_summary.clone()),
+                    });
+                }
+            }
+            busy.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            (busy, inflight_count)
+        };
+        DrainStatus {
+            ok: true,
+            draining,
+            drain_since_unix,
+            busy_count: busy_sessions.len(),
+            busy_sessions,
+            inflight_count,
+        }
+    }
+
+    /// Scan all persisted session directories for unclosed `inflight.json` turn checkpoints.
+    pub fn scan_inflight_turns(&self) -> Vec<(PathBuf, InflightTurnRecord)> {
+        let sessions_dir = {
+            let guard = self.lock_inner();
+            guard.host.store.sessions_dir.clone()
+        };
+        scan_inflight_turns(&sessions_dir)
+    }
+
+    /// Derive the active [`InflightRecoveryPolicy`] from persistent [`AgentConfig`].
+    pub fn inflight_recovery_policy(&self) -> InflightRecoveryPolicy {
+        let guard = self.lock_inner();
+        InflightRecoveryPolicy::from_agent_config(&guard.host.agent_config)
+    }
+
+    /// Resolve a session's directory and metadata from memory (if open) or disk (if cold).
+    pub fn session_meta_on_disk_or_open(&self, session_id: &str) -> Option<(PathBuf, SessionMeta)> {
+        let guard = self.lock_inner();
+        if let Some(sess) = guard.host.session(session_id) {
+            return Some((sess.session_dir.clone(), sess.meta.clone()));
+        }
+        guard.host.store.find_session(session_id)
+    }
+
+    /// Update per-session `auto_resume` override (`None` inherits global `auto_resume_sessions`).
+    pub fn set_session_auto_resume(
+        &self,
+        session_id: &str,
+        auto_resume: Option<bool>,
+    ) -> Result<Option<bool>, String> {
+        let mut to_emit = Vec::new();
+        let meta_to_save: Option<(PathBuf, SessionMeta)>;
+        {
+            let mut guard = self.lock_inner();
+            if let Some(sess) = guard.host.session_mut(session_id) {
+                sess.meta.auto_resume = auto_resume;
+                sess.meta.updated_at = now_rfc3339();
+                meta_to_save = if sess.persisted {
+                    Some((sess.session_dir.clone(), sess.meta.clone()))
+                } else {
+                    None
+                };
+                to_emit.push(ServerEvent::SessionsChanged);
+            } else if let Some((dir, mut meta)) = guard.host.store.find_session(session_id) {
+                meta.auto_resume = auto_resume;
+                meta.updated_at = now_rfc3339();
+                meta_to_save = Some((dir, meta));
+                to_emit.push(ServerEvent::SessionsChanged);
+            } else {
+                return Err(format!("session `{session_id}` not found"));
+            }
+        }
+        if let Some((dir, meta)) = meta_to_save {
+            self.persist_meta_sync(&dir, &meta);
+        }
+        for ev in to_emit {
+            self.emit(ev);
+        }
+        Ok(auto_resume)
+    }
+
+    /// Inspect a session's current inflight checkpoint and per-session `auto_resume` override.
+    pub fn session_inflight_info(
+        &self,
+        session_id: &str,
+    ) -> (Option<InflightTurnRecord>, Option<bool>) {
+        let guard = self.lock_inner();
+        if let Some(sess) = guard.host.session(session_id) {
+            let inflight = sess
+                .active_inflight
+                .clone()
+                .or_else(|| load_inflight_turn(&sess.session_dir));
+            return (inflight, sess.meta.auto_resume);
+        }
+        if let Some((dir, meta)) = guard.host.store.find_session(session_id) {
+            return (load_inflight_turn(&dir), meta.auto_resume);
+        }
+        (None, None)
+    }
+
+    /// Append a notice into an open session's timeline (best-effort; no-op if session is cold).
+    pub fn append_session_notice(&self, session_id: &str, severity: NoticeSeverity, text: String) {
+        let patch_ev = {
+            let mut guard = self.lock_inner();
+            guard.host.session_mut(session_id).map(|sess| {
+                let patch = sess.timeline.push_notice(severity, Some("main"), text);
+                ServerEvent::TimelinePatches {
+                    session_id: session_id.to_owned(),
+                    patches: vec![patch],
+                }
+            })
+        };
+        if let Some(ev) = patch_ev {
+            self.emit(ev);
+        }
+    }
+
+    /// Stamp every currently busy open session's `inflight.json` with `shutdown_reason` and flush
+    /// to disk BEFORE workers are terminated.
+    fn stamp_inflight_turns_for_shutdown(&self, reason: InflightShutdownReason) {
+        let now_unix = workbench_proto::now_unix_secs();
+        let to_flush: Vec<(PathBuf, InflightTurnRecord)> = {
+            let mut guard = self.lock_inner();
+            let mut batch = Vec::new();
+            let open_ids: Vec<String> = guard
+                .host
+                .open_session_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            for sid in open_ids {
+                let Some(sess) = guard.host.session_mut(&sid) else {
+                    continue;
+                };
+                if !sess.persisted {
+                    continue;
+                }
+                let is_busy = sess.workers.values().any(|st| {
+                    st.handle.busy
+                        || st.active_cycle_running
+                        || st.awaiting_user_cycle
+                        || st.compacting
+                });
+                if !is_busy {
+                    continue;
+                }
+                let rec = match sess.active_inflight.as_mut() {
+                    Some(existing) => {
+                        if existing.interrupted_by_user {
+                            continue;
+                        }
+                        existing.shutdown_reason = Some(reason);
+                        existing.interrupted_at_unix = Some(now_unix);
+                        existing.clone()
+                    }
+                    None => {
+                        let bot_id = sess
+                            .meta
+                            .workflow_run_id
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bot:"))
+                            .map(ToOwned::to_owned);
+                        let mut fresh = InflightTurnRecord::start(
+                            format!("turn_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                            sess.meta.id.clone(),
+                            bot_id,
+                            "main",
+                            &sess.meta.title,
+                            sess.meta.source.as_deref().unwrap_or("human"),
+                            now_unix,
+                            None,
+                        );
+                        fresh.shutdown_reason = Some(reason);
+                        fresh.interrupted_at_unix = Some(now_unix);
+                        sess.active_inflight = Some(fresh.clone());
+                        fresh
+                    }
+                };
+                batch.push((sess.session_dir.clone(), rec));
+            }
+            batch
+        };
+        for (dir, rec) in to_flush {
+            let _ = save_inflight_turn(&dir, &rec);
+        }
+    }
+
     pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.stamp_inflight_turns_for_shutdown(InflightShutdownReason::DaemonRestart);
         {
             let mut guard = self.lock_inner();
             guard.host.shutdown_all_sessions();
@@ -1417,6 +1726,33 @@ impl WorkbenchEngine {
                             });
                         }
                         sessions_changed = true;
+                    }
+                }
+            }
+            if !is_delta && !self.shutting_down.load(Ordering::Acquire) {
+                if let Some(sess) = guard.host.session_mut(session_id)
+                    && sess.persisted
+                {
+                    let worker_idle = sess.workers.get(&wid_for_delta).is_some_and(|w| {
+                        !w.handle.busy
+                            && !w.active_cycle_running
+                            && !w.awaiting_user_cycle
+                            && !w.compacting
+                            && w.queued_prompts.is_empty()
+                    });
+                    if worker_idle && sess.active_inflight.is_some() {
+                        // Only clear when no other worker on this session is still busy.
+                        let any_other_busy = sess.workers.iter().any(|(wid, w)| {
+                            wid != &wid_for_delta
+                                && (w.handle.busy
+                                    || w.active_cycle_running
+                                    || w.awaiting_user_cycle
+                                    || w.compacting)
+                        });
+                        if !any_other_busy {
+                            sess.active_inflight = None;
+                            let _ = clear_inflight_turn(&sess.session_dir);
+                        }
                     }
                 }
             }
@@ -1946,6 +2282,24 @@ impl WorkbenchEngine {
                     if let Some(ar) = req.auto_resume_last {
                         cfg.auto_resume_last = ar;
                         changed.push(format!("auto_resume_last={ar}"));
+                    }
+                    if let Some(ars) = req.auto_resume_sessions {
+                        cfg.auto_resume_sessions = ars;
+                        changed.push(format!("auto_resume_sessions={ars}"));
+                    }
+                    if let Some(arb) = req.auto_resume_bots {
+                        cfg.auto_resume_bots = arb;
+                        changed.push(format!("auto_resume_bots={arb}"));
+                    }
+                    if let Some(max_att) = req.inflight_max_resume_attempts {
+                        let clamped = max_att.min(10);
+                        cfg.inflight_max_resume_attempts = clamped;
+                        changed.push(format!("inflight_max_resume_attempts={clamped}"));
+                    }
+                    if let Some(stale) = req.inflight_stale_secs {
+                        let clamped = stale.min(86_400);
+                        cfg.inflight_stale_secs = clamped;
+                        changed.push(format!("inflight_stale_secs={clamped}"));
                     }
                     if let Some(rt) = req.replay_turns {
                         let clamped = rt.clamp(1, 500);
@@ -4351,8 +4705,18 @@ impl WorkbenchEngine {
                             });
                         }
                     }
+                    // Guardrail #3: User-initiated Interrupt ALWAYS marks `interrupted_by_user`
+                    // and clears `inflight.json` immediately so restart recovery never auto-resumes.
+                    let had_inflight = sess.active_inflight.take().is_some();
+                    if sess.persisted {
+                        mark_inflight_user_cancelled_and_clear(&sess.session_dir);
+                    }
                     if let Some(st) = sess.workers.get_mut(&wid)
-                        && (st.handle.busy || had_pending)
+                        && (st.handle.busy
+                            || st.awaiting_user_cycle
+                            || st.active_cycle_running
+                            || had_pending
+                            || had_inflight)
                     {
                         if st.handle.pid > 0 {
                             workbench_core::platform::signal_pid(

@@ -13,6 +13,7 @@ pub mod cluster_config;
 pub mod config;
 pub mod hostclient;
 pub mod import;
+pub mod inflight;
 pub mod lockfile;
 pub mod models;
 pub mod node_config;

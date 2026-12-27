@@ -112,7 +112,15 @@ impl WorkbenchEngine {
     pub fn session_delegation_status(&self, session_id: &str) -> Result<serde_json::Value, String> {
         let now = Instant::now();
         let snap = self.get_session_snapshot_no_focus(session_id, SnapshotOptions::default())?;
-        let (completion_seq, reply_seq, active_leaf, workflow_run_id, workflow_step_key) = {
+        let (
+            completion_seq,
+            reply_seq,
+            active_leaf,
+            workflow_run_id,
+            workflow_step_key,
+            auto_resume,
+            inflight,
+        ) = {
             let guard = self.lock_inner();
             guard
                 .host
@@ -124,9 +132,11 @@ impl WorkbenchEngine {
                         s.meta.active_leaf,
                         s.meta.workflow_run_id.clone(),
                         s.meta.workflow_step_key.clone(),
+                        s.meta.auto_resume,
+                        s.active_inflight.clone(),
                     )
                 })
-                .unwrap_or((0, 0, None, None, None))
+                .unwrap_or((0, 0, None, None, None, None, None))
         };
         let main_w = snap.workers.iter().find(|w| w.worker_id == "main");
         let is_busy = main_w.is_some_and(|w| w.busy);
@@ -213,6 +223,8 @@ impl WorkbenchEngine {
             "leaf_id": active_leaf,
             "workflow_run_id": workflow_run_id,
             "workflow_step_key": workflow_step_key,
+            "auto_resume": auto_resume,
+            "inflight": inflight,
             "last_exit_code": last_exit,
             "completion_seq": completion_seq,
             "reply_seq": reply_seq,

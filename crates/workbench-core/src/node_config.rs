@@ -102,6 +102,18 @@ pub struct AnixDefaultsView {
     pub compact_threshold: Option<f64>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_inflight_max_resume_attempts() -> u32 {
+    crate::inflight::DEFAULT_INFLIGHT_MAX_RESUME_ATTEMPTS
+}
+
+fn default_inflight_stale_secs() -> u64 {
+    crate::inflight::DEFAULT_INFLIGHT_STALE_SECS
+}
+
 /// Layer 3 interactive preferences view (`~/.config/anix-agent/config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPrefsView {
@@ -109,6 +121,14 @@ pub struct AgentPrefsView {
     pub bang_mode: BangMode,
     pub expand_details: bool,
     pub auto_resume_last: bool,
+    #[serde(default = "default_true")]
+    pub auto_resume_sessions: bool,
+    #[serde(default = "default_true")]
+    pub auto_resume_bots: bool,
+    #[serde(default = "default_inflight_max_resume_attempts")]
+    pub inflight_max_resume_attempts: u32,
+    #[serde(default = "default_inflight_stale_secs")]
+    pub inflight_stale_secs: u64,
     pub replay_turns: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
@@ -126,6 +146,10 @@ impl From<&AgentConfig> for AgentPrefsView {
             bang_mode: c.bang_mode,
             expand_details: c.expand_details,
             auto_resume_last: c.auto_resume_last,
+            auto_resume_sessions: c.auto_resume_sessions,
+            auto_resume_bots: c.auto_resume_bots,
+            inflight_max_resume_attempts: c.inflight_max_resume_attempts,
+            inflight_stale_secs: c.inflight_stale_secs,
             replay_turns: c.replay_turns,
             max_turns: c.max_turns,
             always_allowed_commands: c.always_allowed_commands.clone(),
@@ -233,6 +257,14 @@ pub struct AgentPrefsUpdateRequest {
     pub expand_details: Option<bool>,
     #[serde(default)]
     pub auto_resume_last: Option<bool>,
+    #[serde(default)]
+    pub auto_resume_sessions: Option<bool>,
+    #[serde(default)]
+    pub auto_resume_bots: Option<bool>,
+    #[serde(default)]
+    pub inflight_max_resume_attempts: Option<u32>,
+    #[serde(default)]
+    pub inflight_stale_secs: Option<u64>,
     #[serde(default)]
     pub replay_turns: Option<usize>,
     /// `Some(Some(n))` sets `max_turns = n`; `Some(None)` clears override to defer to Layer 1.

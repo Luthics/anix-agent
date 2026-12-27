@@ -151,6 +151,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         remote_children: Vec::new(),
         visual_ui_spec_version: 0,
         injected_contexts: std::collections::BTreeMap::new(),
+        auto_resume: None,
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
         approval_policy: ApprovalPolicy::Auto,
@@ -1480,5 +1481,162 @@ fn bot_mention_extra_refs_attach_cleanly_without_exposing_in_display() {
         ))
     );
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn inflight_checkpoint_writes_on_busy_clears_on_interrupt_and_stamps_on_shutdown() {
+    use workbench_core::inflight::{
+        InflightResumeCarry, InflightShutdownReason, load_inflight_turn,
+    };
+    use workbench_proto::{PromptDelivery, PromptOrigin};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anix-engine-inflight-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fake_anix = tmp.join("fake-anix.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &fake_anix,
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 30\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_anix).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_anix, perms).unwrap();
+    }
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Auto),
+    })
+    .expect("start engine");
+    let created = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            ..Default::default()
+        })
+        .expect("create session");
+    let sid = created.session_id;
+    let session_dir = engine
+        .session_meta_on_disk_or_open(&sid)
+        .expect("session meta")
+        .0;
+
+    // 1. Submitting a prompt atomically writes `inflight.json` and surfaces in `drain_status()`.
+    let out1 = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Run long benchmark sweep".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: Some("turn_live_001".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("submit turn 1");
+    assert_eq!(out1.message_id, "turn_live_001");
+
+    let saved = load_inflight_turn(&session_dir).expect("inflight.json written");
+    assert_eq!(saved.turn_id, "turn_live_001");
+    assert_eq!(saved.session_id, sid);
+    assert_eq!(saved.resume_attempts, 0);
+    assert!(!saved.interrupted_by_user);
+    assert_eq!(saved.prompt_summary, "Run long benchmark sweep");
+
+    // 2. Drain mode toggle + busy session reporting.
+    assert!(!engine.is_draining());
+    let st_on = engine.set_draining(true);
+    assert!(st_on.draining);
+    assert!(st_on.drain_since_unix.is_some());
+    assert_eq!(st_on.busy_count, 1);
+    assert_eq!(st_on.busy_sessions[0].session_id, sid);
+    assert_eq!(
+        st_on.busy_sessions[0].turn_id.as_deref(),
+        Some("turn_live_001")
+    );
+    let st_off = engine.set_draining(false);
+    assert!(!st_off.draining);
+    assert!(st_off.drain_since_unix.is_none());
+
+    // 3. Per-session `auto_resume` opt-out persists cleanly.
+    assert_eq!(
+        engine.set_session_auto_resume(&sid, Some(false)).unwrap(),
+        Some(false)
+    );
+    assert_eq!(engine.session_inflight_info(&sid).1, Some(false));
+    assert_eq!(engine.set_session_auto_resume(&sid, None).unwrap(), None);
+
+    // 4. Guardrail #3: User `Interrupt` immediately clears `inflight.json` so restart never resumes.
+    engine
+        .execute_command(ClientCommand::Interrupt {
+            session_id: sid.clone(),
+            worker_id: Some("main".into()),
+        })
+        .expect("interrupt");
+    assert!(
+        load_inflight_turn(&session_dir).is_none(),
+        "user interrupt must clear inflight.json"
+    );
+
+    // 5. Carried-over resume preserves original `turn_id` + `resume_attempts`, and `Engine::shutdown()`
+    //    stamps `DaemonRestart` & `interrupted_at_unix` BEFORE tearing down workers.
+    let carry = InflightResumeCarry {
+        turn_id: "turn_orig_999".into(),
+        resume_attempts: 1,
+        prompt_summary: "Original benchmark task".into(),
+        started_at_unix: 1_700_000_000,
+        started_at: "2026-12-28T00:00:00Z".into(),
+        bot_id: None,
+    };
+    engine
+        .submit_prompt_with_resume_carry(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Previous turn interrupted; verify and continue.".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: Some("resume_msg_ignored".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Workflow {
+                run_id: "system:inflight_resume".into(),
+                step: "turn_orig_999:1".into(),
+            },
+            Some(carry),
+        )
+        .expect("submit resumed turn");
+
+    engine.shutdown();
+
+    let after_shutdown = load_inflight_turn(&session_dir)
+        .expect("Engine::shutdown() must preserve & stamp busy inflight.json");
+    assert_eq!(after_shutdown.turn_id, "turn_orig_999");
+    assert_eq!(after_shutdown.resume_attempts, 1);
+    assert_eq!(after_shutdown.prompt_summary, "Original benchmark task");
+    assert_eq!(
+        after_shutdown.shutdown_reason,
+        Some(InflightShutdownReason::DaemonRestart)
+    );
+    assert!(after_shutdown.interrupted_at_unix.is_some());
+
+    if let Some(proj_root) = session_dir.parent() {
+        let _ = std::fs::remove_dir_all(proj_root);
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }

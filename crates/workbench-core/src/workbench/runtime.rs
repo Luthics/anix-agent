@@ -896,6 +896,9 @@ pub struct SessionRuntime {
     /// True when the active/next turn was submitted by a human (`PromptOrigin::Human`),
     /// allowing even delegated/automated sessions to raise an unread indicator for that reply.
     pub last_prompt_was_human: bool,
+    /// In-memory mirror of `<session_dir>/inflight.json` for zero-syscall hot-path tracking,
+    /// shutdown stamping, and live `--drain` inspection.
+    pub active_inflight: Option<crate::inflight::InflightTurnRecord>,
     meta_dirty: bool,
     last_activity_touch: Option<Instant>,
     last_activity_persist: Option<Instant>,
@@ -960,6 +963,7 @@ impl SessionRuntime {
             seeded_acp_context: None,
             last_accessed_at: Instant::now(),
             last_prompt_was_human: false,
+            active_inflight: None,
             meta_dirty: false,
             last_activity_touch: None,
             last_activity_persist: None,
@@ -2747,6 +2751,7 @@ mod tests {
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
+            auto_resume: None,
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),

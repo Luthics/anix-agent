@@ -188,6 +188,10 @@ pub struct BotBindingSpec {
     /// Fold this bot's underlying session into the Automated & External sidebar section by default.
     #[serde(default = "default_true")]
     pub muted_in_sidebar: bool,
+    /// Optional per-bot override for automatic restart-resume when a turn is interrupted
+    /// (`None` inherits global `AgentConfig::auto_resume_bots`, default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
 }
 
 impl Default for BotBindingSpec {
@@ -203,6 +207,7 @@ impl Default for BotBindingSpec {
             session_mode: BotSessionMode::Persistent,
             idle_sleep_secs: default_idle_sleep_secs(),
             muted_in_sidebar: true,
+            auto_resume: None,
         }
     }
 }
@@ -369,6 +374,7 @@ pub enum BotEventKind {
     Hive,
     External,
     RequestReply,
+    CrashResume,
 }
 
 impl BotEventKind {
@@ -383,6 +389,7 @@ impl BotEventKind {
             Self::Hive => "hive",
             Self::External => "external",
             Self::RequestReply => "request_reply",
+            Self::CrashResume => "crash_resume",
         }
     }
 }
@@ -1094,6 +1101,41 @@ impl BotStore {
                     .count()
             })
             .unwrap_or(0)
+    }
+
+    /// Check whether an envelope with `event_id` is currently waiting in `inbox/new/` (or `inbox/cur/`).
+    pub fn has_pending_event_id(&self, bot_id: &str, event_id: &str) -> bool {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return false;
+        };
+        let target = event_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let inbox = self.inbox_dir(&clean);
+        for sub in ["new", "cur"] {
+            let Ok(entries) = fs::read_dir(inbox.join(sub)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some(fname) = path.file_name().and_then(|s| s.to_str())
+                    && fname.contains(target)
+                {
+                    return true;
+                }
+                if let Ok(raw) = fs::read_to_string(&path)
+                    && let Ok(env) = serde_json::from_str::<BotEnvelope>(&raw)
+                    && env.id == target
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Re-queue any envelopes left in `inbox/cur/` after an unclean daemon crash.
@@ -1822,10 +1864,10 @@ fn format_store_payload_summary(payload: &serde_json::Value) -> Option<String> {
 
 /// Format a Maildir [`BotEnvelope`] into a clear model-bound wakeup prompt with trust framing.
 pub fn format_bot_event_prompt(env: &BotEnvelope) -> String {
-    let header = if env.kind == BotEventKind::RequestReply {
-        "[Bot Request Response]"
-    } else {
-        "[Bot Wakeup Event]"
+    let header = match env.kind {
+        BotEventKind::RequestReply => "[Bot Request Response]",
+        BotEventKind::CrashResume => "[Bot Crash/Restart Recovery]",
+        _ => "[Bot Wakeup Event]",
     };
     let mut out = format!(
         "{header}\n- event_id: {}\n- kind: {}\n- trust: {}\n- source: {}\n",

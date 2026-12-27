@@ -10,7 +10,7 @@ mod sleep_guard;
 pub use anix_acp::mux::MuxServerProcessInfo;
 pub use attach::{HostSocket, serve};
 pub use engine::{
-    EngineConfig, EngineRuntimeInventory, EngineSessionRuntimeInfo, EngineWorkerRuntimeInfo,
-    IdempotentMessageBegin, PromptSubmission, PromptSubmitOutcome, SessionDeliveryProbe,
-    StoredMedia, WorkbenchEngine,
+    BusySessionInfo, DrainStatus, EngineConfig, EngineRuntimeInventory, EngineSessionRuntimeInfo,
+    EngineWorkerRuntimeInfo, IdempotentMessageBegin, PromptSubmission, PromptSubmitOutcome,
+    SessionDeliveryProbe, StoredMedia, WorkbenchEngine,
 };

@@ -8,6 +8,9 @@ use workbench_core::bots::{
     ANIX_BOT_RUNTIME_CTX_ID, ANIX_BOT_RUNTIME_CTX_VERSION, BotExportScope, BotStore,
     build_bot_identity_context, build_bot_runtime_contract_prompt, build_bot_state_context,
 };
+use workbench_core::inflight::{
+    InflightResumeCarry, InflightTurnRecord, save_inflight_turn,
+};
 use workbench_core::peer_store::PeerStore;
 use workbench_core::plugins::{
     InstalledPlugin, build_plugins_catalog_context, discover_plugins, resolve_contained_plugin_path,
@@ -69,7 +72,24 @@ impl WorkbenchEngine {
         submission: PromptSubmission,
         origin: PromptOrigin,
     ) -> Result<PromptSubmitOutcome, String> {
-        self.submit_prompt_tracked_with_refs(submission, origin, Vec::new(), true)
+        self.submit_prompt_tracked_with_refs_and_carry(submission, origin, Vec::new(), true, None)
+    }
+
+    /// Submit a prompt carrying over the logical `turn_id` and `resume_attempts` from an
+    /// interrupted turn checkpoint so the crash-loop circuit breaker counts accurately.
+    pub fn submit_prompt_with_resume_carry(
+        &self,
+        submission: PromptSubmission,
+        origin: PromptOrigin,
+        resume_carry: Option<InflightResumeCarry>,
+    ) -> Result<PromptSubmitOutcome, String> {
+        self.submit_prompt_tracked_with_refs_and_carry(
+            submission,
+            origin,
+            Vec::new(),
+            true,
+            resume_carry,
+        )
     }
 
     /// Submit a prompt with optional pre-resolved `<anix-ref>` attachments (e.g. remote Hive
@@ -81,6 +101,23 @@ impl WorkbenchEngine {
         origin: PromptOrigin,
         extra_context_refs: Vec<(String, String)>,
         allow_private_bot_refs: bool,
+    ) -> Result<PromptSubmitOutcome, String> {
+        self.submit_prompt_tracked_with_refs_and_carry(
+            submission,
+            origin,
+            extra_context_refs,
+            allow_private_bot_refs,
+            None,
+        )
+    }
+
+    fn submit_prompt_tracked_with_refs_and_carry(
+        &self,
+        submission: PromptSubmission,
+        origin: PromptOrigin,
+        extra_context_refs: Vec<(String, String)>,
+        allow_private_bot_refs: bool,
+        resume_carry: Option<InflightResumeCarry>,
     ) -> Result<PromptSubmitOutcome, String> {
         let PromptSubmission {
             session_id,
@@ -538,6 +575,9 @@ impl WorkbenchEngine {
                         explicit_message_id.as_deref(),
                     )
                     .map_err(|e| e.to_string())?;
+                let origin_source = inflight_source_label(&origin);
+                let origin_bot_id = inflight_bot_id(&origin, sess.meta.workflow_run_id.as_deref());
+                let inflight_display = display.clone();
                 if defer_into_queue {
                     st.queued_prompts
                         .push(workbench_core::workbench::QueuedPrompt {
@@ -568,6 +608,22 @@ impl WorkbenchEngine {
                         session_id: canonical_id.clone(),
                         patches: send_patches,
                     });
+                }
+                // Atomically checkpoint the active turn on disk whenever a turn starts (or when
+                // no checkpoint exists yet), preserving carried-over `turn_id` / `resume_attempts`.
+                if sess.persisted && (!defer_into_queue || sess.active_inflight.is_none()) {
+                    let rec = InflightTurnRecord::start(
+                        msg_id.clone(),
+                        canonical_id.clone(),
+                        origin_bot_id,
+                        wid.clone(),
+                        &inflight_display,
+                        origin_source,
+                        workbench_proto::now_unix_secs(),
+                        resume_carry,
+                    );
+                    let _ = save_inflight_turn(&sess.session_dir, &rec);
+                    sess.active_inflight = Some(rec);
                 }
                 outcome = PromptSubmitOutcome {
                     message_id: msg_id,
@@ -610,6 +666,35 @@ const MAX_INJECTED_CTX_BYTES: usize = 24 * 1024;
 const MAX_AUTO_CONTEXT_BYTES: usize = 4 * 1024;
 const MAX_TOTAL_AUTO_CONTEXT_BYTES: usize = 12 * 1024;
 const MAX_REF_JSON_BYTES: usize = 8 * 1024;
+
+fn inflight_source_label(origin: &PromptOrigin) -> String {
+    match origin {
+        PromptOrigin::Human => "human".to_owned(),
+        PromptOrigin::Agent { .. } => "agent".to_owned(),
+        PromptOrigin::Subagent { .. } => "subagent".to_owned(),
+        PromptOrigin::Workflow { run_id, .. } => {
+            if run_id.starts_with("bot:") {
+                run_id.clone()
+            } else {
+                format!("workflow:{run_id}")
+            }
+        }
+    }
+}
+
+fn inflight_bot_id(origin: &PromptOrigin, meta_wf_run_id: Option<&str>) -> Option<String> {
+    if let PromptOrigin::Workflow { run_id, .. } = origin
+        && let Some(id) = run_id.strip_prefix("bot:")
+        && !id.trim().is_empty()
+    {
+        return Some(id.trim().to_owned());
+    }
+    meta_wf_run_id
+        .and_then(|r| r.strip_prefix("bot:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
 
 fn read_bounded_context_file_with_limit(path: &Path, max_bytes: usize) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;

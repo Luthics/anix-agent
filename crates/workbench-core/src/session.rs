@@ -173,6 +173,10 @@ pub struct SessionMeta {
     /// covering `core:anix-platform`, `core:visual-ui`, `plugin:<id>`, and `skill:<name>`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub injected_contexts: std::collections::BTreeMap<String, String>,
+    /// Optional per-session override for restart auto-resume when interrupted mid-turn
+    /// (`None` inherits global `AgentConfig::auto_resume_sessions`; `Some(false)` opts out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -900,6 +904,7 @@ impl SessionStore {
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
+            auto_resume: None,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -2299,6 +2304,7 @@ mod tests {
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
+            auto_resume: None,
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

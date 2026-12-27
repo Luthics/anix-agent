@@ -199,7 +199,16 @@ pub enum DaemonAction {
     /// Gracefully stop the running host daemon (pauses OS service if installed to prevent respawn).
     Stop,
     /// Cleanly restart (or upgrade) the running host daemon.
-    Restart,
+    Restart {
+        /// Enter drain mode before restarting: pause new Bot wakeups, wait for currently busy
+        /// sessions to finish up to `--drain-timeout`, force-stop if still busy on timeout, and
+        /// let `inflight` auto-resume recover any interrupted turns after restart.
+        #[arg(long)]
+        drain: bool,
+        /// Maximum seconds to wait for busy sessions to finish when `--drain` is set.
+        #[arg(long = "drain-timeout", default_value_t = 120, value_name = "SECS")]
+        drain_timeout: u64,
+    },
     /// Register `anix-agent daemon` as a user-level OS login service (launchd / systemd --user / Task Scheduler; no sudo).
     Install,
     /// Stop and remove the user-level OS login service.
@@ -964,7 +973,10 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         Some(DaemonAction::Status) => return run_daemon_status(&path),
         Some(DaemonAction::Start) => return run_daemon_start(&path, args.cwd.as_deref()),
         Some(DaemonAction::Stop) => return run_daemon_stop(&path),
-        Some(DaemonAction::Restart) => return run_daemon_restart(&path, args.cwd.as_deref()),
+        Some(DaemonAction::Restart {
+            drain,
+            drain_timeout,
+        }) => return run_daemon_restart(&path, args.cwd.as_deref(), drain, drain_timeout),
         Some(DaemonAction::Install) => return run_daemon_install(&path, args.cwd.as_deref()),
         Some(DaemonAction::Uninstall) => return run_daemon_uninstall(&path),
         None => {}
@@ -1312,6 +1324,16 @@ fn run_daemon_status(path: &Path) -> ExitCode {
         if web_ready && let Some(hive_line) = probe_daemon_hive_summary(&web_sock) {
             println!("  hive:    {hive_line}");
         }
+        if web_ready
+            && let Some(drain_st) = query_daemon_drain(&web_sock)
+            && (drain_st.draining || drain_st.busy_count > 0)
+        {
+            println!(
+                "  drain:   {} ({} busy session(s))",
+                if drain_st.draining { "draining" } else { "active" },
+                drain_st.busy_count
+            );
+        }
         ExitCode::SUCCESS
     } else {
         println!("◈ anix-agent daemon: stopped ({})", path.display());
@@ -1362,7 +1384,128 @@ fn request_graceful_daemon_shutdown(web_sock: &Path) -> bool {
     )
 }
 
+fn query_daemon_drain(web_sock: &Path) -> Option<workbench_host::DrainStatus> {
+    let (200, body) = workbench_proto::local_http_ipc_json(
+        web_sock,
+        "GET",
+        "/api/daemon/drain",
+        None,
+        Duration::from_secs(2),
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    serde_json::from_str(&body).ok()
+}
+
+/// Request daemon drain mode and wait up to `timeout_secs` for all currently busy sessions
+/// to finish naturally. Returns `true` if timed out with remaining busy sessions (caller should
+/// force-stop cleanly if needed and let `inflight` auto-resume take over after restart).
+fn drain_running_daemon(web_sock: &Path, timeout_secs: u64) -> bool {
+    let initial = match workbench_proto::local_http_ipc_json(
+        web_sock,
+        "POST",
+        "/api/daemon/drain",
+        Some("{\"draining\":true}"),
+        Duration::from_secs(3),
+    ) {
+        Ok((200, body)) => match serde_json::from_str::<workbench_host::DrainStatus>(&body) {
+            Ok(st) => st,
+            Err(err) => {
+                eprintln!("warning: unexpected /api/daemon/drain payload ({err}); continuing restart");
+                return false;
+            }
+        },
+        Ok((404, _)) => {
+            eprintln!(
+                "warning: running daemon does not support `/api/daemon/drain` yet; proceeding with standard restart"
+            );
+            return false;
+        }
+        Ok((code, body)) => {
+            eprintln!("warning: /api/daemon/drain returned HTTP {code}: {body}; proceeding");
+            return false;
+        }
+        Err(err) => {
+            eprintln!("warning: cannot reach /api/daemon/drain ({err}); proceeding");
+            return false;
+        }
+    };
+
+    if initial.busy_count == 0 {
+        println!("◈ drain complete: 0 busy session(s); restarting now...");
+        return false;
+    }
+
+    println!(
+        "◈ draining daemon (timeout={}s): waiting for {} busy session(s) to finish...",
+        timeout_secs, initial.busy_count
+    );
+    print_busy_sessions(&initial.busy_sessions);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_busy_count = initial.busy_count;
+    let mut last_status = initial;
+
+    while std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(500));
+        let Some(st) = query_daemon_drain(web_sock) else {
+            // Daemon already exited or socket closed.
+            return false;
+        };
+        if st.busy_count == 0 {
+            println!("◈ drain complete: all busy sessions finished cleanly; restarting now...");
+            return false;
+        }
+        if st.busy_count != last_busy_count {
+            println!(
+                "◈ draining: {} busy session(s) remaining...",
+                st.busy_count
+            );
+            print_busy_sessions(&st.busy_sessions);
+            last_busy_count = st.busy_count;
+        }
+        last_status = st;
+    }
+
+    eprintln!(
+        "⚠ drain timed out after {}s with {} session(s) still busy; forcing restart (inflight auto-resume will recover them):",
+        timeout_secs, last_status.busy_count
+    );
+    print_busy_sessions(&last_status.busy_sessions);
+    true
+}
+
+fn print_busy_sessions(sessions: &[workbench_host::BusySessionInfo]) {
+    for s in sessions {
+        let tag = s
+            .bot_id
+            .as_deref()
+            .map(|b| format!("bot:{b}"))
+            .or_else(|| s.acp_profile.as_deref().map(|p| format!("acp:{p}")))
+            .unwrap_or_else(|| "session".to_owned());
+        let summary = s
+            .prompt_summary
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| format!(" · {p}"))
+            .unwrap_or_default();
+        println!(
+            "  - {} [{} · {}s] {}{}",
+            s.session_id, tag, s.busy_secs, s.title, summary
+        );
+    }
+}
+
 fn stop_process_by_socket(path: &Path) -> Result<Option<u32>, String> {
+    stop_process_by_socket_with_force(path, false)
+}
+
+fn stop_process_by_socket_with_force(
+    path: &Path,
+    force_kill_after_grace: bool,
+) -> Result<Option<u32>, String> {
     let pid = probe_host_hello(path)
         .map(|(pid, _, _)| pid)
         .or_else(|| HostClient::try_connect(path).and_then(|_| read_lock_pid(path)));
@@ -1380,12 +1523,29 @@ fn stop_process_by_socket(path: &Path) -> Result<Option<u32>, String> {
         }
     }
     signal_pid(pid, StopSignal::Terminate);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let term_wait = if force_kill_after_grace { 3 } else { 5 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(term_wait);
     while std::time::Instant::now() < deadline {
         if HostClient::try_connect(path).is_none() {
             return Ok(Some(pid));
         }
         thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if force_kill_after_grace {
+        eprintln!("⚠ daemon pid={pid} did not exit after SIGTERM; sending SIGKILL...");
+        signal_pid(pid, StopSignal::Kill);
+        let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < kill_deadline {
+            if HostClient::try_connect(path).is_none() {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&web_sock);
+                return Ok(Some(pid));
+            }
+            thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&web_sock);
+        return Ok(Some(pid));
     }
     Err(format!("timed out waiting for pid={pid} to exit"))
 }
@@ -1434,7 +1594,19 @@ fn run_daemon_stop(path: &Path) -> ExitCode {
     }
 }
 
-fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
+fn run_daemon_restart(
+    path: &Path,
+    explicit_cwd: Option<&Path>,
+    drain: bool,
+    drain_timeout: u64,
+) -> ExitCode {
+    let web_sock = HostClient::web_socket_path(path);
+    let drain_timed_out = if drain && probe_host_hello(path).is_some() {
+        drain_running_daemon(&web_sock, drain_timeout)
+    } else {
+        false
+    };
+
     let info = service::service_info();
     if info.installed {
         let effective_cwd = service::resolve_effective_daemon_cwd(path, explicit_cwd);
@@ -1472,7 +1644,7 @@ fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
         } else {
             // If an older manually spawned daemon was holding the lock, stop it first.
             let _ = service::stop_os_service_if_installed();
-            let _ = stop_process_by_socket(path);
+            let _ = stop_process_by_socket_with_force(path, drain_timed_out);
             let start_res = if needs_refresh {
                 service::install_os_service(path, effective_cwd.as_deref()).map(|info| info.backend)
             } else {
@@ -1500,7 +1672,7 @@ fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
         }
     }
 
-    if let Err(err) = stop_process_by_socket(path) {
+    if let Err(err) = stop_process_by_socket_with_force(path, drain_timed_out) {
         eprintln!("anix-agent daemon restart: {err}");
         return ExitCode::FAILURE;
     }
@@ -1720,6 +1892,39 @@ mod web_auth_tests {
                 assert_eq!(a.cwd, Some(PathBuf::from("/tmp/ws")));
                 assert_eq!(b.cwd, Some(PathBuf::from("/tmp/ws")));
             }
+            _ => panic!("expected daemon"),
+        }
+
+        // `daemon restart --drain [--drain-timeout <secs>]` parses with default 120s timeout.
+        let r_plain = TestCli::try_parse_from(["anix-agent", "daemon", "restart"])
+            .expect("daemon restart parses");
+        match r_plain.cmd {
+            TestCmd::Daemon(d) => assert!(matches!(
+                d.action,
+                Some(DaemonAction::Restart {
+                    drain: false,
+                    drain_timeout: 120
+                })
+            )),
+            _ => panic!("expected daemon"),
+        }
+        let r_drain = TestCli::try_parse_from([
+            "anix-agent",
+            "daemon",
+            "restart",
+            "--drain",
+            "--drain-timeout",
+            "45",
+        ])
+        .expect("daemon restart --drain parses");
+        match r_drain.cmd {
+            TestCmd::Daemon(d) => assert!(matches!(
+                d.action,
+                Some(DaemonAction::Restart {
+                    drain: true,
+                    drain_timeout: 45
+                })
+            )),
             _ => panic!("expected daemon"),
         }
     }

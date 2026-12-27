@@ -65,7 +65,7 @@ pub(super) fn push_bot_notification(state: &AppState, payload: NotifyPayload) ->
     }
 }
 
-fn broadcast_bot_sse(state: &AppState, event: &str, payload: serde_json::Value) {
+pub(super) fn broadcast_bot_sse(state: &AppState, event: &str, payload: serde_json::Value) {
     if let Some(ref hs) = state.hive
         && let Ok(ev) = serde_json::to_string(&serde_json::json!({
             "event": event,
@@ -323,6 +323,49 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
         }
     }
 
+    // Brief startup settle buffer before firing restart auto-resume wakes (guardrail #1),
+    // aborting immediately if shutdown or drain is requested.
+    let recovery_policy = state.engine.inflight_recovery_policy();
+    if recovery_policy.startup_delay_secs > 0 {
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(recovery_policy.startup_delay_secs);
+        while tokio::time::Instant::now() < deadline {
+            if shutdown.load(Ordering::Acquire) || state.engine.is_draining() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    if !shutdown.load(Ordering::Acquire) && !state.engine.is_draining() {
+        let state_rec = state.clone();
+        let store_rec = store.clone();
+        let policy_rec = recovery_policy.clone();
+        if let Ok(report) = tokio::task::spawn_blocking(move || {
+            super::recovery::recover_inflight_turns_once(
+                &state_rec,
+                &store_rec,
+                &policy_rec,
+                now_unix_secs(),
+            )
+        })
+        .await
+            && report.total_actions() > 0
+        {
+            eprintln!(
+                "◈ inflight restart recovery: bots={} sessions={} circuit_broken={} stale={} user_cancelled={} disabled={}",
+                report.resumed_bots,
+                report.resumed_sessions,
+                report.circuit_broken,
+                report.stale_expired,
+                report.skipped_user_cancelled,
+                report.skipped_disabled,
+            );
+            for err in &report.errors {
+                eprintln!("  warn: inflight recovery error: {err}");
+            }
+        }
+    }
+
     let notify = bot_supervisor_notify();
     while !shutdown.load(Ordering::Acquire) {
         tokio::select! {
@@ -333,6 +376,7 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
             break;
         }
 
+        let draining = state.engine.is_draining();
         let now = now_unix_secs();
         let bots = store.list();
         for mut bot in bots {
@@ -372,7 +416,10 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                 let _ = store.enqueue_event(&env);
             }
 
-            if bot.enabled && store.pending_inbox_count(&bot.id) > 0 {
+            // While draining (`daemon restart --drain`), pause claiming new wakeups from
+            // `inbox/new/` so currently busy sessions can finish cleanly and queued events stay
+            // safely persisted on disk until the new daemon starts.
+            if !draining && bot.enabled && store.pending_inbox_count(&bot.id) > 0 {
                 let busy = bot
                     .session_id
                     .as_deref()
@@ -388,6 +435,8 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                                 let mut bot_clone = bot.clone();
                                 let prompt_text = format_bot_event_prompt(&env);
                                 let step_id = env.id.clone();
+                                let resume_carry =
+                                    super::recovery::extract_resume_carry_from_envelope(&env);
                                 let wake_res = tokio::task::spawn_blocking(move || {
                                     let sid = ensure_or_create_bot_session(
                                         &state_clone,
@@ -401,7 +450,7 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                                         run_id: format!("bot:{}", bot_clone.id),
                                         step: step_id.clone(),
                                     };
-                                    eng.submit_prompt(
+                                    eng.submit_prompt_with_resume_carry(
                                         PromptSubmission {
                                             session_id: sid,
                                             worker_id: None,
@@ -413,6 +462,7 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                                             visual_ui: Some(false),
                                         },
                                         origin,
+                                        resume_carry,
                                     )?;
                                     Ok::<BotSpec, String>(bot_clone)
                                 })
@@ -504,6 +554,8 @@ pub(super) struct BotBindingPatch {
     idle_sleep_secs: Option<u64>,
     #[serde(default)]
     muted_in_sidebar: Option<bool>,
+    #[serde(default)]
+    auto_resume: Option<bool>,
 }
 
 fn apply_binding_patch(binding: &mut BotBindingSpec, patch: BotBindingPatch) -> Result<(), String> {
@@ -552,6 +604,9 @@ fn apply_binding_patch(binding: &mut BotBindingSpec, patch: BotBindingPatch) -> 
     }
     if let Some(muted) = patch.muted_in_sidebar {
         binding.muted_in_sidebar = muted;
+    }
+    if let Some(ar) = patch.auto_resume {
+        binding.auto_resume = Some(ar);
     }
     Ok(())
 }

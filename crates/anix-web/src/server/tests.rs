@@ -1023,4 +1023,315 @@ mod light_node_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn inflight_recovery_end_to_end_covers_bot_regular_sessions_and_all_three_guardrails() {
+        use workbench_core::bots::{BotEventKind, BotMessageKind, BotSpec, BotStore};
+        use workbench_core::inflight::{
+            InflightRecoveryPolicy, InflightShutdownReason, InflightTurnRecord, load_inflight_turn,
+            save_inflight_turn,
+        };
+        use workbench_host::{EngineConfig, WorkbenchEngine};
+        use workbench_proto::{ApprovalPolicy, CreateSessionRequest};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-web-recovery-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_anix = tmp.join("fake-anix.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_anix,
+                "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 30\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&fake_anix).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_anix, perms).unwrap();
+        }
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+
+        let bot_store = BotStore::open(tmp.join("bots"));
+        let now_unix = 1_700_000_100i64;
+        let policy = InflightRecoveryPolicy {
+            auto_resume_sessions: true,
+            auto_resume_bots: true,
+            max_resume_attempts: 2,
+            stale_after_secs: 1800,
+            startup_delay_secs: 0,
+        };
+
+        let make_persisted_session = |title: &str| -> (String, std::path::PathBuf) {
+            let created = engine
+                .create_session(CreateSessionRequest {
+                    cwd: Some(tmp.display().to_string()),
+                    title: Some(title.to_owned()),
+                    ..Default::default()
+                })
+                .expect("create session");
+            let sid = created.session_id;
+            let (dir, meta) = engine
+                .session_meta_on_disk_or_open(&sid)
+                .expect("session meta");
+            let _ = workbench_core::session::ensure_dir_0700(&dir);
+            let _ = workbench_core::session::save_session_meta(&dir, &meta);
+            (sid, dir)
+        };
+
+        // Case 1: Bot session fresh restart -> enqueues CrashResume envelope & bumps attempts to 1.
+        let (bot_ok_sid, bot_ok_dir) = make_persisted_session("[bot] Ops");
+        let mut bot_ok = BotSpec::new("ops", "Ops Bot").unwrap();
+        bot_ok.session_id = Some(bot_ok_sid.clone());
+        bot_store.save(&bot_ok).unwrap();
+        let rec_bot_ok = InflightTurnRecord {
+            version: 1,
+            turn_id: "turn_bot_ok".into(),
+            session_id: bot_ok_sid.clone(),
+            bot_id: Some("ops".into()),
+            worker_id: "main".into(),
+            started_at_unix: now_unix - 25,
+            started_at: "2026-12-28T00:00:00Z".into(),
+            interrupted_at_unix: Some(now_unix - 5),
+            prompt_summary: "Finish cluster roll-out".into(),
+            source: "bot:ops".into(),
+            resume_attempts: 0,
+            interrupted_by_user: false,
+            shutdown_reason: Some(InflightShutdownReason::DaemonRestart),
+            pending_resume_event_id: None,
+            recovery_exhausted: false,
+        };
+        save_inflight_turn(&bot_ok_dir, &rec_bot_ok).unwrap();
+
+        // Case 2: Bot session exceeding max_resume_attempts (Guardrail #1 circuit breaker).
+        let (bot_cb_sid, bot_cb_dir) = make_persisted_session("[bot] LoopBot");
+        let mut bot_cb = BotSpec::new("loopbot", "Loop Bot").unwrap();
+        bot_cb.session_id = Some(bot_cb_sid.clone());
+        bot_store.save(&bot_cb).unwrap();
+        let rec_cb = InflightTurnRecord {
+            turn_id: "turn_cb".into(),
+            session_id: bot_cb_sid.clone(),
+            bot_id: Some("loopbot".into()),
+            resume_attempts: 2,
+            ..rec_bot_ok.clone()
+        };
+        save_inflight_turn(&bot_cb_dir, &rec_cb).unwrap();
+
+        // Case 3: Bot session stale (> 30m, Guardrail #2).
+        let (bot_stale_sid, bot_stale_dir) = make_persisted_session("[bot] StaleBot");
+        let mut bot_stale = BotSpec::new("stalebot", "Stale Bot").unwrap();
+        bot_stale.session_id = Some(bot_stale_sid.clone());
+        bot_store.save(&bot_stale).unwrap();
+        let rec_stale = InflightTurnRecord {
+            turn_id: "turn_stale".into(),
+            session_id: bot_stale_sid.clone(),
+            bot_id: Some("stalebot".into()),
+            started_at_unix: now_unix - 3600,
+            interrupted_at_unix: Some(now_unix - 2400), // 40m > 30m
+            ..rec_bot_ok.clone()
+        };
+        save_inflight_turn(&bot_stale_dir, &rec_stale).unwrap();
+
+        // Case 4: User-cancelled session (Guardrail #3).
+        let (user_cancel_sid, user_cancel_dir) = make_persisted_session("User Cancelled");
+        let rec_cancel = InflightTurnRecord {
+            turn_id: "turn_cancel".into(),
+            session_id: user_cancel_sid.clone(),
+            bot_id: None,
+            interrupted_by_user: true,
+            ..rec_bot_ok.clone()
+        };
+        save_inflight_turn(&user_cancel_dir, &rec_cancel).unwrap();
+
+        // Case 5: Regular session with per-session opt-out (`auto_resume = Some(false)`).
+        let (opt_out_sid, opt_out_dir) = make_persisted_session("Opt Out Session");
+        engine
+            .set_session_auto_resume(&opt_out_sid, Some(false))
+            .unwrap();
+        let rec_opt_out = InflightTurnRecord {
+            turn_id: "turn_optout".into(),
+            session_id: opt_out_sid.clone(),
+            bot_id: None,
+            ..rec_bot_ok.clone()
+        };
+        save_inflight_turn(&opt_out_dir, &rec_opt_out).unwrap();
+
+        // Case 6: Regular session eligible for auto-resume (default `auto_resume_sessions = true`).
+        let (reg_sid, reg_dir) = make_persisted_session("Axen Bench");
+        let rec_reg = InflightTurnRecord {
+            turn_id: "turn_reg_01".into(),
+            session_id: reg_sid.clone(),
+            bot_id: None,
+            ..rec_bot_ok.clone()
+        };
+        save_inflight_turn(&reg_dir, &rec_reg).unwrap();
+
+        let project_sessions_root = bot_ok_dir
+            .parent()
+            .expect("project session parent")
+            .to_path_buf();
+
+        let report = super::recovery::recover_inflight_turns_in_root(
+            &state,
+            &bot_store,
+            &project_sessions_root,
+            &policy,
+            now_unix,
+        );
+        assert_eq!(report.resumed_bots, 1, "report={report:?}");
+        assert_eq!(report.resumed_sessions, 1, "report={report:?}");
+        assert_eq!(report.circuit_broken, 1, "report={report:?}");
+        assert_eq!(report.stale_expired, 1, "report={report:?}");
+        assert_eq!(report.skipped_user_cancelled, 1, "report={report:?}");
+        assert_eq!(report.skipped_disabled, 1, "report={report:?}");
+        assert!(report.errors.is_empty(), "errors={:?}", report.errors);
+
+        // Verify Case 1 Bot received CrashResume envelope with carry-over metadata & concise prompt.
+        let updated_bot_inflight = load_inflight_turn(&bot_ok_dir).expect("updated inflight");
+        assert_eq!(updated_bot_inflight.resume_attempts, 1);
+        assert!(updated_bot_inflight.pending_resume_event_id.is_some());
+        // Second recovery pass while envelope is still in `inbox/new/` must NOT double-increment!
+        let report2 = super::recovery::recover_inflight_turns_in_root(
+            &state,
+            &bot_store,
+            &project_sessions_root,
+            &policy,
+            now_unix + 2,
+        );
+        assert_eq!(report2.skipped_already_queued, 1);
+        assert_eq!(report2.resumed_bots, 0);
+
+        let (_cur, env) = bot_store.claim_next_event("ops").expect("CrashResume queued");
+        assert_eq!(env.kind, BotEventKind::CrashResume);
+        let carry = super::recovery::extract_resume_carry_from_envelope(&env).expect("carry");
+        assert_eq!(carry.turn_id, "turn_bot_ok");
+        assert_eq!(carry.resume_attempts, 1);
+        assert!(env.prompt.len() < 320);
+
+        // Verify Case 2 Circuit Breaker cleared checkpoint and emitted `interrupt` BotMessage.
+        assert!(load_inflight_turn(&bot_cb_dir).is_none());
+        let cb_msgs = bot_store.list_messages("loopbot", 10);
+        assert_eq!(cb_msgs.len(), 1);
+        assert_eq!(cb_msgs[0].kind, BotMessageKind::Proactive);
+        assert_eq!(cb_msgs[0].level.as_deref(), Some("interrupt"));
+
+        // Verify Case 3 Stale TTL cleared checkpoint and emitted `ambient` confirmation BotMessage.
+        assert!(load_inflight_turn(&bot_stale_dir).is_none());
+        let stale_msgs = bot_store.list_messages("stalebot", 10);
+        assert_eq!(stale_msgs.len(), 1);
+        assert_eq!(stale_msgs[0].level.as_deref(), Some("ambient"));
+        assert_eq!(bot_store.pending_inbox_count("stalebot"), 0);
+
+        // Verify Case 4 & 5 cleared checkpoints cleanly.
+        assert!(load_inflight_turn(&user_cancel_dir).is_none());
+        assert!(load_inflight_turn(&opt_out_dir).is_none());
+
+        // Verify Case 6 Regular session preserved original `turn_id` and incremented `resume_attempts=1`.
+        let reg_inflight = load_inflight_turn(&reg_dir).expect("regular session active inflight");
+        assert_eq!(reg_inflight.turn_id, "turn_reg_01");
+        assert_eq!(reg_inflight.resume_attempts, 1);
+
+        // Verify HTTP endpoints `/api/daemon/drain`, `/api/daemon/inflight`, `/api/sessions/{id}/auto-resume`.
+        let app = build_router(state);
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/daemon/drain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(v1["draining"], true);
+        assert!(v1["busy_count"].as_u64().unwrap_or(0) >= 1);
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/daemon/drain")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"draining":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(v2["draining"], false);
+
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/sessions/{reg_sid}/auto-resume"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"auto_resume":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let b3 = axum::body::to_bytes(r3.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v3: serde_json::Value = serde_json::from_slice(&b3).unwrap();
+        assert_eq!(v3["auto_resume"], false);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&project_sessions_root);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

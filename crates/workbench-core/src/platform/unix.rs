@@ -142,6 +142,7 @@ pub fn enable_builtin_hook(hook_bin: &Path, hook_path: &Path) -> Result<(), Stri
 pub enum StopSignal {
     Interrupt,
     Terminate,
+    Kill,
 }
 
 pub use workbench_proto::os_proc::pid_is_alive;
@@ -153,6 +154,7 @@ pub fn signal_pid(pid: u32, sig: StopSignal) {
     let raw_sig = match sig {
         StopSignal::Interrupt => libc::SIGINT,
         StopSignal::Terminate => libc::SIGTERM,
+        StopSignal::Kill => libc::SIGKILL,
     };
     // SAFETY: Standard POSIX signal delivery to a known child PID.
     unsafe {

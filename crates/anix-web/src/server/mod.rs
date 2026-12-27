@@ -307,6 +307,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/host", get(api_host))
         .route("/api/acp/install", post(api_install_acp_profile))
         .route("/api/internal/shutdown", post(api_internal_shutdown))
+        .route(
+            "/api/daemon/drain",
+            get(api_daemon_drain_status).post(api_daemon_drain_set),
+        )
+        .route("/api/daemon/inflight", get(api_daemon_inflight))
         .route("/api/hive/status", get(api_hive_status))
         .route("/api/hive/find", get(api_hive_find))
         .route("/api/hive/mesh", get(api_hive_mesh))
@@ -482,6 +487,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/wait", post(api_session_wait))
         .route("/api/sessions/{id}/approve", post(api_session_approve))
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
+        .route(
+            "/api/sessions/{id}/auto-resume",
+            put(api_set_session_auto_resume),
+        )
         .route("/api/sessions/{id}/tasks", get(api_session_tasks))
         .route(
             "/api/sessions/{id}/tasks/cancel",
@@ -710,6 +719,7 @@ mod locales;
 mod node_proxy;
 mod plugin_service;
 mod plugins;
+mod recovery;
 mod remote_transport;
 mod session_delegate;
 mod session_stream;
@@ -742,6 +752,7 @@ use node_proxy::*;
 use plugin_service::*;
 pub use plugin_service::{PluginServiceManager, run_plugin_service_reaper_loop};
 use plugins::*;
+use recovery::*;
 use remote_transport::*;
 use session_delegate::*;
 use session_stream::*;

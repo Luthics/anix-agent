@@ -594,6 +594,7 @@ mod tests {
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
+            auto_resume: None,
         };
         if let Some(p) = acp_profile {
             meta.provider = Some(format!("acp:{p}"));

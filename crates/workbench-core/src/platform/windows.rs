@@ -224,6 +224,7 @@ pub fn enable_builtin_hook(hook_bin: &Path, hook_path: &Path) -> Result<(), Stri
 pub enum StopSignal {
     Interrupt,
     Terminate,
+    Kill,
 }
 
 pub use workbench_proto::os_proc::{ChildTreeGuard, pid_is_alive};
