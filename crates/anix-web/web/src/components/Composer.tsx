@@ -21,6 +21,8 @@ import {
   Puzzle,
   RefreshCw,
   Shield,
+  SlidersHorizontal,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -89,6 +91,10 @@ interface ComposerProps {
   onOpenHiveView: () => void;
   onOpenNewModal: () => void;
   compactMetrics?: boolean;
+  /** Mobile compact single-row composer with bottom sheet for secondary options (desktop stays untouched). */
+  isMobile?: boolean;
+  visualUi?: boolean;
+  onToggleVisualUi?: () => void;
   sendKeyMode?: SendKeyMode;
   /** Default delivery mode when sending while the worker is busy (`queue` for regular chat, `steer` for Bot chat). */
   defaultBusyDelivery?: PromptDelivery;
@@ -198,6 +204,9 @@ export function Composer({
   onOpenHiveView,
   onOpenNewModal,
   compactMetrics = false,
+  isMobile = false,
+  visualUi = false,
+  onToggleVisualUi,
   sendKeyMode = 'mod_enter',
   defaultBusyDelivery = 'queue',
   hideBusyDeliverySwitch = false,
@@ -239,6 +248,7 @@ export function Composer({
   const [customDir, setCustomDir] = useState('');
   const [modelSearch, setModelSearch] = useState('');
   const [ctxBreakdown, setCtxBreakdown] = useState<ContextBreakdownDto | null>(null);
+  const [mobileOptionsOpen, setMobileOptionsOpen] = useState(false);
 
   // Floating `/` slash & `@` mention/file palette state
   const [paletteDismissed, setPaletteDismissed] = useState(false);
@@ -517,7 +527,21 @@ export function Composer({
     setPlanExpanded(false);
     setBusyQueueIds({});
     setModelSearch('');
+    setMobileOptionsOpen(false);
   }, [sessionId, activeNodeId]);
+
+  useEffect(() => {
+    if (!isMobile) setMobileOptionsOpen(false);
+  }, [isMobile]);
+
+  useEffect(() => {
+    if (!mobileOptionsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileOptionsOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileOptionsOpen]);
 
   // Populate DSH bottom dock (Activity / Usage / ContextMeter) on session open and turn/telemetry
   // milestones — intentionally NOT on every timeline item/tool delta — with debouncing after initial load.
@@ -555,20 +579,21 @@ export function Composer({
   }, [openMenu, openQueueMenuId]);
 
   useEffect(() => {
-    if ((openMenu === 'context' || openMenu === 'usage') && sessionId) {
+    if ((openMenu === 'context' || openMenu === 'usage' || mobileOptionsOpen) && sessionId) {
       fetchContext(sessionId)
         .then((res) => setCtxBreakdown(res))
         .catch(() => {});
     }
-  }, [openMenu, sessionId]);
+  }, [openMenu, mobileOptionsOpen, sessionId]);
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    const floor = variant === 'hero' ? 52 : 36;
-    el.style.height = `${Math.min(280, Math.max(floor, el.scrollHeight))}px`;
-  }, [text, variant]);
+    const floor = isMobile ? 32 : variant === 'hero' ? 52 : 36;
+    const cap = isMobile ? 120 : 280;
+    el.style.height = `${Math.min(cap, Math.max(floor, el.scrollHeight))}px`;
+  }, [text, variant, isMobile]);
 
   const isAcp = snapshot?.capabilities.kind.type === 'acp';
   const acpProfile =
@@ -1147,13 +1172,308 @@ export function Composer({
   const localGw = gateways.find((g) => g.is_local);
   const activeDeviceLabel = activeNodeId ? activeNodeId : t('common.this_computer');
 
+  const modeSpec = snapshot?.capabilities.mode;
+  const isAgySession =
+    snapshot?.capabilities.kind.type === 'acp' &&
+    snapshot.capabilities.kind.profile.toLowerCase() === 'agy';
+  const rawBackendModes = modeSpec?.options ?? [];
+  const backendModes =
+    rawBackendModes.length > 0
+      ? rawBackendModes
+      : isAgySession
+        ? [
+            {
+              id: 'default',
+              label: 'Default',
+              description: 'Ask before edits and commands, per your permission settings.',
+            },
+            {
+              id: 'accept-edits',
+              label: 'Accept edits',
+              description: 'Approve file edits in the workspace without asking.',
+            },
+            {
+              id: 'auto',
+              label: 'Auto',
+              description: 'Approve edits and safe commands; ask before irreversible actions.',
+            },
+            {
+              id: 'bypassPermissions',
+              label: 'Turbo',
+              description:
+                'Auto-approve all tools without review or sandbox (--dangerously-skip-permissions).',
+            },
+            {
+              id: 'plan',
+              label: 'Plan',
+              description: 'Plan carefully before executing a task.',
+            },
+          ]
+        : [];
+  const activeModeId = modeSpec?.current ?? snapshot?.acp_mode ?? null;
+  const activeModeOpt =
+    (activeModeId ? backendModes.find((m) => m.id === activeModeId) : null) ?? null;
+  const formatModeLabel = (label: string) =>
+    /^Turbo\s*\([^)]*\)$/i.test(label.trim()) ? 'Turbo' : label;
+  const policyTriggerLabel = snapshot
+    ? activeModeOpt
+      ? formatModeLabel(activeModeOpt.label)
+      : POLICY_LABELS[snapshot.policy]
+    : null;
+  const policyTriggerTitle = activeModeOpt?.description
+    ? `${formatModeLabel(activeModeOpt.label)}: ${activeModeOpt.description}`
+    : 'Permission mode';
+
+  const selectModelEntry = (m: string) => {
+    const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
+    const rememberedEffort = host?.model_efforts?.[canonicalKey];
+    const targetEffort =
+      rememberedEffort || (currentEffort === 'default' ? undefined : currentEffort);
+    onSetModel(m, targetEffort);
+    setOpenMenu(null);
+    setModelSearch('');
+  };
+  const isModelActive = (m: string, hasOpt: boolean) => {
+    if (m === currentModelRaw) return true;
+    if (currentProvider && m === `${currentProvider}/${currentModelRaw}`) return true;
+    if (!currentProvider && !hasOpt && shortModelLabel('', m) === currentModelRaw) {
+      return true;
+    }
+    return false;
+  };
+
+  const textareaElement = (
+    <textarea
+      ref={textareaRef}
+      className="anix-composer-textarea"
+      rows={1}
+      value={text}
+      placeholder={
+        isBootingAcp
+          ? `Initializing ${acpProfile} ACP bridge — type to queue your first prompt…`
+          : isBusy
+            ? supportsNativeSteer
+              ? defaultBusyDelivery === 'steer'
+                ? t('composer.busy_steer_placeholder')
+                : sendKeyMode === 'enter'
+                  ? 'Type to queue next message… (Enter queues · ⌥M sends now)'
+                  : 'Type to queue next message… (⌘/Ctrl+Enter queues · ⌥M sends now)'
+              : 'Type to queue next message for after this turn…'
+            : isMobile
+              ? t('composer.placeholder_mobile')
+              : t('composer.placeholder')
+      }
+      onChange={(e) => {
+        historyIdxRef.current = -1;
+        updateComposerText(e.target.value);
+        setCursor(e.target.selectionStart ?? e.target.value.length);
+        setPaletteDismissed(false);
+      }}
+      onBlur={() => {
+        if (draftDirtyRef.current || draftDebounceRef.current !== null) {
+          flushDraftFor(lastDraftMetaRef.current, textRef.current);
+        }
+      }}
+      onSelect={(e) => {
+        const el = e.currentTarget;
+        setCursor(el.selectionStart ?? el.value.length);
+      }}
+      onPaste={(e) => {
+        const directFiles = Array.from(e.clipboardData.files || []).filter((f) =>
+          f.type.startsWith('image/'),
+        );
+        const itemFiles =
+          directFiles.length > 0
+            ? directFiles
+            : Array.from(e.clipboardData.items || [])
+                .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+                .map((it) => it.getAsFile())
+                .filter((f): f is File => f !== null);
+        if (itemFiles.length > 0) {
+          e.preventDefault();
+          void handleFiles(itemFiles);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+
+        if (paletteMode && paletteCandidates.length > 0) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setPaletteIndex((i) => (i + 1) % paletteCandidates.length);
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setPaletteIndex((i) => (i - 1 + paletteCandidates.length) % paletteCandidates.length);
+            return;
+          }
+          if (e.key === 'Tab') {
+            e.preventDefault();
+            const cand = paletteCandidates[paletteIndex];
+            if (cand) applyCandidate(cand, false);
+            return;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            setPaletteDismissed(true);
+            return;
+          }
+          if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            const cand = paletteCandidates[paletteIndex];
+            if (cand) {
+              applyCandidate(cand, true);
+              return;
+            }
+          }
+        }
+
+        // Recall prior human prompts with Up/Down when input is empty or actively browsing history.
+        if (
+          e.key === 'ArrowUp' &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          promptHistory.length > 0
+        ) {
+          const el = e.currentTarget;
+          const atFirstLine =
+            el.selectionStart === el.selectionEnd &&
+            !el.value.slice(0, el.selectionStart).includes('\n');
+          if (atFirstLine && (el.value.length === 0 || historyIdxRef.current >= 0)) {
+            e.preventDefault();
+            if (historyIdxRef.current === -1) {
+              historyStashRef.current = textRef.current;
+              historyIdxRef.current = promptHistory.length - 1;
+            } else if (historyIdxRef.current > 0) {
+              historyIdxRef.current -= 1;
+            }
+            const recalled = promptHistory[historyIdxRef.current] ?? '';
+            updateComposerText(recalled);
+            setCursor(recalled.length);
+            setPaletteDismissed(true);
+            requestAnimationFrame(() => {
+              const box = textareaRef.current;
+              if (box) box.setSelectionRange(recalled.length, recalled.length);
+            });
+            return;
+          }
+        }
+
+        if (
+          e.key === 'ArrowDown' &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          historyIdxRef.current >= 0
+        ) {
+          const el = e.currentTarget;
+          const atLastLine =
+            el.selectionStart === el.selectionEnd &&
+            !el.value.slice(el.selectionEnd).includes('\n');
+          if (atLastLine) {
+            e.preventDefault();
+            let nextVal: string;
+            if (historyIdxRef.current < promptHistory.length - 1) {
+              historyIdxRef.current += 1;
+              nextVal = promptHistory[historyIdxRef.current] ?? '';
+            } else {
+              historyIdxRef.current = -1;
+              nextVal = historyStashRef.current;
+            }
+            updateComposerText(nextVal);
+            setCursor(nextVal.length);
+            setPaletteDismissed(true);
+            requestAnimationFrame(() => {
+              const box = textareaRef.current;
+              if (box) box.setSelectionRange(nextVal.length, nextVal.length);
+            });
+            return;
+          }
+        }
+
+        if (
+          e.key === 'Enter' &&
+          (e.ctrlKey || e.metaKey || (sendKeyMode === 'enter' && !e.shiftKey && !e.altKey))
+        ) {
+          e.preventDefault();
+          void handleSend();
+        }
+      }}
+    />
+  );
+
+  const sendActionButtons = (
+    <>
+      {isBusy && !isBootingAcp && (
+        <button
+          type="button"
+          className="anix-circle-stop"
+          onClick={handleInterrupt}
+          title={
+            queuedItems.length > 0
+              ? t('composer.stop_and_return_queue')
+              : t('composer.stop_generation')
+          }
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="3" y="3" width="10" height="10" rx="2.5" fill="currentColor" />
+          </svg>
+        </button>
+      )}
+
+      <button
+        type="button"
+        className="anix-circle-send"
+        disabled={!canSend}
+        onClick={() => void handleSend()}
+        title={
+          sending
+            ? 'Sending message…'
+            : binding && !snapshot
+              ? t('composer.connecting_session')
+              : isBusy
+                ? supportsNativeSteer
+                  ? defaultBusyDelivery === 'steer'
+                    ? t('composer.busy_steer_send_tip')
+                    : sendKeyMode === 'enter'
+                      ? 'Queue next message (Enter · ⌥M to send immediately)'
+                      : 'Queue next message (Ctrl/⌘+Enter · ⌥M to send immediately)'
+                  : sendKeyMode === 'enter'
+                    ? 'Queue next message for after this turn (Enter)'
+                    : 'Queue next message for after this turn (Ctrl/⌘+Enter)'
+                : sendKeyMode === 'enter'
+                  ? 'Send message (Enter · Shift+Enter for newline)'
+                  : 'Send message (Ctrl/⌘+Enter)'
+        }
+      >
+        {sending ? (
+          <Loader2 size={15} className="anix-spin" />
+        ) : (
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+            <path
+              d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z"
+              fill="currentColor"
+            />
+          </svg>
+        )}
+      </button>
+    </>
+  );
+
+  const showTrayContainer = !isMobile || showPlanDrawer || hasQueuedMessages;
+
   return (
     <div
       ref={rootRef}
-      className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}`}
+      className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}${isMobile ? ' is-mobile-compact' : ''}`}
       data-binding={binding && !snapshot ? 'true' : undefined}
     >
-      {/* Unified tucked top shelf: optional Plan Drawer + Queue Drawer + Device/Folder bar */}
+      {/* Unified tucked top shelf: optional Plan Drawer + Queue Drawer + Desktop Device/Folder bar */}
+      {showTrayContainer && (
       <div
         className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}${showPlanDrawer ? ' has-plan' : ''}`}
       >
@@ -1363,6 +1683,7 @@ export function Composer({
           </div>
         )}
 
+        {!isMobile && (
         <div className="anix-composer-tray-bar">
         {/* Device selector */}
         <div className="anix-popover-anchor">
@@ -1615,10 +1936,48 @@ export function Composer({
           )}
         </div>
         </div>
+        )}
       </div>
+      )}
+
+      {isMobile && (
+        <div className="anix-mobile-composer-meta">
+          <button
+            type="button"
+            data-testid="mobile-composer-options-btn"
+            className="anix-mobile-composer-pill"
+            aria-expanded={mobileOptionsOpen}
+            onClick={() => {
+              setModelSearch('');
+              setMobileOptionsOpen(true);
+            }}
+            title={t('composer.mobile_options_btn')}
+          >
+            {isBootingAcp ? (
+              <Loader2 size={11} className="anix-spin" />
+            ) : (
+              <SlidersHorizontal size={11} />
+            )}
+            <span className="anix-mobile-composer-pill-model">{currentModelDisplay}</span>
+            {policyTriggerLabel && (
+              <>
+                <span className="anix-mobile-composer-pill-sep">·</span>
+                <span>{policyTriggerLabel}</span>
+              </>
+            )}
+            {ctxPct !== null && (
+              <>
+                <span className="anix-mobile-composer-pill-sep">·</span>
+                <span>{ctxPct}%</span>
+              </>
+            )}
+            <ChevronDown size={11} style={{ opacity: 0.65, flexShrink: 0 }} />
+          </button>
+        </div>
+      )}
 
       <div
-        className="anix-composer-card"
+        className={`anix-composer-card${isMobile ? ' is-mobile-compact' : ''}`}
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes('Files')) e.preventDefault();
         }}
@@ -1725,184 +2084,43 @@ export function Composer({
           </div>
         )}
 
-        <textarea
-          ref={textareaRef}
-          className="anix-composer-textarea"
-          rows={1}
-          value={text}
-          placeholder={
-            isBootingAcp
-              ? `Initializing ${acpProfile} ACP bridge — type to queue your first prompt…`
-              : isBusy
-                ? supportsNativeSteer
-                  ? defaultBusyDelivery === 'steer'
-                    ? t('composer.busy_steer_placeholder')
-                    : sendKeyMode === 'enter'
-                      ? 'Type to queue next message… (Enter queues · ⌥M sends now)'
-                      : 'Type to queue next message… (⌘/Ctrl+Enter queues · ⌥M sends now)'
-                  : 'Type to queue next message for after this turn…'
-                : 'Ask anything, type / for commands or @ for files…'
-          }
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
           onChange={(e) => {
-            historyIdxRef.current = -1;
-            updateComposerText(e.target.value);
-            setCursor(e.target.selectionStart ?? e.target.value.length);
-            setPaletteDismissed(false);
-          }}
-          onBlur={() => {
-            if (draftDirtyRef.current || draftDebounceRef.current !== null) {
-              flushDraftFor(lastDraftMetaRef.current, textRef.current);
-            }
-          }}
-          onSelect={(e) => {
-            const el = e.currentTarget;
-            setCursor(el.selectionStart ?? el.value.length);
-          }}
-          onPaste={(e) => {
-            const directFiles = Array.from(e.clipboardData.files || []).filter((f) =>
-              f.type.startsWith('image/'),
-            );
-            const itemFiles =
-              directFiles.length > 0
-                ? directFiles
-                : Array.from(e.clipboardData.items || [])
-                    .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
-                    .map((it) => it.getAsFile())
-                    .filter((f): f is File => f !== null);
-            if (itemFiles.length > 0) {
-              e.preventDefault();
-              void handleFiles(itemFiles);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-
-            if (paletteMode && paletteCandidates.length > 0) {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setPaletteIndex((i) => (i + 1) % paletteCandidates.length);
-                return;
-              }
-              if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setPaletteIndex(
-                  (i) => (i - 1 + paletteCandidates.length) % paletteCandidates.length,
-                );
-                return;
-              }
-              if (e.key === 'Tab') {
-                e.preventDefault();
-                const cand = paletteCandidates[paletteIndex];
-                if (cand) applyCandidate(cand, false);
-                return;
-              }
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                setPaletteDismissed(true);
-                return;
-              }
-              if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-                e.preventDefault();
-                const cand = paletteCandidates[paletteIndex];
-                if (cand) {
-                  applyCandidate(cand, true);
-                  return;
-                }
-              }
-            }
-
-            // Recall prior human prompts with Up/Down when input is empty or actively browsing history.
-            if (
-              e.key === 'ArrowUp' &&
-              !e.shiftKey &&
-              !e.ctrlKey &&
-              !e.metaKey &&
-              !e.altKey &&
-              promptHistory.length > 0
-            ) {
-              const el = e.currentTarget;
-              const atFirstLine =
-                el.selectionStart === el.selectionEnd &&
-                !el.value.slice(0, el.selectionStart).includes('\n');
-              if (atFirstLine && (el.value.length === 0 || historyIdxRef.current >= 0)) {
-                e.preventDefault();
-                if (historyIdxRef.current === -1) {
-                  historyStashRef.current = textRef.current;
-                  historyIdxRef.current = promptHistory.length - 1;
-                } else if (historyIdxRef.current > 0) {
-                  historyIdxRef.current -= 1;
-                }
-                const recalled = promptHistory[historyIdxRef.current] ?? '';
-                updateComposerText(recalled);
-                setCursor(recalled.length);
-                setPaletteDismissed(true);
-                requestAnimationFrame(() => {
-                  const box = textareaRef.current;
-                  if (box) box.setSelectionRange(recalled.length, recalled.length);
-                });
-                return;
-              }
-            }
-
-            if (
-              e.key === 'ArrowDown' &&
-              !e.shiftKey &&
-              !e.ctrlKey &&
-              !e.metaKey &&
-              !e.altKey &&
-              historyIdxRef.current >= 0
-            ) {
-              const el = e.currentTarget;
-              const atLastLine =
-                el.selectionStart === el.selectionEnd &&
-                !el.value.slice(el.selectionEnd).includes('\n');
-              if (atLastLine) {
-                e.preventDefault();
-                let nextVal: string;
-                if (historyIdxRef.current < promptHistory.length - 1) {
-                  historyIdxRef.current += 1;
-                  nextVal = promptHistory[historyIdxRef.current] ?? '';
-                } else {
-                  historyIdxRef.current = -1;
-                  nextVal = historyStashRef.current;
-                }
-                updateComposerText(nextVal);
-                setCursor(nextVal.length);
-                setPaletteDismissed(true);
-                requestAnimationFrame(() => {
-                  const box = textareaRef.current;
-                  if (box) box.setSelectionRange(nextVal.length, nextVal.length);
-                });
-                return;
-              }
-            }
-
-            if (
-              e.key === 'Enter' &&
-              (e.ctrlKey ||
-                e.metaKey ||
-                (sendKeyMode === 'enter' && !e.shiftKey && !e.altKey))
-            ) {
-              e.preventDefault();
-              void handleSend();
-            }
+            if (e.target.files) void handleFiles(e.target.files);
+            e.target.value = '';
           }}
         />
+
+        {isMobile ? (
+          <div className="anix-mobile-composer-row">
+            <button
+              type="button"
+              className="anix-circle-add"
+              title={t('composer.attach_image_tip')}
+              disabled={uploading || binding}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {uploading ? (
+                <Loader2 size={15} className="anix-spin" />
+              ) : (
+                <Plus size={16} strokeWidth={2} />
+              )}
+            </button>
+            <div className="anix-mobile-composer-input-wrap">{textareaElement}</div>
+            <div className="anix-mobile-composer-actions">{sendActionButtons}</div>
+          </div>
+        ) : (
+        <>
+        {textareaElement}
 
         {/* DSH InputBar toolbar: left (+ attach + Permission policy), right (Effort + Model + Send/Stop) */}
         <div className="anix-composer-toolbar">
           <div className="anix-toolbar-left">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              hidden
-              onChange={(e) => {
-                if (e.target.files) void handleFiles(e.target.files);
-                e.target.value = '';
-              }}
-            />
             <button
               type="button"
               className="anix-circle-add"
@@ -1917,69 +2135,17 @@ export function Composer({
               )}
             </button>
 
-            {snapshot && (() => {
-              const modeSpec = snapshot.capabilities.mode;
-              const isAgySession =
-                snapshot.capabilities.kind.type === 'acp' &&
-                snapshot.capabilities.kind.profile.toLowerCase() === 'agy';
-              const rawBackendModes = modeSpec?.options ?? [];
-              const backendModes =
-                rawBackendModes.length > 0
-                  ? rawBackendModes
-                  : isAgySession
-                    ? [
-                        {
-                          id: 'default',
-                          label: 'Default',
-                          description:
-                            'Ask before edits and commands, per your permission settings.',
-                        },
-                        {
-                          id: 'accept-edits',
-                          label: 'Accept edits',
-                          description: 'Approve file edits in the workspace without asking.',
-                        },
-                        {
-                          id: 'auto',
-                          label: 'Auto',
-                          description:
-                            'Approve edits and safe commands; ask before irreversible actions.',
-                        },
-                        {
-                          id: 'bypassPermissions',
-                          label: 'Turbo',
-                          description:
-                            'Auto-approve all tools without review or sandbox (--dangerously-skip-permissions).',
-                        },
-                        {
-                          id: 'plan',
-                          label: 'Plan',
-                          description: 'Plan carefully before executing a task.',
-                        },
-                      ]
-                    : [];
-              const activeModeId = modeSpec?.current ?? snapshot.acp_mode ?? null;
-              const activeModeOpt =
-                (activeModeId ? backendModes.find((m) => m.id === activeModeId) : null) ?? null;
-              const formatModeLabel = (label: string) =>
-                /^Turbo\s*\([^)]*\)$/i.test(label.trim()) ? 'Turbo' : label;
-              const triggerLabel = activeModeOpt
-                ? formatModeLabel(activeModeOpt.label)
-                : POLICY_LABELS[snapshot.policy];
-              const triggerTitle = activeModeOpt?.description
-                ? `${formatModeLabel(activeModeOpt.label)}: ${activeModeOpt.description}`
-                : 'Permission mode';
-              return (
+            {snapshot && (
                 <div className="anix-popover-anchor">
                   <button
                     type="button"
                     className="anix-ghost-trigger"
                     aria-expanded={openMenu === 'policy'}
                     onClick={() => setOpenMenu((v) => (v === 'policy' ? null : 'policy'))}
-                    title={triggerTitle}
+                    title={policyTriggerTitle}
                   >
                     <Shield size={13} style={{ flexShrink: 0 }} />
-                    <span className="anix-ghost-trigger-label">{triggerLabel}</span>
+                    <span className="anix-ghost-trigger-label">{policyTriggerLabel}</span>
                     <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--anix-alias-label-caption)' }} />
                   </button>
                   {openMenu === 'policy' && (
@@ -2067,8 +2233,7 @@ export function Composer({
                     </div>
                   )}
                 </div>
-              );
-            })()}
+            )}
           </div>
 
           <div className="anix-toolbar-right">
@@ -2149,24 +2314,6 @@ export function Composer({
                 const exactMatch =
                   typedQuery.length > 0 &&
                   selectableModels.some((m) => m.toLowerCase() === typedQuery.toLowerCase());
-                const selectModelEntry = (m: string) => {
-                  const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
-                  const rememberedEffort = host?.model_efforts?.[canonicalKey];
-                  const targetEffort =
-                    rememberedEffort ||
-                    (currentEffort === 'default' ? undefined : currentEffort);
-                  onSetModel(m, targetEffort);
-                  setOpenMenu(null);
-                  setModelSearch('');
-                };
-                const isModelActive = (m: string, hasOpt: boolean) => {
-                  if (m === currentModelRaw) return true;
-                  if (currentProvider && m === `${currentProvider}/${currentModelRaw}`) return true;
-                  if (!currentProvider && !hasOpt && shortModelLabel('', m) === currentModelRaw) {
-                    return true;
-                  }
-                  return false;
-                };
                 return (
                   <div className="anix-menu-surface">
                     <div
@@ -2358,65 +2505,283 @@ export function Composer({
               })()}
             </div>
 
-            {isBusy && !isBootingAcp && (
-              <button
-                type="button"
-                className="anix-circle-stop"
-                onClick={handleInterrupt}
-                title={
-                  queuedItems.length > 0
-                    ? t('composer.stop_and_return_queue')
-                    : t('composer.stop_generation')
-                }
-              >
-                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                  <rect x="3" y="3" width="10" height="10" rx="2.5" fill="currentColor" />
-                </svg>
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="anix-circle-send"
-              disabled={!canSend}
-              onClick={() => void handleSend()}
-              title={
-                sending
-                  ? 'Sending message…'
-                  : binding && !snapshot
-                    ? t('composer.connecting_session')
-                    : isBusy
-                    ? supportsNativeSteer
-                      ? defaultBusyDelivery === 'steer'
-                        ? t('composer.busy_steer_send_tip')
-                        : sendKeyMode === 'enter'
-                          ? 'Queue next message (Enter · ⌥M to send immediately)'
-                          : 'Queue next message (Ctrl/⌘+Enter · ⌥M to send immediately)'
-                      : sendKeyMode === 'enter'
-                        ? 'Queue next message for after this turn (Enter)'
-                        : 'Queue next message for after this turn (Ctrl/⌘+Enter)'
-                    : sendKeyMode === 'enter'
-                      ? 'Send message (Enter · Shift+Enter for newline)'
-                      : 'Send message (Ctrl/⌘+Enter)'
-              }
-            >
-              {sending ? (
-                <Loader2 size={15} className="anix-spin" />
-              ) : (
-                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-                  <path
-                    d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z"
-                    fill="currentColor"
-                  />
-                </svg>
-              )}
-            </button>
+            {sendActionButtons}
           </div>
         </div>
+        </>
+        )}
       </div>
 
-      {/* Bottom Dock: ActivityPill · UsagePill · ContextMeter (condensed in compact metrics mode) */}
-      {variant === 'docked' &&
+      {/* Mobile Bottom Sheet for Model / Reasoning Effort / Permission Mode / Visual UI / Context */}
+      {isMobile && mobileOptionsOpen && (
+        <>
+          <div
+            className="anix-mobile-backdrop anix-mobile-composer-backdrop"
+            onClick={() => setMobileOptionsOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            className="anix-mobile-composer-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('composer.mobile_options_title')}
+            data-testid="mobile-composer-options-sheet"
+          >
+            <div
+              className="anix-sheet-handle-row"
+              onClick={() => setMobileOptionsOpen(false)}
+              aria-hidden="true"
+            >
+              <span className="anix-sheet-handle" />
+            </div>
+            <div className="anix-mobile-sheet-hdr">
+              <span className="anix-mobile-sheet-title">{t('composer.mobile_options_title')}</span>
+              <button
+                type="button"
+                className="anix-icon-btn"
+                onClick={() => setMobileOptionsOpen(false)}
+                aria-label={t('common.close')}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="anix-mobile-sheet-body">
+              {/* 1. Model */}
+              {snapshot && (
+                <div className="anix-mobile-sheet-section">
+                  <div className="anix-mobile-sheet-section-hdr">
+                    <span>{t('composer.mobile_model_section')}</span>
+                    {!isAcp && onRefreshModels && (
+                      <button
+                        type="button"
+                        className="anix-btn subtle sm"
+                        disabled={refreshingModels}
+                        onClick={() => void onRefreshModels()}
+                      >
+                        <RefreshCw size={12} className={refreshingModels ? 'anix-spin' : undefined} />
+                        <span>
+                          {refreshingModels
+                            ? t('composer.fetching_models')
+                            : t('composer.fetch_models')}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    className="anix-search-input"
+                    style={{ paddingLeft: 10 }}
+                    placeholder={
+                      isAcp ? 'Search or enter model ID…' : 'Search or enter provider/model…'
+                    }
+                    value={modelSearch}
+                    onChange={(e) => setModelSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      const typed = modelSearch.trim();
+                      if (e.key === 'Enter' && typed) {
+                        e.preventDefault();
+                        selectModelEntry(filteredModels.length === 1 ? filteredModels[0] : typed);
+                        setMobileOptionsOpen(false);
+                      }
+                    }}
+                  />
+                  <div className="anix-mobile-sheet-model-list">
+                    {filteredModels.slice(0, 18).map((m) => {
+                      const opt = modelOptionById.get(m);
+                      const displayLabel = opt?.label ?? m;
+                      const active = isModelActive(m, Boolean(opt));
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          className={`anix-menu-item${active ? ' active' : ''}`}
+                          onClick={() => {
+                            selectModelEntry(m);
+                            setMobileOptionsOpen(false);
+                          }}
+                        >
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              fontFamily: 'var(--anix-font-family-code)',
+                              fontSize: 12.5,
+                            }}
+                          >
+                            {displayLabel}
+                          </span>
+                          {active && <Check size={14} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 2. Reasoning Effort */}
+              {snapshot && effortOptions.length > 0 && (
+                <div className="anix-mobile-sheet-section">
+                  <div className="anix-mobile-sheet-section-hdr">
+                    <span>{t('composer.mobile_effort_section')}</span>
+                  </div>
+                  <div className="anix-mobile-sheet-pills">
+                    {effortOptions.map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        className={`anix-mobile-opt-pill${lvl === currentEffort ? ' active' : ''}`}
+                        onClick={() => {
+                          const targetModel = currentModelRaw || selectableModels[0] || '';
+                          onSetModel(targetModel, lvl);
+                        }}
+                      >
+                        {lvl.toLowerCase() === 'persistent' ? `∞ ${lvl}` : lvl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 3. Permission / Mode */}
+              {snapshot && (
+                <div className="anix-mobile-sheet-section">
+                  <div className="anix-mobile-sheet-section-hdr">
+                    <span>{t('composer.mobile_mode_section')}</span>
+                  </div>
+                  <div className="anix-mobile-sheet-pills">
+                    {backendModes.length > 0
+                      ? backendModes.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`anix-mobile-opt-pill${activeModeId === opt.id ? ' active' : ''}`}
+                            onClick={() => onSetPolicy(snapshot.policy, opt.id)}
+                          >
+                            <Shield size={11.5} />
+                            <span>{formatModeLabel(opt.label)}</span>
+                          </button>
+                        ))
+                      : POLICIES.map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            className={`anix-mobile-opt-pill${snapshot.policy === p ? ' active' : ''}`}
+                            onClick={() => onSetPolicy(p)}
+                          >
+                            <Shield size={11.5} />
+                            <span>{POLICY_LABELS[p]}</span>
+                          </button>
+                        ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 4. Visual UI & Quick Actions */}
+              <div className="anix-mobile-sheet-section">
+                <div className="anix-mobile-sheet-section-hdr">
+                  <span>{t('composer.mobile_actions_section')}</span>
+                </div>
+                <div className="anix-mobile-sheet-actions">
+                  {onToggleVisualUi && (
+                    <button
+                      type="button"
+                      className={`anix-mobile-sheet-action-row${visualUi ? ' active' : ''}`}
+                      onClick={onToggleVisualUi}
+                    >
+                      <span className="anix-mobile-sheet-action-left">
+                        <Sparkles size={14} />
+                        <span>{t('composer.mobile_visual_ui')}</span>
+                      </span>
+                      <span className={`anix-mobile-switch${visualUi ? ' on' : ''}`} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="anix-mobile-sheet-action-row"
+                    disabled={uploading || binding}
+                    onClick={() => {
+                      setMobileOptionsOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                  >
+                    <span className="anix-mobile-sheet-action-left">
+                      <Plus size={14} />
+                      <span>{t('composer.mobile_attach_image')}</span>
+                    </span>
+                  </button>
+                  {snapshot?.capabilities.supports_compact && (
+                    <button
+                      type="button"
+                      className="anix-mobile-sheet-action-row"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setMobileOptionsOpen(false);
+                        onCompact();
+                      }}
+                    >
+                      <span className="anix-mobile-sheet-action-left">
+                        <Database size={14} />
+                        <span>{t('composer.mobile_compact')}</span>
+                      </span>
+                      {ctxPct !== null && (
+                        <span className="anix-mobile-hub-meta">{ctxPct}%</span>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="anix-mobile-sheet-action-row"
+                    onClick={() => {
+                      setMobileOptionsOpen(false);
+                      onOpenNewModal();
+                    }}
+                  >
+                    <span className="anix-mobile-sheet-action-left">
+                      <Terminal size={14} />
+                      <span>{t('composer.switch_engine_new')}</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 5. Device, Workspace & Stats Summary */}
+              <div className="anix-mobile-sheet-section">
+                <div className="anix-mobile-sheet-section-hdr">
+                  <span>{t('composer.mobile_device_section')}</span>
+                </div>
+                <div className="anix-mobile-sheet-meta-card">
+                  <div className="anix-ctx-row">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Laptop size={12.5} />
+                      {activeDeviceLabel}
+                    </span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <Folder size={12.5} />
+                      {folderName}
+                    </span>
+                  </div>
+                  {(totalTok > 0 || ctxPct !== null) && (
+                    <div className="anix-ctx-row" style={{ marginTop: 6 }}>
+                      <span>
+                        {totalTurns > 0 ? `${totalTurns} turns · ` : ''}
+                        {totalTok > 0 ? `${fmtTokens(totalTok)} tokens` : ''}
+                        {costDisplay ? ` · ${costDisplay}` : ''}
+                      </span>
+                      {ctxPct !== null && <span>{ctxPct}% ctx</span>}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Bottom Dock: ActivityPill · UsagePill · ContextMeter (desktop only — mobile moves into Options Sheet) */}
+      {!isMobile &&
+        variant === 'docked' &&
         (!compactMetrics || (ctxPct !== null && ctxPct >= 75)) && (
           <div className="anix-composer-dock">
             {/* 1. ActivityPill (Gauge + turns / tok/s) */}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  ArrowLeft,
   Bot,
   Check,
   CheckCircle2,
@@ -15,7 +16,6 @@ import {
   HelpCircle,
   KeyRound,
   Layers,
-  Menu,
   Pin,
   PinOff,
   Play,
@@ -64,6 +64,7 @@ import { resolveBotComposerMode, shouldShowMobileFullBotRoster } from '../lib/bo
 import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtBytes, fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import { formatMobileBackBadge } from '../lib/mobileNav';
 import { botNavId } from '../lib/sidebarNav';
 import type {
   AsyncQuestionDto,
@@ -80,6 +81,12 @@ import { Timeline } from './Timeline';
 
 interface BotsViewProps {
   isMobile: boolean;
+  /** On mobile, explicitly controls Tier-1 full-screen Bot list (`list`) vs Tier-2 live Bot chat (`detail`). */
+  mobileMode?: 'list' | 'detail';
+  /** Unread + pending requests count across all Bots OTHER than the currently open Bot (shown on `← N`). */
+  otherBotsUnreadCount?: number;
+  /** Mobile Tier-2 back button handler -> returns smoothly to Tier-1 Bot list. */
+  onMobileBackToList?: () => void;
   onOpenMobileMenu: () => void;
   gateways: GlobalMeshNode[];
   localGatewayId: string | null;
@@ -165,6 +172,9 @@ const DELAY_OPTIONS: Array<{
 
 export function BotsView({
   isMobile,
+  mobileMode = 'detail',
+  otherBotsUnreadCount = 0,
+  onMobileBackToList,
   onOpenMobileMenu,
   gateways,
   localGatewayId,
@@ -341,12 +351,13 @@ export function BotsView({
     [clusterBots, selectedBotId, effectiveNodeId],
   );
 
-  // Auto-select the first visible Bot when entering `/bots` with no active selection.
+  // Auto-select the first visible Bot on DESKTOP when entering `/bots` with no active selection.
+  // On mobile, Tier-1 shows the full-screen Bot list (WeChat/Lark style) so pressing `←` never loops!
   useEffect(() => {
-    if (!selectedBotId && visibleBots.length > 0) {
+    if (!isMobile && !selectedBotId && visibleBots.length > 0) {
       onSelectBot(visibleBots[0].item.bot.id, visibleBots[0].hostNodeId);
     }
-  }, [onSelectBot, selectedBotId, visibleBots]);
+  }, [isMobile, onSelectBot, selectedBotId, visibleBots]);
 
   const refreshList = useCallback(
     async (target: string | null | 'all' = effectiveNodeId) => {
@@ -980,19 +991,31 @@ export function BotsView({
     selectedEntry && !selectedEntry.isLocal
       ? selectedEntry.nodeId
       : effectiveNodeId;
-  // On mobile, never stack the Bot roster bar above the live chat or flash Roster -> Chat:
-  // - When a Bot is selected (or bots list is loading / about to auto-select Bot #1), stay in
-  //   the single 48px chat shell and open the roster as a bottom sheet on demand.
-  // - Only show the full-screen roster when there are genuinely 0 bots or the selected Bot failed.
-  const showMobileFullRoster = shouldShowMobileFullBotRoster({
-    isMobile,
-    hasMatchingDetail: Boolean(detail),
-    selectedBotId,
-    detailFailedForCurrent,
-    botsLoading,
-    visibleBotsCount: visibleBots.length,
-  });
+  // On mobile, Tier-1 (`mobileMode === 'list'`) shows the full-screen Bot list with bottom 4-Tab bar;
+  // Tier-2 (`mobileMode === 'detail'`) shows the immersive full-screen Bot chat with `←` back + quick-switch sheet.
+  const showMobileFullRoster =
+    isMobile &&
+    (mobileMode === 'list' ||
+      shouldShowMobileFullBotRoster({
+        isMobile,
+        hasMatchingDetail: Boolean(detail),
+        selectedBotId,
+        detailFailedForCurrent,
+        botsLoading,
+        visibleBotsCount: visibleBots.length,
+      }));
   const showMobileRosterSheet = isMobile && !showMobileFullRoster;
+  const mobileBackBadge = formatMobileBackBadge(otherBotsUnreadCount);
+  const handleMobileBack = () => {
+    setDrawerOpen(false);
+    setGoalsOpen(false);
+    setMobileRosterOpen(false);
+    if (onMobileBackToList) {
+      onMobileBackToList();
+    } else {
+      onOpenMobileMenu();
+    }
+  };
 
   return (
     <div ref={shellRef} className={`anix-bots-shell${rosterDragging ? ' is-resizing-col' : ''}`}>
@@ -1021,16 +1044,6 @@ export function BotsView({
         )}
         <div className="anix-bots-list-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            {showMobileFullRoster && (
-              <button
-                type="button"
-                className="anix-icon-btn anix-mobile-menu-btn"
-                onClick={onOpenMobileMenu}
-                aria-label="Open menu"
-              >
-                <Menu size={18} />
-              </button>
-            )}
             <span className="anix-bots-list-title">{t('nav.bots')}</span>
             {visibleBots.length > 0 && (
               <span className="anix-bots-tab-count">{visibleBots.length}</span>
@@ -1237,11 +1250,15 @@ export function BotsView({
                   {isMobile && (
                     <button
                       type="button"
-                      className="anix-icon-btn anix-mobile-menu-btn"
-                      onClick={onOpenMobileMenu}
-                      aria-label="Open menu"
+                      data-testid="bot-mobile-back"
+                      className={`anix-mobile-back-btn${mobileBackBadge ? ' has-badge' : ''}`}
+                      onClick={handleMobileBack}
+                      aria-label={t('mobile.back')}
                     >
-                      <Menu size={18} />
+                      <ArrowLeft size={18} />
+                      {mobileBackBadge && (
+                        <span className="anix-mobile-back-count">{mobileBackBadge}</span>
+                      )}
                     </button>
                   )}
                   {isMobile ? (
@@ -1322,11 +1339,15 @@ export function BotsView({
                 {isMobile && (
                   <button
                     type="button"
-                    className="anix-icon-btn anix-mobile-menu-btn"
-                    onClick={onOpenMobileMenu}
-                    aria-label="Open menu"
+                    data-testid="bot-mobile-back"
+                    className={`anix-mobile-back-btn${mobileBackBadge ? ' has-badge' : ''}`}
+                    onClick={handleMobileBack}
+                    aria-label={t('mobile.back')}
                   >
-                    <Menu size={18} />
+                    <ArrowLeft size={18} />
+                    {mobileBackBadge && (
+                      <span className="anix-mobile-back-count">{mobileBackBadge}</span>
+                    )}
                   </button>
                 )}
                 {isMobile ? (
@@ -1802,6 +1823,23 @@ export function BotsView({
           <div className="anix-bots-drawer-body">
             {drawerTab === 'profile' && (
               <div className="anix-bots-stack" style={{ gap: 14 }}>
+                {detail.bot.session_id && (
+                  <button
+                    type="button"
+                    className="anix-btn subtle sm"
+                    style={{ justifyContent: 'space-between', width: '100%' }}
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      onOpenUnderlyingSession(effectiveNodeId, detail.bot.session_id!);
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Terminal size={13} />
+                      <span>{t('bots.underlying_session_btn')}</span>
+                    </span>
+                    <ExternalLink size={12} style={{ opacity: 0.7 }} />
+                  </button>
+                )}
                 <label className="anix-bots-field">
                   <span className="anix-bots-field-label">{t('bots.field_name')}</span>
                   <input

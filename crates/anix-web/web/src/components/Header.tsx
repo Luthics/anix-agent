@@ -14,7 +14,6 @@ import {
   ListCollapse,
   Loader2,
   Mail,
-  Menu,
   MoreHorizontal,
   Network,
   PanelRight,
@@ -28,6 +27,7 @@ import type { WsStatus } from '../hooks/useWorkbench';
 import { formatAcpSessionTitle } from '../lib/acpProfiles';
 import { cleanSessionTitle, folderBaseName } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import { formatMobileBackBadge } from '../lib/mobileNav';
 import type { SessionSnapshot } from '../types';
 
 export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive' | 'device';
@@ -36,6 +36,8 @@ interface HeaderProps {
   isHero: boolean;
   isMobile: boolean;
   onOpenMobileMenu: () => void;
+  /** Unread regular sessions count excluding the currently open session (shown on mobile `← N` button). */
+  otherChatUnreadCount?: number;
   snapshot: SessionSnapshot | null;
   wsStatus: WsStatus;
   hasDeviceTools: boolean;
@@ -68,6 +70,7 @@ export function Header({
   isHero,
   isMobile,
   onOpenMobileMenu,
+  otherChatUnreadCount = 0,
   snapshot,
   wsStatus,
   inspectorTab,
@@ -151,18 +154,24 @@ export function Header({
       ? 'device'
       : 'hive';
 
+  const otherUnreadBadge = formatMobileBackBadge(otherChatUnreadCount);
+
   return (
     <header className={`anix-header${isHero ? ' blank' : ''}${moreOpen ? ' has-open-menu' : ''}`}>
       <div className="anix-crumbs">
         {isMobile && (
           <button
             type="button"
-            className="anix-icon-btn anix-mobile-menu-btn"
+            data-testid="chat-mobile-back"
+            className={`anix-mobile-back-btn${otherUnreadBadge ? ' has-badge' : ''}`}
             onClick={onOpenMobileMenu}
-            aria-label="Open menu"
-            title="Sessions & Views"
+            aria-label={t('mobile.back')}
+            title={t('mobile.back')}
           >
-            <Menu size={18} />
+            <ArrowLeft size={18} />
+            {otherUnreadBadge && (
+              <span className="anix-mobile-back-count">{otherUnreadBadge}</span>
+            )}
           </button>
         )}
         {!isHero && snapshot && (

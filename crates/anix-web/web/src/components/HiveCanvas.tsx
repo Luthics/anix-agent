@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Bell,
   ChevronDown,
   Info,
   Link2,
   Maximize2,
-  Menu,
   MessageSquare,
   Minus,
   Plus,
@@ -1081,12 +1081,12 @@ export function HiveCanvas({
           {isMobile && (
             <button
               type="button"
-              className="anix-icon-btn anix-mobile-menu-btn"
+              className="anix-icon-btn anix-mobile-back-icon"
               onClick={onOpenMobileMenu}
-              aria-label="Open menu"
-              title="Sessions & Views"
+              aria-label="Back"
+              title="Back"
             >
-              <Menu size={18} />
+              <ArrowLeft size={18} />
             </button>
           )}
           <div className="anix-hive-title-group">

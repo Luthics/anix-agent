@@ -129,6 +129,7 @@ export const EN_MESSAGES = {
 
   // Composer & Queue / Plan Drawers
   'composer.placeholder': 'Ask anything, type / for commands or @ for files…',
+  'composer.placeholder_mobile': 'Message…',
   'composer.hide_plan': 'Hide plan checklist',
   'composer.steer_now': 'Steer',
   'composer.steer_now_long': 'Steer now',
@@ -1109,6 +1110,37 @@ export const EN_MESSAGES = {
   'promote.subtitle': 'Keep this entire conversation, workspace, and model — and upgrade it with Goals, Memory, Self-Timers, and clean Session Roll-over.',
   'promote.submit': 'Promote to Bot',
   'promote.toast_ok': 'Promoted to Bot "{name}"',
+
+  // Mobile-First Two-Tier Navigation & Compact Composer
+  'mobile.tab_plugins': 'Plugins',
+  'mobile.tab_more': 'More',
+  'mobile.back': 'Back',
+  'mobile.plugins_empty': 'No UI plugins installed yet',
+  'mobile.plugins_empty_hint': 'Install plugins in Settings to extend your workspace.',
+  'mobile.plugins_manage': 'Manage plugins',
+  'mobile.more_workspace': 'Workspace',
+  'mobile.more_system': 'System & Preferences',
+  'mobile.more_account': 'Account',
+  'mobile.more_usage_desc': 'Token usage, cost & attention timeline',
+  'mobile.more_schedules_desc': 'Cron triggers, webhooks & timers',
+  'mobile.more_hive_desc': 'Connected devices & cluster topology',
+  'mobile.more_tasks_desc': 'Background jobs & scheduled runs',
+  'mobile.more_workflows_desc': 'Multi-step workflow runs',
+  'mobile.more_notifications': 'Notifications',
+  'mobile.more_appearance': 'Appearance',
+  'mobile.more_settings': 'Settings',
+  'mobile.more_security': 'Cluster Security',
+  'mobile.more_sign_out': 'Sign out',
+  'composer.mobile_options_title': 'Session Options',
+  'composer.mobile_model_section': 'Model',
+  'composer.mobile_effort_section': 'Reasoning Effort',
+  'composer.mobile_mode_section': 'Permission Mode',
+  'composer.mobile_visual_ui': 'Interactive Visual UI',
+  'composer.mobile_device_section': 'Device & Workspace',
+  'composer.mobile_actions_section': 'Actions',
+  'composer.mobile_compact': 'Compact context',
+  'composer.mobile_attach_image': 'Attach image',
+  'composer.mobile_options_btn': 'Model & options',
 } as const;
 
 export type MsgKey = keyof typeof EN_MESSAGES;

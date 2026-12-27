@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   Bot,
   CalendarClock,
   Clock,
   Copy,
   Database,
   KeyRound,
-  Menu,
   Pencil,
   Play,
   Plus,
@@ -312,8 +312,13 @@ export function SchedulesView({
       <header className="anix-bots-header">
         <div className="anix-bots-header-left">
           {isMobile && (
-            <button type="button" className="anix-icon-btn" onClick={onOpenMobileMenu}>
-              <Menu size={16} />
+            <button
+              type="button"
+              className="anix-icon-btn anix-mobile-back-icon"
+              onClick={onOpenMobileMenu}
+              aria-label={t('mobile.back')}
+            >
+              <ArrowLeft size={18} />
             </button>
           )}
           <span className="anix-bots-header-ico">

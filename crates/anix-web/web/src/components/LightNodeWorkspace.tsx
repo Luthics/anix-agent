@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   History,
+  ArrowLeft,
   ArrowUp,
   Bell,
   Check,
@@ -9,7 +10,6 @@ import {
   Copy,
   Cpu,
   Loader2,
-  Menu,
   Network,
   PanelRight,
   Play,
@@ -573,12 +573,12 @@ function LightNodeView({
             {isMobile && (
               <button
                 type="button"
-                className="anix-icon-btn anix-mobile-menu-btn"
+                className="anix-icon-btn anix-mobile-back-icon"
                 onClick={onOpenMobileMenu}
-                aria-label="Open menu"
-                title="Sessions & Views"
+                aria-label="Back"
+                title="Back"
               >
-                <Menu size={18} />
+                <ArrowLeft size={18} />
               </button>
             )}
             <span className="anix-crumb-ws" title={deviceMetaTitle || node.id}>

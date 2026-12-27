@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Bot,
   Check,
   ChevronDown,
@@ -9,7 +10,6 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
-  Menu,
   Pencil,
   Play,
   Plus,
@@ -507,11 +507,11 @@ export function WorkflowsView({
           {isMobile && (
             <button
               type="button"
-              className="anix-icon-btn"
+              className="anix-icon-btn anix-mobile-back-icon"
               onClick={onOpenMobileMenu}
-              aria-label="Open menu"
+              aria-label={t('mobile.back')}
             >
-              <Menu size={18} />
+              <ArrowLeft size={18} />
             </button>
           )}
           <div className="anix-wf-title-group">

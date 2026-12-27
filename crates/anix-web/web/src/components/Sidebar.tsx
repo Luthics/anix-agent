@@ -88,6 +88,8 @@ interface SidebarProps {
   collapsed: boolean;
   isMobile: boolean;
   mobileOpen: boolean;
+  /** On mobile Tier-1 Sessions tab, render inline full-screen list instead of a slide-over drawer. */
+  mobileFullPage?: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
   activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
@@ -213,6 +215,7 @@ export function Sidebar({
   collapsed,
   isMobile,
   mobileOpen,
+  mobileFullPage = false,
   onCloseMobile,
   onToggleCollapse,
   activeView,
@@ -1482,19 +1485,28 @@ export function Sidebar({
   );
   const scopeTitle =
     !showNodeScopeBar || isAllNodesScope
-      ? 'Anix'
+      ? mobileFullPage && isMobile
+        ? t('nav.chat')
+        : 'Anix'
       : effectiveNodeScope === localGatewayId
-        ? 'Anix'
+        ? mobileFullPage && isMobile
+          ? t('nav.chat')
+          : 'Anix'
         : shortNodeTag(effectiveNodeScope);
 
   return (
     <>
-      {isMobile && mobileOpen && (
+      {isMobile && !mobileFullPage && mobileOpen && (
         <div className="anix-mobile-backdrop" onClick={onCloseMobile} aria-hidden="true" />
       )}
       <aside
+        data-testid={isMobile && mobileFullPage ? 'mobile-sessions-view' : undefined}
         className={`anix-sidebar${dragging ? ' dragging' : ''}${
-          isMobile ? ` mobile-drawer${mobileOpen ? ' open' : ''}` : ''
+          isMobile
+            ? mobileFullPage
+              ? ' mobile-full'
+              : ` mobile-drawer${mobileOpen ? ' open' : ''}`
+            : ''
         }`}
         style={isMobile ? undefined : { width }}
       >
@@ -1529,7 +1541,9 @@ export function Sidebar({
               </button>
             ) : (
               <div className="anix-brand" title={host ? `Anix v${host.version}` : 'Anix'}>
-                <span className="anix-brand-name">Anix</span>
+                <span className="anix-brand-name">
+                  {mobileFullPage && isMobile ? t('nav.chat') : 'Anix'}
+                </span>
               </div>
             )}
 
@@ -1610,18 +1624,40 @@ export function Sidebar({
             >
               <Search size={14.5} />
             </button>
-            <button
-              type="button"
-              className="anix-icon-btn anix-collapse-subtle"
-              title={isMobile ? t('sidebar.close_menu') : t('sidebar.collapse')}
-              onClick={isMobile ? onCloseMobile : onToggleCollapse}
-            >
-              {isMobile ? <X size={16} /> : <PanelLeft size={14.5} />}
-            </button>
+            {isMobile && mobileFullPage ? (
+              <button
+                type="button"
+                className="anix-icon-btn"
+                title={t('sidebar.new_session')}
+                aria-label={t('sidebar.new_session')}
+                onClick={() => {
+                  onChangeView('chat');
+                  const targetHost =
+                    isAllNodesScope || effectiveNodeScope === '__all__'
+                      ? activeNodeId
+                      : effectiveNodeScope === localGatewayId
+                        ? null
+                        : effectiveNodeScope;
+                  onOpenNewModal(undefined, targetHost);
+                }}
+              >
+                <SquarePen size={15.5} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="anix-icon-btn anix-collapse-subtle"
+                title={isMobile ? t('sidebar.close_menu') : t('sidebar.collapse')}
+                onClick={isMobile ? onCloseMobile : onToggleCollapse}
+              >
+                {isMobile ? <X size={16} /> : <PanelLeft size={14.5} />}
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Airy Borderless Primary Nav — exact ChatGPT Desktop rhythm */}
+        {/* Airy Borderless Primary Nav — omitted in Mobile Tier-1 Sessions tab (bottom 4-Tab owns navigation) */}
+        {!(isMobile && mobileFullPage) && (
         <nav className="anix-sidebar-nav" aria-label="Workspace View">
           <button
             type="button"
@@ -1858,6 +1894,7 @@ export function Sidebar({
           </div>
           )}
         </nav>
+        )}
 
         <div className="anix-sidebar-scroll">
           {sidebarViewMode === 'priority' ? (

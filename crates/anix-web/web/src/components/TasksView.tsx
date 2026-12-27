@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   Cpu,
   ExternalLink,
   Loader2,
-  Menu,
   Pause,
   Play,
   Puzzle,
@@ -199,11 +199,11 @@ export function TasksView({
           {isMobile && (
             <button
               type="button"
-              className="anix-icon-btn"
+              className="anix-icon-btn anix-mobile-back-icon"
               onClick={onOpenMobileMenu}
-              aria-label="Open menu"
+              aria-label={t('mobile.back')}
             >
-              <Menu size={18} />
+              <ArrowLeft size={18} />
             </button>
           )}
           <div className="anix-tasks-title-icon">

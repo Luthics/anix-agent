@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Menu, Puzzle, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Puzzle, RefreshCw } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import {
   sanitizePluginAttentionMessage,
@@ -415,11 +415,12 @@ export function PluginHostView({
           <div className="anix-plugin-mobile-bar">
             <button
               type="button"
-              className="anix-icon-btn"
+              className="anix-mobile-back-btn"
               onClick={onOpenMobileMenu}
-              aria-label="Open menu"
+              aria-label={t('mobile.back')}
             >
-              <Menu size={18} />
+              <ArrowLeft size={18} />
+              <span>{t('mobile.back')}</span>
             </button>
             <span className="anix-plugin-mobile-title">{pluginId}</span>
           </div>
@@ -463,11 +464,12 @@ export function PluginHostView({
         <div className="anix-plugin-mobile-bar">
           <button
             type="button"
-            className="anix-icon-btn"
+            className="anix-mobile-back-btn"
             onClick={onOpenMobileMenu}
-            aria-label="Open menu"
+            aria-label={t('mobile.back')}
           >
-            <Menu size={18} />
+            <ArrowLeft size={18} />
+            <span>{t('mobile.back')}</span>
           </button>
           <span className="anix-plugin-mobile-title">{resolvedView.title}</span>
           <button
