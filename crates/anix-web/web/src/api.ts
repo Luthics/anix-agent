@@ -1906,6 +1906,22 @@ export function sendBotProactiveMessage(
   );
 }
 
+export function markBotRead(
+  id: string,
+  messageId?: string | null,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; bot_id: string; unread_count: number }> {
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/read`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(messageId ? { message_id: messageId } : {}),
+      timeoutMs: 8_000,
+    },
+  );
+}
+
 export function rolloverBotSession(
   id: string,
   note?: string,

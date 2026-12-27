@@ -23,7 +23,9 @@ use workbench_host::PromptSubmission;
 use workbench_proto::{PromptDelivery, PromptOrigin};
 
 use super::authz::{can_view_session, require_admin, resolve_principal};
-use super::bots::{bot_supervisor_notify, broadcast_bot_sse, push_bot_notification};
+use super::bots::{
+    bot_supervisor_notify, broadcast_bot_sse, notify_bots_activity, push_bot_notification,
+};
 use super::{AppState, TokenQuery, json_err};
 
 /// Structured summary returned by [`recover_inflight_turns_once`].
@@ -224,6 +226,7 @@ fn recover_inflight_turns_from_entries(
                             "bot_message",
                             serde_json::json!({ "bot_id": bot.id, "message": msg }),
                         );
+                        notify_bots_activity(state);
                     }
                     push_bot_notification(
                         state,
@@ -287,6 +290,7 @@ fn recover_inflight_turns_from_entries(
                             "bot_message",
                             serde_json::json!({ "bot_id": bot.id, "message": msg }),
                         );
+                        notify_bots_activity(state);
                     }
                     push_bot_notification(
                         state,

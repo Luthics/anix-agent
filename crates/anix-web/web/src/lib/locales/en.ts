@@ -1082,6 +1082,8 @@ export const EN_MESSAGES = {
   'bots.goal_added_toast': 'Goal added',
   'bots.goal_deleted_toast': 'Goal removed',
   'bots.roster_goals': '{count} goal(s)',
+  'bots.roster_unread': '{count} unread message(s)',
+  'bots.notify_new_message': 'New message from {name}',
   'bots.hidden_bg_hint': '{count} silent background run(s) hidden',
   'bots.back_to_bot': 'Back to Bot',
   'bots.back_to_bot_tip': 'Return to this bot\'s minimalist conversation view',

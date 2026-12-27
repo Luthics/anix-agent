@@ -43,20 +43,27 @@ interface PluginEventFrame {
   notify?: PluginNotifyDto | null;
 }
 
+interface NodeBotsChangedEvent {
+  type: 'node_bots_changed';
+  node_id: string;
+  bots_gen: number;
+}
+
 type ClusterEventFrame =
   | ClusterInitEvent
   | NodeSessionsEvent
   | NodeOfflineEvent
   | NotificationsEvent
   | PluginsChangedEvent
-  | PluginEventFrame;
+  | PluginEventFrame
+  | NodeBotsChangedEvent;
 
 /**
  * Persistent SSE subscription to local `GET /api/cluster/events`.
  *
  * Delivers real-time cross-node session summaries (direct + Relay), Hive notifications,
- * and local plugin install/remove reload signals — staying live even when the browser tab
- * is backgrounded so desktop notifications fire promptly for all nodes without 10s polling.
+ * bot unread/activity changes, and local plugin install/remove reload signals — staying live
+ * even when the browser tab is backgrounded so desktop notifications fire promptly for all nodes.
  */
 export function useClusterEvents(enabled = true) {
   const [status, setStatus] = useState<ClusterEventsStatus>('connecting');
@@ -73,7 +80,18 @@ export function useClusterEvents(enabled = true) {
     pluginId: string;
     notify: PluginNotifyDto;
   } | null>(null);
+  const [lastBotsChanged, setLastBotsChanged] = useState<{
+    seq: number;
+    nodeId: string;
+    botsGen: number;
+  } | null>(null);
+  const [lastNodeSessionsUpdated, setLastNodeSessionsUpdated] = useState<{
+    seq: number;
+    nodeId: string;
+  } | null>(null);
   const notifySeqRef = useRef(0);
+  const botsChangedSeqRef = useRef(0);
+  const nodeSessionsSeqRef = useRef(0);
   const hasEverOpenedRef = useRef(false);
 
   useEffect(() => {
@@ -138,6 +156,22 @@ export function useClusterEvents(enabled = true) {
                 ...prev,
                 [parsed.node_id]: parsed.sessions,
               }));
+              nodeSessionsSeqRef.current += 1;
+              setLastNodeSessionsUpdated({
+                seq: nodeSessionsSeqRef.current,
+                nodeId: parsed.node_id,
+              });
+            }
+            break;
+          }
+          case 'node_bots_changed': {
+            if (parsed.node_id && typeof parsed.bots_gen === 'number') {
+              botsChangedSeqRef.current += 1;
+              setLastBotsChanged({
+                seq: botsChangedSeqRef.current,
+                nodeId: parsed.node_id,
+                botsGen: parsed.bots_gen,
+              });
             }
             break;
           }
@@ -234,5 +268,7 @@ export function useClusterEvents(enabled = true) {
     pluginsRev,
     pluginBadges,
     lastPluginNotify,
+    lastBotsChanged,
+    lastNodeSessionsUpdated,
   };
 }

@@ -1334,4 +1334,218 @@ mod light_node_tests {
         let _ = std::fs::remove_dir_all(&project_sessions_root);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn bot_unread_http_endpoints_track_proactive_messages_preview_and_mark_read() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        use workbench_proto::ApprovalPolicy;
+        use workbench_core::bots::BotStore;
+        use workbench_host::EngineConfig;
+
+        let uniq = format!(
+            "test-unread-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        );
+        let tmp = std::env::temp_dir().join(format!("anix-bot-unread-http-{uniq}"));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        struct CleanupBot {
+            bot_id: String,
+            tmp_dir: std::path::PathBuf,
+        }
+        impl Drop for CleanupBot {
+            fn drop(&mut self) {
+                let _ = BotStore::open_default().delete(&self.bot_id);
+                let _ = std::fs::remove_dir_all(&self.tmp_dir);
+            }
+        }
+        let _cleanup = CleanupBot {
+            bot_id: uniq.clone(),
+            tmp_dir: tmp.clone(),
+        };
+
+        let fake_anix = tmp.join("fake-anix.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_anix,
+                "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nexit 0\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&fake_anix).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_anix, perms).unwrap();
+        }
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+        let app = build_router(state);
+
+        let gen0 = engine.bots_generation();
+
+        // 1. Create a brand-new bot via POST /api/bots
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/bots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": uniq,
+                            "name": "Unread Tester",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let gen1 = engine.bots_generation();
+        assert!(gen1 > gen0, "creating a bot should bump bots_generation");
+
+        // 2. Send a proactive message (`bot say`) via POST /api/bots/{id}/messages
+        let msg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/bots/{uniq}/messages"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "## Deploy Done\nAll **3** nodes are green!",
+                            "level": "ambient",
+                            "silent": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(msg_resp.status(), StatusCode::CREATED);
+        let msg_bytes = axum::body::to_bytes(msg_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let msg_json: serde_json::Value = serde_json::from_slice(&msg_bytes).unwrap();
+        let msg_id = msg_json["message"]["id"].as_str().expect("message id").to_owned();
+        let gen2 = engine.bots_generation();
+        assert!(gen2 > gen1, "bot say should bump bots_generation for cross-node SSE");
+
+        // 3. GET /api/bots reports unread_count = 1 + clean preview + timestamp
+        let list_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/bots").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+        let entry = list_json["bots"]
+            .as_array()
+            .expect("bots array")
+            .iter()
+            .find(|b| b["bot"]["id"] == uniq)
+            .expect("created bot in list");
+        assert_eq!(entry["unread_count"], 1);
+        assert_eq!(entry["last_message_id"], msg_id);
+        assert!(entry["last_message_at"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            entry["last_message_preview"],
+            "Deploy Done All 3 nodes are green!"
+        );
+
+        // 4. POST /api/bots/{id}/read clears unread_count to 0 and bumps bots_generation
+        let read_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/bots/{uniq}/read"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "message_id": msg_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let read_bytes = axum::body::to_bytes(read_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let read_json: serde_json::Value = serde_json::from_slice(&read_bytes).unwrap();
+        assert_eq!(read_json["ok"], true);
+        assert_eq!(read_json["unread_count"], 0);
+        assert!(engine.bots_generation() > gen2);
+
+        // 5. Re-fetching GET /api/bots confirms persistent unread_count = 0 while preserving preview
+        let list_resp2 = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/bots").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(list_resp2.status(), StatusCode::OK);
+        let list_bytes2 = axum::body::to_bytes(list_resp2.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let list_json2: serde_json::Value = serde_json::from_slice(&list_bytes2).unwrap();
+        let entry2 = list_json2["bots"]
+            .as_array()
+            .expect("bots array")
+            .iter()
+            .find(|b| b["bot"]["id"] == uniq)
+            .expect("created bot in list");
+        assert_eq!(entry2["unread_count"], 0);
+        assert_eq!(
+            entry2["last_message_preview"],
+            "Deploy Done All 3 nodes are green!"
+        );
+
+        engine.shutdown();
+    }
 }

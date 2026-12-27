@@ -76,6 +76,12 @@ pub(super) fn broadcast_bot_sse(state: &AppState, event: &str, payload: serde_js
     }
 }
 
+/// Bump `bots_gen` and broadcast `node_bots_changed` locally + across remote `ws?mode=events` peers.
+pub(super) fn notify_bots_activity(state: &AppState) {
+    let next_gen = state.engine.bump_bots_generation();
+    state.cluster_events.notify_local_bots_changed(state, next_gen);
+}
+
 fn run_proposed_command_sync(cmd: &str, cwd: Option<&std::path::Path>) -> (i32, String) {
     use std::io::Read;
     use std::process::Stdio;
@@ -219,6 +225,7 @@ fn compute_bot_runtime_state(
     let memory_bytes = std::fs::metadata(bot_store.memory_path(&bot.id))
         .map(|m| m.len())
         .unwrap_or(0);
+    let msg_summary = bot_store.message_summary(&bot.id);
 
     serde_json::json!({
         "bot": bot,
@@ -231,6 +238,10 @@ fn compute_bot_runtime_state(
         "scheduled_timers": scheduled_timers,
         "trigger_count": trigger_count,
         "memory_bytes": memory_bytes,
+        "unread_count": msg_summary.unread_count,
+        "last_message_id": msg_summary.last_message_id,
+        "last_message_at": msg_summary.last_message_at,
+        "last_message_preview": msg_summary.last_message_preview,
         "can_approve": can_approve_bot(principal, bot),
         "can_manage": principal.is_admin(),
     })
@@ -707,6 +718,7 @@ pub(super) async fn api_create_bot(
     if let Some(mem) = req.memory {
         let _ = store.write_memory(&clean_id, &mem);
     }
+    notify_bots_activity(&state);
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     (
         StatusCode::CREATED,
@@ -871,6 +883,7 @@ pub(super) async fn api_update_bot(
     if let Err(err) = store.save(&spec) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
+    notify_bots_activity(&state);
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     Json(compute_bot_runtime_state(&state, &spec, &store, &cfg, &principal)).into_response()
 }
@@ -915,6 +928,7 @@ pub(super) async fn api_delete_bot(
                     }
                 }
             }
+            notify_bots_activity(&state);
             Json(serde_json::json!({ "ok": true, "id": clean_id, "deleted": true })).into_response()
         }
         Ok(false) => json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
@@ -1443,6 +1457,7 @@ pub(super) async fn api_create_bot_request(
         if let Ok(filtered) = apply_outbound_filters(&bot, raw_payload) {
             let _ = push_bot_notification(&state, filtered);
         }
+        notify_bots_activity(&state);
     }
 
     let status = if created {
@@ -1638,6 +1653,7 @@ pub(super) async fn api_respond_bot_request(
     if woken {
         bot_supervisor_notify().notify_one();
     }
+    notify_bots_activity(&state);
 
     Json(serde_json::json!({
         "ok": true,
@@ -1874,6 +1890,60 @@ pub(super) struct ListBotMessagesQuery {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct MarkBotReadRequest {
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+/// Mark a bot's proactive messages as read (`POST /api/bots/{id}/read`), advancing its persistent
+/// `read_state.json` cursor and broadcasting a real-time `node_bots_changed` refresh across Hive.
+pub(super) async fn api_mark_bot_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_view_bot(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let req: MarkBotReadRequest = if body.is_empty() {
+        MarkBotReadRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    match store.mark_read(&bot.id, req.message_id.as_deref()) {
+        Ok(read_state) => {
+            let summary = store.message_summary(&bot.id);
+            broadcast_bot_sse(
+                &state,
+                "bot_read",
+                serde_json::json!({
+                    "bot_id": bot.id,
+                    "unread_count": summary.unread_count,
+                    "read_state": read_state,
+                }),
+            );
+            notify_bots_activity(&state);
+            Json(serde_json::json!({
+                "ok": true,
+                "bot_id": bot.id,
+                "unread_count": summary.unread_count,
+                "read_state": read_state,
+            }))
+            .into_response()
+        }
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
 /// List durable pure-conversation / proactive messages for a bot (`GET /api/bots/{id}/messages`).
 pub(super) async fn api_list_bot_messages(
     State(state): State<AppState>,
@@ -1962,6 +2032,7 @@ pub(super) async fn api_create_bot_message(
         "bot_message",
         serde_json::json!({ "bot_id": bot.id, "message": saved }),
     );
+    notify_bots_activity(&state);
 
     let mut notification = None;
     if !req.silent {
@@ -2278,6 +2349,7 @@ pub(super) async fn api_promote_session_to_bot(
     if let Err(err) = store.save(&spec) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
+    notify_bots_activity(&state);
 
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     (

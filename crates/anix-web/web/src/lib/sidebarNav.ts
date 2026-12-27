@@ -53,6 +53,7 @@ export type SidebarNavItem =
       description: string;
       state: BotRuntimeState;
       pendingRequests: number;
+      unreadCount: number;
     }
   | {
       id: `plugin:${string}`;
@@ -169,6 +170,7 @@ export function buildSidebarNavRegistry(
       description: b.bot.description || '',
       state: b.state,
       pendingRequests: b.pending_requests ?? 0,
+      unreadCount: b.unread_count ?? 0,
     };
   });
   const settingsItems: SidebarNavItem[] = SETTINGS_NAV_VIEWS.map((section) => ({

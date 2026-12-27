@@ -106,6 +106,7 @@ async fn handle_ws_events_only(
     let build_frame = |eng: WorkbenchEngine, p: hive_auth::Principal| async move {
         tokio::task::spawn_blocking(move || {
             let gen_num = eng.sessions_generation();
+            let bots_gen_num = eng.bots_generation();
             let mut list = eng.list_sessions_filtered(false);
             if !p.is_admin() {
                 let bot_store = workbench_core::bots::BotStore::open_default();
@@ -114,6 +115,7 @@ async fn handle_ws_events_only(
             serde_json::to_string(&serde_json::json!({
                 "type": "sessions_snapshot",
                 "gen": gen_num,
+                "bots_gen": bots_gen_num,
                 "sessions": list,
             }))
             .ok()

@@ -103,6 +103,7 @@ export interface UseClusterBotsResult {
   loading: boolean;
   syncing: boolean;
   refreshBots: (targetHostNodeId?: string | null | 'all') => Promise<void>;
+  markBotReadOptimistic: (botId: string, hostNodeId: string | null) => void;
 }
 
 /**
@@ -285,10 +286,29 @@ export function useClusterBots({
     return sortClusterBots(out);
   }, [byNode, onlineTargets]);
 
+  const markBotReadOptimistic = useCallback((botId: string, hostNodeId: string | null) => {
+    const localId = effectiveLocalIdRef.current;
+    const key = hostNodeId === null || hostNodeId === localId ? localId : hostNodeId;
+    setByNode((prev) => {
+      const list = prev[key];
+      if (!list) return prev;
+      let changed = false;
+      const nextList = list.map((b) => {
+        if (b.bot.id === botId && (b.unread_count ?? 0) > 0) {
+          changed = true;
+          return { ...b, unread_count: 0 };
+        }
+        return b;
+      });
+      return changed ? { ...prev, [key]: nextList } : prev;
+    });
+  }, []);
+
   return {
     bots,
     loading: !hasLoadedLocal && bots.length === 0,
     syncing,
     refreshBots,
+    markBotReadOptimistic,
   };
 }

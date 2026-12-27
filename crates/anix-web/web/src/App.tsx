@@ -42,6 +42,7 @@ import {
   fetchSessionQuestions,
   fetchWalTree,
   logoutSession,
+  markBotRead,
   markSessionRead,
   markSessionUnread,
   respondSessionQuestion,
@@ -57,6 +58,11 @@ import { usePluginBadges } from './hooks/usePluginBadges';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
 import { copyTextToClipboard } from './lib/clipboard';
 import { cleanSessionTitle } from './lib/format';
+import {
+  detectBotUnreadNotificationTriggers,
+  shouldFireBotUnreadNotification,
+  type BotUnreadPrevState,
+} from './lib/botNotifications';
 import {
   detectDesktopNotificationTriggers,
   resolveWalTurnTarget,
@@ -276,6 +282,7 @@ export function App() {
   const composerInsertSeqRef = useRef(0);
   const manuallyUnreadKeysRef = useRef<Set<string>>(new Set());
   const notifyPrevStateRef = useRef<Map<string, SessionNotifyPrevState>>(new Map());
+  const botNotifyPrevRef = useRef<Map<string, BotUnreadPrevState>>(new Map());
 
   const {
     host,
@@ -343,6 +350,7 @@ export function App() {
     bots: botsList,
     loading: botsLoading,
     refreshBots: refreshBotsList,
+    markBotReadOptimistic,
   } = useClusterBots({
     enabled: !authRequired,
     gateways: hiveMesh.gateways,
@@ -350,6 +358,68 @@ export function App() {
     localNodeIdFallback: clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? host?.hostname ?? null,
     refreshTick: botRefreshTick,
   });
+
+  // Real-time cross-node Bot unread / activity sync pushed over `/api/cluster/events`.
+  const lastBotsChangedSeqRef = useRef(0);
+  useEffect(() => {
+    const evt = clusterEvents.lastBotsChanged;
+    if (authRequired || !evt || evt.seq === lastBotsChangedSeqRef.current) return;
+    lastBotsChangedSeqRef.current = evt.seq;
+    void refreshBotsList(evt.nodeId);
+    const activeBotHost = botNodeId ?? localGatewayId;
+    if (activeView === 'bots' && (!activeBotHost || evt.nodeId === activeBotHost)) {
+      setBotRefreshTick((n) => n + 1);
+    }
+  }, [
+    authRequired,
+    activeView,
+    botNodeId,
+    clusterEvents.lastBotsChanged,
+    localGatewayId,
+    refreshBotsList,
+  ]);
+
+  // Compatibility bridge for older peers without `bots_gen`: when a remote node's bot-owned
+  // sessions change over `node_sessions`, softly refresh that node's bots list.
+  const botsListRef = useRef(botsList);
+  botsListRef.current = botsList;
+  const lastNodeSessionsBotSyncRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    const evt = clusterEvents.lastNodeSessionsUpdated;
+    if (authRequired || !evt) return;
+    const nodeSessions = clusterEvents.sessionsByNode[evt.nodeId];
+    const hasBotSession =
+      Boolean(nodeSessions?.some((s) => s.source?.startsWith('bot:'))) ||
+      botsListRef.current.some((b) => b.nodeId === evt.nodeId);
+    if (!hasBotSession) return;
+    const now = Date.now();
+    const prevAt = lastNodeSessionsBotSyncRef.current[evt.nodeId] ?? 0;
+    if (now - prevAt < 2500) return;
+    lastNodeSessionsBotSyncRef.current[evt.nodeId] = now;
+    const timer = window.setTimeout(() => {
+      void refreshBotsList(evt.nodeId);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [
+    authRequired,
+    clusterEvents.lastNodeSessionsUpdated,
+    clusterEvents.sessionsByNode,
+    refreshBotsList,
+  ]);
+
+  const handleMarkBotRead = useCallback(
+    async (botId: string, hostNodeId: string | null, messageId?: string | null) => {
+      const resolvedNode =
+        hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
+      markBotReadOptimistic(botId, resolvedNode);
+      try {
+        await markBotRead(botId, messageId, resolvedNode);
+      } catch {
+        // Older daemon without `/api/bots/{id}/read` or transient timeout; next poll reconciles.
+      }
+    },
+    [localGatewayId, markBotReadOptimistic],
+  );
   const handleChangeSidebarViewMode = useCallback((mode: SidebarViewMode) => {
     setSidebarViewMode(mode);
     try {
@@ -735,8 +805,19 @@ export function App() {
       if (s.has_pending_approval || s.has_pending_elicitation) {
         unreadOrActionCount += 1;
         hasUrgentAction = true;
-      } else if (s.has_unread) {
+      } else if (s.has_unread && !s.source?.startsWith('bot:')) {
         unreadOrActionCount += 1;
+      }
+    }
+    for (const entry of botsList) {
+      const unread = entry.item.unread_count ?? 0;
+      const pending = entry.item.pending_requests ?? 0;
+      if (pending > 0) {
+        unreadOrActionCount += pending;
+        hasUrgentAction = true;
+      }
+      if (unread > 0) {
+        unreadOrActionCount += unread;
       }
     }
 
@@ -789,6 +870,7 @@ export function App() {
     }
   }, [
     allClusterSessions,
+    botsList,
     unreadNotifications,
     activeView,
     selectedBotId,
@@ -2104,6 +2186,78 @@ export function App() {
     handleOpenAgentSession,
   ]);
 
+  // Cold-seeded rising-edge desktop notification + chime for new proactive Bot messages
+  // (works across all cluster nodes, even when the browser tab is backgrounded).
+  const activeBotKeyForNotify = useMemo(() => {
+    if (activeView !== 'bots' || !selectedBotId) return null;
+    const resolved = botNodeId && botNodeId !== localGatewayId ? botNodeId : null;
+    return botEntryKey(resolved, selectedBotId);
+  }, [activeView, botNodeId, localGatewayId, selectedBotId]);
+
+  useEffect(() => {
+    const { triggers, nextMap } = detectBotUnreadNotificationTriggers(
+      botNotifyPrevRef.current,
+      botsList,
+    );
+    botNotifyPrevRef.current = nextMap;
+
+    if (triggers.length === 0) return;
+
+    const deliveryCtx = {
+      isTabHidden: document.hidden,
+      isWindowFocused: document.hasFocus(),
+      activeView,
+      activeBotKey: activeBotKeyForNotify,
+    };
+
+    const deliverable = triggers.filter((trig) =>
+      shouldFireBotUnreadNotification(trig, deliveryCtx),
+    );
+    if (deliverable.length === 0) return;
+
+    if (displayPrefs.desktopNotifications) {
+      const canBrowserNotify =
+        typeof Notification !== 'undefined' && Notification.permission === 'granted';
+      let playedChime = false;
+      for (const trig of deliverable) {
+        const { entry } = trig;
+        const botName = entry.item.bot.name || entry.item.bot.id;
+        const nodeSuffix = entry.isLocal ? '' : ` · ${entry.nodeId}`;
+        const title = `${botName}${nodeSuffix}`;
+        const body =
+          entry.item.last_message_preview ||
+          t('bots.notify_new_message', { name: botName });
+        if (canBrowserNotify) {
+          try {
+            const n = new Notification(title, {
+              body,
+              tag: `anix-bot-${trig.key}-${trig.lastMessageId ?? trig.unreadCount}`,
+            });
+            n.onclick = () => {
+              window.focus();
+              handleSelectBot(entry.item.bot.id, entry.hostNodeId);
+              n.close();
+            };
+          } catch {
+            // Ignore browser notification errors in restricted environments.
+          }
+        }
+        if (displayPrefs.desktopNotifySound && !playedChime) {
+          playNotificationChime('reply');
+          playedChime = true;
+        }
+      }
+    }
+  }, [
+    botsList,
+    activeView,
+    activeBotKeyForNotify,
+    displayPrefs.desktopNotifications,
+    displayPrefs.desktopNotifySound,
+    handleSelectBot,
+    t,
+  ]);
+
   const composerElement = (variant: 'hero' | 'docked') => (
     <Composer
       variant={variant}
@@ -2533,6 +2687,7 @@ export function App() {
             bots={botsList}
             botsLoading={botsLoading}
             onRefreshBots={(target) => refreshBotsList(target)}
+            onMarkBotRead={handleMarkBotRead}
             pinnedNavIds={pinnedRailIdSet}
             onTogglePinBot={handleTogglePinBot}
             onBindBotSession={handleBindBotSession}

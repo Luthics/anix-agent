@@ -14116,6 +14116,51 @@ textarea.anix-input {
   color: var(--anix-alias-state-business-primary);
 }
 
+.anix-bots-roster-pill.unread {
+  min-width: 17px;
+  justify-content: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+  background: var(--anix-alias-state-business-primary);
+  color: #ffffff;
+}
+
+.anix-bots-roster-item.active .anix-bots-roster-pill.unread {
+  background: var(--anix-alias-state-business-primary);
+  color: #ffffff;
+}
+
+.anix-bots-roster-time {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--anix-alias-label-caption);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.anix-bots-roster-preview {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--anix-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.anix-bots-roster-item.has-unread .anix-bots-roster-name {
+  font-weight: 630;
+}
+
+.anix-bots-roster-item.has-unread .anix-bots-roster-preview {
+  color: var(--anix-alias-label-secondary);
+}
+
 /* Right Detail Canvas */
 .anix-bots-canvas {
   flex: 1;

@@ -433,6 +433,9 @@ pub struct WorkbenchEngine {
     host_gen: Arc<AtomicU64>,
     /// Monotonic generation bumped on every `ServerEvent::SessionsChanged` for `/api/sessions` ETag.
     sessions_gen: Arc<AtomicU64>,
+    /// Monotonic generation bumped whenever Always-On Bots change (new `bot say`, `mark_read`, CRUD)
+    /// so cross-node `ws?mode=events` streams push instant bot unread refreshes across the Hive.
+    bots_gen: Arc<AtomicU64>,
     /// Single-flight guard coalescing concurrent background `anix models --json` refreshes.
     models_refresh_in_flight: Arc<AtomicBool>,
     /// Single-flight guard coalescing periodic background retention sweeps.
@@ -701,6 +704,7 @@ impl WorkbenchEngine {
             plugins_dir,
             host_gen: Arc::new(AtomicU64::new(1)),
             sessions_gen: Arc::new(AtomicU64::new(1)),
+            bots_gen: Arc::new(AtomicU64::new(1)),
             models_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             retention_in_flight: Arc::new(AtomicBool::new(false)),
             retention_last_check_unix: Arc::new(AtomicU64::new(0)),
@@ -724,6 +728,19 @@ impl WorkbenchEngine {
     /// Monotonic sessions-list generation used for `ETag` / `304 Not Modified` on `GET /api/sessions`.
     pub fn sessions_generation(&self) -> u64 {
         self.sessions_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonic Always-On Bot generation propagated over `ws?mode=events` for cross-node unread sync.
+    pub fn bots_generation(&self) -> u64 {
+        self.bots_gen.load(Ordering::Acquire)
+    }
+
+    /// Bump `bots_gen` and wake event subscribers (`ws?mode=events`) so remote gateways see new
+    /// Bot messages and read-cursor changes immediately without polling.
+    pub fn bump_bots_generation(&self) -> u64 {
+        let next = self.bots_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.emit(ServerEvent::SessionsChanged);
+        next
     }
 
     /// Broadcast an external host event (used by the daemon workflow supervisor to publish

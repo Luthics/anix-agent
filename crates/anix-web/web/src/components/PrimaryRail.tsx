@@ -193,6 +193,11 @@ export function PrimaryRail({
     [bots],
   );
 
+  const totalBotUnread = useMemo(
+    () => bots.reduce((acc, b) => acc + (b.item.unread_count ?? 0), 0),
+    [bots],
+  );
+
   const handleTogglePin = (navId: string) => {
     const next = togglePinSidebarNav(
       installedPlugins,
@@ -227,6 +232,7 @@ export function PrimaryRail({
 
     if (item.kind === 'bot') {
       const hostHint = !item.isLocal ? ` · ${item.nodeId}` : '';
+      const count = item.pendingRequests + item.unreadCount;
       return {
         label: item.name,
         title: withSc(`${item.name} (@${item.botId}${hostHint})`),
@@ -235,8 +241,8 @@ export function PrimaryRail({
           activeView === 'bots' &&
           activeBotId === item.botId &&
           (activeBotNodeId ?? null) === (item.hostNodeId ?? null),
-        badge: item.pendingRequests > 0 ? String(item.pendingRequests) : null,
-        badgeTone: item.pendingRequests > 0 ? 'warn' : null,
+        badge: count > 0 ? (count > 99 ? '99+' : String(count)) : null,
+        badgeTone: item.pendingRequests > 0 ? 'warn' : item.unreadCount > 0 ? 'accent' : null,
         statusDot: item.state,
         onActivate: () => onSelectBot(item.botId, item.hostNodeId),
       };
@@ -325,7 +331,8 @@ export function PrimaryRail({
     }
 
     switch (item.view) {
-      case 'bots':
+      case 'bots': {
+        const totalBotBadge = totalPendingBotRequests + totalBotUnread;
         return {
           label: t('nav.bots'),
           title: withSc(t('sidebar.bots_tip')),
@@ -337,11 +344,13 @@ export function PrimaryRail({
                 ? `bot:${activeBotNodeId}:${activeBotId ?? ''}`
                 : `bot:${activeBotId ?? ''}`,
             ),
-          badge: totalPendingBotRequests > 0 ? String(totalPendingBotRequests) : null,
-          badgeTone: totalPendingBotRequests > 0 ? 'warn' : null,
+          badge: totalBotBadge > 0 ? (totalBotBadge > 99 ? '99+' : String(totalBotBadge)) : null,
+          badgeTone:
+            totalPendingBotRequests > 0 ? 'warn' : totalBotUnread > 0 ? 'accent' : null,
           statusDot: null,
           onActivate: () => onChangeView('bots'),
         };
+      }
       case 'schedules':
         return {
           label: t('nav.schedules'),

@@ -74,6 +74,8 @@ pub struct ClusterEventHub {
     idle_grace: Duration,
     /// `node_id` -> `(canonical_sessions_json, sessions)`
     cached_sessions: RwLock<HashMap<String, (String, Vec<SessionListItem>)>>,
+    /// `node_id` -> last seen `bots_gen` (monotonic per-node Bot unread/message revision).
+    cached_bots_gen: RwLock<HashMap<String, u64>>,
     /// `plugin_id` -> (`menu_id` or `""` for single-entry root -> badge state).
     plugin_badges: RwLock<BTreeMap<String, BTreeMap<String, PluginBadgeState>>>,
 }
@@ -99,6 +101,7 @@ impl ClusterEventHub {
             plugins_rev: AtomicU64::new(0),
             idle_grace,
             cached_sessions: RwLock::new(HashMap::new()),
+            cached_bots_gen: RwLock::new(HashMap::new()),
             plugin_badges: RwLock::new(BTreeMap::new()),
         }
     }
@@ -249,6 +252,41 @@ impl ClusterEventHub {
             .to_string();
             let _ = self.broadcast_tx.send(payload);
         }
+    }
+
+    /// Broadcast a lightweight `node_bots_changed` SSE frame whenever `bots_gen` advances on a
+    /// local or remote node (e.g. new `bot say`, `mark_read`, Bot CRUD) so every connected browser
+    /// refreshes that node's Bot unread counts in real time.
+    pub fn notify_node_bots_changed(&self, node_id: &str, bots_gen: u64) {
+        let changed = {
+            let mut guard = self
+                .cached_bots_gen
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard.get(node_id).copied();
+            if prev == Some(bots_gen) {
+                false
+            } else {
+                guard.insert(node_id.to_owned(), bots_gen);
+                // Suppress synthetic initial seed notification (`prev.is_none() && bots_gen <= 1`).
+                prev.is_some() || bots_gen > 1
+            }
+        };
+        if changed && self.subscribers.load(Ordering::Acquire) > 0 {
+            let payload = serde_json::json!({
+                "type": "node_bots_changed",
+                "node_id": node_id,
+                "bots_gen": bots_gen,
+            })
+            .to_string();
+            let _ = self.broadcast_tx.send(payload);
+        }
+    }
+
+    /// Convenience helper for local Bot mutations (`bot say`, `mark_read`, CRUD).
+    pub fn notify_local_bots_changed(&self, state: &AppState, bots_gen: u64) {
+        let local_id = Self::local_node_id(state);
+        self.notify_node_bots_changed(&local_id, bots_gen);
     }
 
     /// Remove an offline remote node from the cache and emit `node_offline`.
@@ -627,17 +665,20 @@ enum RemoteWsOutcome {
     Disconnected,
 }
 
-fn parse_events_ws_text(text: &str) -> Result<Option<Vec<SessionListItem>>, RemoteWsOutcome> {
+fn parse_events_ws_text(
+    text: &str,
+) -> Result<Option<(Vec<SessionListItem>, Option<u64>)>, RemoteWsOutcome> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
         return Ok(None);
     };
     let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
         "sessions_snapshot" => {
+            let bots_gen = val.get("bots_gen").and_then(|v| v.as_u64());
             if let Some(arr) = val.get("sessions")
                 && let Ok(list) = serde_json::from_value::<Vec<SessionListItem>>(arr.clone())
             {
-                return Ok(Some(list));
+                return Ok(Some((list, bots_gen)));
             }
             Ok(None)
         }
@@ -661,7 +702,12 @@ where
     while !stop.load(Ordering::Relaxed) {
         match tokio::time::timeout(Duration::from_secs(60), upstream_ws.next()).await {
             Ok(Some(Ok(TungMsg::Text(txt)))) => match parse_events_ws_text(txt.as_str()) {
-                Ok(Some(list)) => hub.update_node_sessions(peer_id, list),
+                Ok(Some((list, bots_gen))) => {
+                    hub.update_node_sessions(peer_id, list);
+                    if let Some(bg) = bots_gen {
+                        hub.notify_node_bots_changed(peer_id, bg);
+                    }
+                }
                 Ok(None) => {}
                 Err(outcome) => {
                     let _ = upstream_ws.send(TungMsg::Close(None)).await;
@@ -791,7 +837,12 @@ async fn connect_and_watch_remote_events_ws(
                         break;
                     };
                     match parse_events_ws_text(&text) {
-                        Ok(Some(list)) => hub.update_node_sessions(peer_id, list),
+                        Ok(Some((list, bots_gen))) => {
+                            hub.update_node_sessions(peer_id, list);
+                            if let Some(bg) = bots_gen {
+                                hub.notify_node_bots_changed(peer_id, bg);
+                            }
+                        }
                         Ok(None) => {}
                         Err(outcome) => {
                             tunnel.close();
@@ -1076,8 +1127,13 @@ mod tests {
 
     #[test]
     fn events_ws_parser_distinguishes_sessions_snapshot_and_legacy_snapshot() {
-        let ok = parse_events_ws_text(r#"{"type":"sessions_snapshot","gen":3,"sessions":[]}"#);
-        assert!(matches!(ok, Ok(Some(ref v)) if v.is_empty()));
+        let ok = parse_events_ws_text(
+            r#"{"type":"sessions_snapshot","gen":3,"bots_gen":7,"sessions":[]}"#,
+        );
+        assert!(matches!(ok, Ok(Some((ref v, Some(7)))) if v.is_empty()));
+
+        let ok_no_bots = parse_events_ws_text(r#"{"type":"sessions_snapshot","gen":3,"sessions":[]}"#);
+        assert!(matches!(ok_no_bots, Ok(Some((ref v, None))) if v.is_empty()));
 
         let legacy = parse_events_ws_text(r#"{"type":"snapshot","snapshot":{"session_id":"s-1"}}"#);
         assert!(matches!(legacy, Err(RemoteWsOutcome::LegacyPeer)));

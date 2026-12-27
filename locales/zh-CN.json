@@ -1036,6 +1036,8 @@
     "bots.goal_added_toast": "已添加小目标",
     "bots.goal_deleted_toast": "已删除目标",
     "bots.roster_goals": "{count} 个目标",
+    "bots.roster_unread": "{count} 条未读消息",
+    "bots.notify_new_message": "{name} 发来新消息",
     "bots.hidden_bg_hint": "已静默隐藏 {count} 次后台唤醒",
     "bots.back_to_bot": "返回 Bot 对话",
     "bots.back_to_bot_tip": "返回该 Bot 的极简纯对话界面",

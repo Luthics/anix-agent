@@ -1757,6 +1757,10 @@ export interface BotListItemDto {
   scheduled_timers: number;
   trigger_count: number;
   memory_bytes: number;
+  unread_count?: number;
+  last_message_id?: string | null;
+  last_message_at?: string | null;
+  last_message_preview?: string | null;
   can_approve?: boolean;
   can_manage?: boolean;
 }

@@ -785,6 +785,57 @@ pub fn default_bots_dir() -> PathBuf {
         .join("bots")
 }
 
+/// Persistent per-bot read cursor stored at `bots/<id>/read_state.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotReadState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_ts: Option<String>,
+    #[serde(default)]
+    pub last_read_unix: i64,
+}
+
+/// Summary of a bot's durable `Proactive` (`bot say`) messages & unread count for roster display.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMessageSummary {
+    pub unread_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
+}
+
+/// Maximum Unicode scalar characters kept in [`BotMessageSummary::last_message_preview`].
+pub const MAX_BOT_MESSAGE_PREVIEW_CHARS: usize = 80;
+
+/// Compress a `BotMessage` into a clean 1-line plain-text preview (~80 chars, stripping Markdown).
+pub fn summarize_bot_message_preview(msg: &BotMessage) -> Option<String> {
+    let raw = if !msg.text.trim().is_empty() {
+        msg.text.as_str()
+    } else if let Some(ref title) = msg.title
+        && !title.trim().is_empty()
+    {
+        title.as_str()
+    } else {
+        return None;
+    };
+    let clean = crate::session::summarize_reply_preview(raw)?;
+    let count = clean.chars().count();
+    if count <= MAX_BOT_MESSAGE_PREVIEW_CHARS {
+        return Some(clean);
+    }
+    let truncated: String = clean
+        .chars()
+        .take(MAX_BOT_MESSAGE_PREVIEW_CHARS.saturating_sub(1))
+        .collect();
+    Some(format!("{}…", truncated.trim_end()))
+}
+
 /// Filesystem-backed store for `BotSpec`, `MEMORY.md`, and crash-safe Maildir inboxes/timers.
 #[derive(Debug, Clone)]
 pub struct BotStore {
@@ -822,6 +873,10 @@ impl BotStore {
 
     pub fn messages_path(&self, id: &str) -> PathBuf {
         self.bot_dir(id).join("messages.jsonl")
+    }
+
+    pub fn read_state_path(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("read_state.json")
     }
 
     pub fn inbox_dir(&self, id: &str) -> PathBuf {
@@ -897,6 +952,12 @@ impl BotStore {
         if !mem_path.exists() {
             let initial = format!("# {} Memory\n\n", normalized.name);
             let _ = write_file_atomic_0600(&mem_path, initial.as_bytes());
+        }
+        // For brand-new bots with no `messages.jsonl` yet, seed an empty `read_state.json`
+        // so the very first proactive `bot say` message is counted as unread (1).
+        let read_path = self.read_state_path(&clean);
+        if !read_path.exists() && !self.messages_path(&clean).exists() {
+            let _ = self.save_read_state(&clean, &BotReadState::default());
         }
         Ok(())
     }
@@ -1531,6 +1592,23 @@ impl BotStore {
         let clean = validate_bot_id(bot_id)?;
         self.ensure_bot_layout(&clean)?;
         let mut existing = self.list_messages(&clean, MAX_BOT_MESSAGES_RETAINED + 100);
+        // Legacy-upgrade guard: if this bot pre-dates `read_state.json` and already had historical
+        // proactive messages on disk, anchor its read baseline to the prior latest proactive
+        // message BEFORE appending new messages so old history never floods as unread while the
+        // newly appended proactive message immediately counts as unread.
+        if !self.read_state_path(&clean).exists() {
+            let baseline = existing
+                .iter()
+                .rev()
+                .find(|m| m.kind == BotMessageKind::Proactive)
+                .map(|m| BotReadState {
+                    last_read_message_id: Some(m.id.clone()),
+                    last_read_ts: Some(m.ts.clone()),
+                    last_read_unix: m.created_at_unix,
+                })
+                .unwrap_or_default();
+            let _ = self.save_read_state(&clean, &baseline);
+        }
         existing.extend(msgs.iter().cloned());
         if existing.len() > MAX_BOT_MESSAGES_RETAINED {
             let drop_n = existing.len() - MAX_BOT_MESSAGES_RETAINED;
@@ -1571,6 +1649,120 @@ impl BotStore {
             all.drain(..drop_n);
         }
         all
+    }
+
+    pub fn load_read_state(&self, bot_id: &str) -> Option<BotReadState> {
+        let clean = validate_bot_id(bot_id).ok()?;
+        let raw = fs::read_to_string(self.read_state_path(&clean)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save_read_state(&self, bot_id: &str, state: &BotReadState) -> Result<(), String> {
+        let clean = validate_bot_id(bot_id)?;
+        self.ensure_bot_layout(&clean)?;
+        let raw = serde_json::to_vec_pretty(state)
+            .map_err(|e| format!("failed encoding read_state.json for `{clean}`: {e}"))?;
+        write_file_atomic_0600(&self.read_state_path(&clean), &raw)
+            .map_err(|e| format!("failed writing read_state.json for `{clean}`: {e}"))
+    }
+
+    /// Compute unread `Proactive` (`bot say`) message count + latest message preview/timestamp.
+    ///
+    /// Legacy-safe: if a bot has no `read_state.json` yet, seeds the read cursor to the current
+    /// latest `Proactive` message so upgrading never floods historical messages as unread.
+    pub fn message_summary(&self, bot_id: &str) -> BotMessageSummary {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return BotMessageSummary::default();
+        };
+        let all = self.list_messages(&clean, MAX_BOT_MESSAGES_RETAINED);
+        let proactive: Vec<&BotMessage> = all
+            .iter()
+            .filter(|m| m.kind == BotMessageKind::Proactive)
+            .collect();
+        let Some(latest) = proactive.last().copied() else {
+            return BotMessageSummary::default();
+        };
+
+        let read_state = match self.load_read_state(&clean) {
+            Some(st) => st,
+            None => {
+                // First time reading a legacy bot without `read_state.json`: anchor baseline to
+                // the latest existing message so legacy history stays read (`unread_count = 0`).
+                let seeded = BotReadState {
+                    last_read_message_id: Some(latest.id.clone()),
+                    last_read_ts: Some(latest.ts.clone()),
+                    last_read_unix: latest.created_at_unix,
+                };
+                if self.spec_path(&clean).is_file() {
+                    let _ = self.save_read_state(&clean, &seeded);
+                }
+                seeded
+            }
+        };
+
+        let unread_count = if let Some(ref rid) = read_state.last_read_message_id {
+            if let Some(pos) = proactive.iter().rposition(|m| m.id == *rid) {
+                proactive.len().saturating_sub(pos + 1)
+            } else {
+                proactive
+                    .iter()
+                    .filter(|m| m.created_at_unix > read_state.last_read_unix)
+                    .count()
+            }
+        } else if read_state.last_read_unix > 0 {
+            proactive
+                .iter()
+                .filter(|m| m.created_at_unix > read_state.last_read_unix)
+                .count()
+        } else {
+            proactive.len()
+        };
+
+        BotMessageSummary {
+            unread_count,
+            last_message_id: Some(latest.id.clone()),
+            last_message_at: Some(latest.ts.clone()),
+            last_message_unix: Some(latest.created_at_unix),
+            last_message_preview: summarize_bot_message_preview(latest),
+        }
+    }
+
+    /// Advance the bot's persistent read cursor (`bots/<id>/read_state.json`) up to `up_to_message_id`
+    /// (or the latest `Proactive` message when omitted).
+    pub fn mark_read(
+        &self,
+        bot_id: &str,
+        up_to_message_id: Option<&str>,
+    ) -> Result<BotReadState, String> {
+        let clean = validate_bot_id(bot_id)?;
+        if !self.spec_path(&clean).is_file() {
+            return Err(format!("bot `{clean}` does not exist"));
+        }
+        let all = self.list_messages(&clean, MAX_BOT_MESSAGES_RETAINED);
+        let proactive: Vec<&BotMessage> = all
+            .iter()
+            .filter(|m| m.kind == BotMessageKind::Proactive)
+            .collect();
+        let target = up_to_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|needle| proactive.iter().rev().find(|m| m.id == needle).copied())
+            .or_else(|| proactive.last().copied());
+
+        let state = match target {
+            Some(msg) => BotReadState {
+                last_read_message_id: Some(msg.id.clone()),
+                last_read_ts: Some(msg.ts.clone()),
+                last_read_unix: msg.created_at_unix,
+            },
+            None => BotReadState {
+                last_read_message_id: None,
+                last_read_ts: Some(now_rfc3339()),
+                last_read_unix: now_unix_secs(),
+            },
+        };
+        self.save_read_state(&clean, &state)?;
+        Ok(state)
     }
 
     /// Return the latest up to `max_items` archived user/assistant messages immediately preceding
@@ -2237,5 +2429,80 @@ mod tests {
         assert!(st2.contains("note v2"));
         // Runtime + identity stay byte-identical across memory/goal updates!
         assert_eq!(build_bot_identity_context(&bot, mem_path), id1);
+    }
+
+    #[test]
+    fn bot_unread_read_state_handles_legacy_upgrade_new_messages_and_mark_read() {
+        let (dir, store) = temp_store("unread");
+        // 1. Brand-new bot: first proactive message immediately counts as unread = 1.
+        let bot = BotSpec::new("fresh", "Fresh Bot").unwrap();
+        store.save(&bot).unwrap();
+        assert_eq!(store.message_summary("fresh").unread_count, 0);
+
+        let m1 = BotMessage::new(
+            "fresh",
+            BotMessageKind::Proactive,
+            "**Build finished** for `anix-web` — all 149 tests passed cleanly.",
+        );
+        store.append_message(&m1).unwrap();
+        let sum1 = store.message_summary("fresh");
+        assert_eq!(sum1.unread_count, 1);
+        assert_eq!(sum1.last_message_id.as_deref(), Some(m1.id.as_str()));
+        assert!(
+            sum1.last_message_preview
+                .as_deref()
+                .unwrap_or("")
+                .contains("Build finished")
+        );
+        assert!(
+            !sum1
+                .last_message_preview
+                .as_deref()
+                .unwrap_or("")
+                .contains("**")
+        );
+
+        let m2 = BotMessage::new("fresh", BotMessageKind::Proactive, "Second update");
+        store.append_message(&m2).unwrap();
+        assert_eq!(store.message_summary("fresh").unread_count, 2);
+
+        // Non-proactive archive/rollover messages never inflate unread count.
+        let arch = BotMessage::new("fresh", BotMessageKind::ArchiveUser, "Old human msg");
+        store.append_message(&arch).unwrap();
+        assert_eq!(store.message_summary("fresh").unread_count, 2);
+
+        // mark_read clears unread to 0 and persists across calls.
+        let rs = store.mark_read("fresh", None).unwrap();
+        assert_eq!(rs.last_read_message_id.as_deref(), Some(m2.id.as_str()));
+        assert_eq!(store.message_summary("fresh").unread_count, 0);
+
+        // Subsequent message increments back to 1.
+        let m3 = BotMessage::new("fresh", BotMessageKind::Proactive, "Third update");
+        store.append_message(&m3).unwrap();
+        assert_eq!(store.message_summary("fresh").unread_count, 1);
+
+        // 2. Legacy bot (messages.jsonl exists on disk, NO read_state.json yet):
+        //    upgrading must NOT flood historical messages as unread!
+        let legacy = BotSpec::new("legacy", "Legacy Bot").unwrap();
+        store.save(&legacy).unwrap();
+        let old1 = BotMessage::new("legacy", BotMessageKind::Proactive, "Historical 1");
+        let old2 = BotMessage::new("legacy", BotMessageKind::Proactive, "Historical 2");
+        store.append_message(&old1).unwrap();
+        store.append_message(&old2).unwrap();
+        // Simulate pre-upgrade state by deleting `read_state.json`.
+        let _ = fs::remove_file(store.read_state_path("legacy"));
+        assert!(!store.read_state_path("legacy").exists());
+
+        // Reading summary on legacy bot seeds baseline -> 0 unread (zero historical flood).
+        assert_eq!(store.message_summary("legacy").unread_count, 0);
+
+        // 3. Legacy bot that receives a new message BEFORE anyone reads summary:
+        //    only the brand-new message counts as unread (1), not the old history.
+        let _ = fs::remove_file(store.read_state_path("legacy"));
+        let post_upgrade = BotMessage::new("legacy", BotMessageKind::Proactive, "New after upgrade");
+        store.append_message(&post_upgrade).unwrap();
+        assert_eq!(store.message_summary("legacy").unread_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

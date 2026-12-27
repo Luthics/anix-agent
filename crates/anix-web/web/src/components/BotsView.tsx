@@ -90,6 +90,12 @@ interface BotsViewProps {
   bots: ClusterBotEntry[];
   botsLoading?: boolean;
   onRefreshBots: (targetHostNodeId?: string | null | 'all') => Promise<void>;
+  /** Mark a bot's proactive messages as read (persisted on its host node). */
+  onMarkBotRead: (
+    botId: string,
+    hostNodeId: string | null,
+    messageId?: string | null,
+  ) => Promise<void>;
   /** Pinned nav IDs in the PrimaryRail so any bot (local or remote) can be pinned/unpinned directly. */
   pinnedNavIds: ReadonlySet<string>;
   onTogglePinBot: (botId: string, hostNodeId?: string | null) => void;
@@ -163,6 +169,7 @@ export function BotsView({
   bots: clusterBots,
   botsLoading = false,
   onRefreshBots,
+  onMarkBotRead,
   pinnedNavIds,
   onTogglePinBot,
   onBindBotSession,
@@ -303,6 +310,11 @@ export function BotsView({
     [clusterBots, rosterNodeFilter],
   );
 
+  const distinctVisibleNodeCount = useMemo(
+    () => new Set(visibleBots.map((e) => e.nodeId)).size,
+    [visibleBots],
+  );
+
   const selectedEntry = useMemo(
     () =>
       selectedBotId
@@ -429,6 +441,63 @@ export function BotsView({
     [botGoals],
   );
   const botMessages = useMemo(() => detail?.messages ?? [], [detail?.messages]);
+  const latestProactiveMessageId = useMemo(() => {
+    for (let i = botMessages.length - 1; i >= 0; i -= 1) {
+      if (botMessages[i]?.kind === 'proactive') {
+        return botMessages[i]!.id;
+      }
+    }
+    return selectedEntry?.item.last_message_id ?? detail?.last_message_id ?? null;
+  }, [botMessages, detail?.last_message_id, selectedEntry?.item.last_message_id]);
+
+  // Automatically clear unread state when viewing a Bot in a visible foreground tab
+  // (including when new proactive messages arrive live or when returning to the tab).
+  const lastMarkedReadRef = useRef<Map<string, string>>(new Map());
+  const selectedUnreadCount = Math.max(
+    selectedEntry?.item.unread_count ?? 0,
+    detail?.bot.id === selectedBotId ? (detail?.unread_count ?? 0) : 0,
+  );
+  useEffect(() => {
+    if (!selectedBotId) return;
+    const bKey = botEntryKey(effectiveNodeId, selectedBotId);
+    const cursorToken = latestProactiveMessageId ?? '__none__';
+
+    const syncMarkReadIfVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const alreadyMarked = lastMarkedReadRef.current.get(bKey);
+      const needsRead =
+        selectedUnreadCount > 0 ||
+        (latestProactiveMessageId !== null &&
+          alreadyMarked !== undefined &&
+          alreadyMarked !== cursorToken);
+      if (!needsRead) {
+        if (alreadyMarked === undefined && latestProactiveMessageId !== null) {
+          lastMarkedReadRef.current.set(bKey, cursorToken);
+        }
+        return;
+      }
+      if (alreadyMarked === cursorToken && selectedUnreadCount === 0) return;
+      lastMarkedReadRef.current.set(bKey, cursorToken);
+      void onMarkBotRead(selectedBotId, effectiveNodeId, latestProactiveMessageId);
+      setDetail((prev) =>
+        prev && prev.bot.id === selectedBotId ? { ...prev, unread_count: 0 } : prev,
+      );
+    };
+
+    syncMarkReadIfVisible();
+    document.addEventListener('visibilitychange', syncMarkReadIfVisible);
+    window.addEventListener('focus', syncMarkReadIfVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', syncMarkReadIfVisible);
+      window.removeEventListener('focus', syncMarkReadIfVisible);
+    };
+  }, [
+    selectedBotId,
+    effectiveNodeId,
+    selectedUnreadCount,
+    latestProactiveMessageId,
+    onMarkBotRead,
+  ]);
   const timerById = useMemo(() => {
     const map = new Map<string, number>();
     for (const tm of detail?.timers ?? []) {
@@ -1002,7 +1071,11 @@ export function BotsView({
               const active = botEntryMatches(entry, selectedBotId, effectiveNodeId);
               const isPinned = pinnedNavIds.has(botNavId(item.bot.id, entry.hostNodeId));
               const showNodeTag =
-                onlineGateways.length > 1 && rosterNodeFilter === null && !entry.isLocal;
+                distinctVisibleNodeCount > 1 && rosterNodeFilter === null && !entry.isLocal;
+              const unreadCount = item.unread_count ?? 0;
+              const pendingReqs = item.pending_requests ?? 0;
+              const lastTime = item.last_message_at ? fmtRelativeTime(item.last_message_at) : '';
+              const previewText = item.last_message_preview?.trim() || '';
               return (
                 <div
                   key={botEntryKey(entry.hostNodeId, item.bot.id)}
@@ -1014,7 +1087,7 @@ export function BotsView({
                       onSelectBot(item.bot.id, entry.hostNodeId);
                       if (isMobile) setMobileRosterOpen(false);
                     }}
-                    className={`anix-bots-roster-item${active ? ' active' : ''}`}
+                    className={`anix-bots-roster-item${active ? ' active' : ''}${unreadCount > 0 ? ' has-unread' : ''}`}
                   >
                     <span className="anix-bots-avatar">
                       <Bot size={16} strokeWidth={1.8} />
@@ -1024,24 +1097,32 @@ export function BotsView({
                       <span className="anix-bots-roster-top">
                         <span className="anix-bots-roster-name">{item.bot.name}</span>
                         <span className="anix-bots-roster-badges">
-                          {(item.open_goals_count ?? 0) > 0 && (
-                            <span
-                              className="anix-bots-roster-pill goal"
-                              title={t('bots.roster_goals', { count: item.open_goals_count ?? 0 })}
-                            >
-                              <Target size={9.5} />
-                              <span>{item.open_goals_count}</span>
+                          {lastTime && (
+                            <span className="anix-bots-roster-time">{lastTime}</span>
+                          )}
+                          {pendingReqs > 0 && (
+                            <span className="anix-bots-roster-pill warn">
+                              {pendingReqs > 99 ? '99+' : pendingReqs}
                             </span>
                           )}
-                          {(item.pending_requests ?? 0) > 0 && (
-                            <span className="anix-bots-roster-pill warn">
-                              {item.pending_requests}
+                          {unreadCount > 0 && (
+                            <span
+                              className="anix-bots-roster-pill unread"
+                              title={t('bots.roster_unread', { count: unreadCount })}
+                            >
+                              {unreadCount > 99 ? '99+' : unreadCount}
                             </span>
                           )}
                         </span>
                       </span>
                       <span className="anix-bots-roster-meta-row">
-                        <span className="anix-bots-roster-slug">@{item.bot.id}</span>
+                        {previewText ? (
+                          <span className="anix-bots-roster-preview" title={previewText}>
+                            {previewText}
+                          </span>
+                        ) : (
+                          <span className="anix-bots-roster-slug">@{item.bot.id}</span>
+                        )}
                         {showNodeTag && (
                           <span className="anix-bots-node-pill" title={entry.nodeId}>
                             <Server size={9.5} />
