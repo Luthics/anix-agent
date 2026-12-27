@@ -54,6 +54,7 @@ import {
   writeLegacyDraft,
 } from '../lib/draftSync';
 import { useI18n } from '../lib/i18n';
+import { resolveComposerDelivery } from '../lib/composerDelivery';
 import type { SendKeyMode } from '../hooks/useDisplayPrefs';
 import type {
   ApprovalPolicy,
@@ -84,6 +85,10 @@ interface ComposerProps {
   onOpenNewModal: () => void;
   compactMetrics?: boolean;
   sendKeyMode?: SendKeyMode;
+  /** Default delivery mode when sending while the worker is busy (`queue` for regular chat, `steer` for Bot chat). */
+  defaultBusyDelivery?: PromptDelivery;
+  /** Hide redundant steer/queue switch buttons in queued items when the surface sends via direct steer by default. */
+  hideBusyDeliverySwitch?: boolean;
   externalInsert?: { id: number; text: string; mode: 'quote' | 'replace' } | null;
   onConsumeExternalInsert?: () => void;
   sending?: boolean;
@@ -186,6 +191,8 @@ export function Composer({
   onOpenNewModal,
   compactMetrics = false,
   sendKeyMode = 'mod_enter',
+  defaultBusyDelivery = 'queue',
+  hideBusyDeliverySwitch = false,
   externalInsert = null,
   onConsumeExternalInsert,
   sending = false,
@@ -811,7 +818,7 @@ export function Composer({
     }
   };
 
-  const handleSend = async (delivery: PromptDelivery = 'queue') => {
+  const handleSend = async (delivery?: PromptDelivery) => {
     if (!snapshot || sending || uploading) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
@@ -836,8 +843,11 @@ export function Composer({
     draftDirtyRef.current = false;
 
     const mediaIds = attachments.map((a) => a.id);
-    const effectiveDelivery: PromptDelivery =
-      delivery === 'steer' && isBusy && !isBootingAcp && supportsNativeSteer ? 'steer' : 'queue';
+    const effectiveDelivery = resolveComposerDelivery(delivery, defaultBusyDelivery, {
+      isBusy,
+      isBootingAcp,
+      supportsNativeSteer,
+    });
     const sent = await onSend(trimmed, mediaIds, effectiveDelivery);
     if (!sent) {
       // Preserve draft both locally and on daemon if delivery failed.
@@ -1150,7 +1160,11 @@ export function Composer({
               const menuOpen = openQueueMenuId === item.id;
               const isHumanItem = item.origin?.kind === 'human';
               const canSteerItem = Boolean(
-                supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued,
+                !hideBusyDeliverySwitch &&
+                  supportsNativeSteer &&
+                  isBusy &&
+                  !isBootingAcp &&
+                  onSteerQueued,
               );
               const originKind =
                 item.origin?.kind === 'subagent' && item.origin.event === 'approval_required'
@@ -1658,9 +1672,11 @@ export function Composer({
               ? `Initializing ${acpProfile} ACP bridge — type to queue your first prompt…`
               : isBusy
                 ? supportsNativeSteer
-                  ? sendKeyMode === 'enter'
-                    ? 'Type to queue next message… (Enter queues · ⌥M sends now)'
-                    : 'Type to queue next message… (⌘/Ctrl+Enter queues · ⌥M sends now)'
+                  ? defaultBusyDelivery === 'steer'
+                    ? t('composer.busy_steer_placeholder')
+                    : sendKeyMode === 'enter'
+                      ? 'Type to queue next message… (Enter queues · ⌥M sends now)'
+                      : 'Type to queue next message… (⌘/Ctrl+Enter queues · ⌥M sends now)'
                   : 'Type to queue next message for after this turn…'
                 : 'Ask anything, type / for commands or @ for files…'
           }
@@ -2300,15 +2316,17 @@ export function Composer({
               type="button"
               className="anix-circle-send"
               disabled={!canSend}
-              onClick={() => void handleSend('queue')}
+              onClick={() => void handleSend()}
               title={
                 sending
                   ? 'Sending message…'
                   : isBusy
                     ? supportsNativeSteer
-                      ? sendKeyMode === 'enter'
-                        ? 'Queue next message (Enter · ⌥M to send immediately)'
-                        : 'Queue next message (Ctrl/⌘+Enter · ⌥M to send immediately)'
+                      ? defaultBusyDelivery === 'steer'
+                        ? t('composer.busy_steer_send_tip')
+                        : sendKeyMode === 'enter'
+                          ? 'Queue next message (Enter · ⌥M to send immediately)'
+                          : 'Queue next message (Ctrl/⌘+Enter · ⌥M to send immediately)'
                       : sendKeyMode === 'enter'
                         ? 'Queue next message for after this turn (Enter)'
                         : 'Queue next message for after this turn (Ctrl/⌘+Enter)'

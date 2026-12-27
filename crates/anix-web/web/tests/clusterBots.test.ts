@@ -24,6 +24,8 @@ function mkEntry(
     name?: string;
     state?: BotRuntimeState;
     pendingRequests?: number;
+    unreadCount?: number;
+    createdAt?: string;
   } = {},
 ): ClusterBotEntry {
   const isLocal = opts.isLocal ?? false;
@@ -44,14 +46,16 @@ function mkEntry(
         idle_sleep_secs: 300,
         muted_in_sidebar: true,
       },
-      created_at: '2026-12-27T00:00:00Z',
+      created_at: opts.createdAt ?? '2026-12-27T00:00:00Z',
       updated_at: '2026-12-27T00:00:00Z',
+      wake_count: 0,
     },
     state: opts.state ?? 'sleeping',
     worker_alive: opts.state === 'awake' || opts.state === 'running',
     busy: opts.state === 'running',
     pending_inbox: 0,
     pending_requests: opts.pendingRequests ?? 0,
+    unread_count: opts.unreadCount ?? 0,
     open_goals_count: 1,
     scheduled_timers: 0,
     trigger_count: 0,
@@ -79,20 +83,66 @@ describe('Cluster-wide Bot aggregation helpers', () => {
     expect(botEntryMatches(cloudAssistant, 'assistant', null)).toBe(false);
   });
 
-  test('sorts pending requests first, then active state, then local before remote', () => {
-    const sorted = sortClusterBots([
-      mkEntry('vm-0-2-centos', 'b-sleep', { state: 'sleeping' }),
-      mkEntry('cdn-01', 'c-running', { state: 'running' }),
-      mkEntry('luthicszhao-mb3', 'a-local', { isLocal: true, state: 'sleeping' }),
-      mkEntry('cdn-01', 'd-urgent', { state: 'sleeping', pendingRequests: 2 }),
+  test('sorts strictly by static stable keys (local -> node -> created_at -> name/id) and never jumps on state/pending/unread changes', () => {
+    const baseOrder = sortClusterBots([
+      mkEntry('vm-0-2-centos', 'b-sleep', {
+        state: 'sleeping',
+        createdAt: '2026-12-20T00:00:00Z',
+      }),
+      mkEntry('cdn-01', 'c-newer', {
+        state: 'running',
+        unreadCount: 9,
+        createdAt: '2026-12-26T00:00:00Z',
+      }),
+      mkEntry('luthicszhao-mb3', 'a-local', {
+        isLocal: true,
+        state: 'sleeping',
+        createdAt: '2026-12-25T00:00:00Z',
+      }),
+      mkEntry('cdn-01', 'd-older', {
+        state: 'sleeping',
+        pendingRequests: 0,
+        createdAt: '2026-12-21T00:00:00Z',
+      }),
     ]);
 
-    expect(sorted.map((e) => `${e.nodeId}/${e.item.bot.id}`)).toEqual([
-      'cdn-01/d-urgent',
-      'cdn-01/c-running',
+    expect(baseOrder.map((e) => `${e.nodeId}/${e.item.bot.id}`)).toEqual([
       'luthicszhao-mb3/a-local',
+      'cdn-01/d-older',
+      'cdn-01/c-newer',
       'vm-0-2-centos/b-sleep',
     ]);
+
+    // Flipping states, pending_requests, and unread_count must keep the EXACT same roster order.
+    const mutatedOrder = sortClusterBots([
+      mkEntry('vm-0-2-centos', 'b-sleep', {
+        state: 'running',
+        pendingRequests: 5,
+        unreadCount: 12,
+        createdAt: '2026-12-20T00:00:00Z',
+      }),
+      mkEntry('cdn-01', 'c-newer', {
+        state: 'disabled',
+        pendingRequests: 3,
+        unreadCount: 0,
+        createdAt: '2026-12-26T00:00:00Z',
+      }),
+      mkEntry('luthicszhao-mb3', 'a-local', {
+        isLocal: true,
+        state: 'awake',
+        createdAt: '2026-12-25T00:00:00Z',
+      }),
+      mkEntry('cdn-01', 'd-older', {
+        state: 'running',
+        pendingRequests: 1,
+        unreadCount: 4,
+        createdAt: '2026-12-21T00:00:00Z',
+      }),
+    ]);
+
+    expect(mutatedOrder.map((e) => `${e.nodeId}/${e.item.bot.id}`)).toEqual(
+      baseOrder.map((e) => `${e.nodeId}/${e.item.bot.id}`),
+    );
   });
 
   test('filters by node or shows all nodes when nodeFilter is null', () => {

@@ -133,6 +133,8 @@ export const EN_MESSAGES = {
   'composer.steer_now': 'Steer',
   'composer.steer_now_long': 'Steer now',
   'composer.steer_now_tip': 'Steer immediately into current turn without cancelling (⌥M)',
+  'composer.busy_steer_placeholder': 'Message the running bot directly…',
+  'composer.busy_steer_send_tip': 'Send directly to guide the running turn',
   'composer.next_turn': 'Next turn',
   'composer.next_step': 'Next step',
   'composer.edit_to_draft': 'Edit (move back to input)',
@@ -353,6 +355,13 @@ export const EN_MESSAGES = {
   'settings.display_send_key': 'Send shortcut',
   'settings.display_send_key_mod_desc': '⌘/Ctrl+Enter sends message; Enter inserts a newline',
   'settings.display_send_key_enter_desc': 'Enter sends message; Shift+Enter inserts a newline',
+  'settings.display_bot_delivery': 'Bot busy delivery',
+  'settings.display_bot_delivery_steer': 'Steer',
+  'settings.display_bot_delivery_queue': 'Queue',
+  'settings.display_bot_delivery_steer_desc':
+    'Guide a busy bot directly without switching between steer and queue',
+  'settings.display_bot_delivery_queue_desc':
+    'Queue follow-up messages behind the current turn (use ⌥M to steer)',
   'settings.display_desktop_notify': 'Desktop completion notifications',
   'settings.display_desktop_notify_desc':
     'Show native OS notifications for approvals, questions, and completed replies across all Hive nodes when the tab is hidden or unfocused',

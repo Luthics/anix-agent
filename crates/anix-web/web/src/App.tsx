@@ -1352,16 +1352,14 @@ export function App() {
         kind: 'plugin',
         pluginId: activePluginId,
         menuId: activePluginMenuId,
-        subpath: activePluginSubpath,
+        subpath: null,
         label: menu?.label || plug?.name || activePluginId,
         icon: menu?.icon ?? plug?.icon ?? null,
-        subtitle: activePluginSubpath || undefined,
       });
     }
   }, [
     activePluginId,
     activePluginMenuId,
-    activePluginSubpath,
     activeView,
     botNodeId,
     botsList,
@@ -2292,6 +2290,8 @@ export function App() {
       }}
       compactMetrics={displayPrefs.compactMetrics}
       sendKeyMode={displayPrefs.sendKeyMode}
+      defaultBusyDelivery={activeView === 'bots' ? displayPrefs.botBusyDelivery : 'queue'}
+      hideBusyDeliverySwitch={activeView === 'bots' && displayPrefs.botBusyDelivery === 'steer'}
       externalInsert={composerExternalInsert}
       onConsumeExternalInsert={() => setComposerExternalInsert(null)}
       sending={sendingPrompt}

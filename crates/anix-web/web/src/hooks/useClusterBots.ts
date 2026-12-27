@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchBots } from '../api';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
-import type { BotListItemDto, BotRuntimeState, GlobalMeshNode } from '../types';
+import type { BotListItemDto, GlobalMeshNode } from '../types';
 
 export interface ClusterBotEntry {
   /** `null` means the local daemon (`activeNodeId === null`); otherwise the remote Hive gateway ID. */
@@ -25,34 +25,27 @@ export function botEntryMatches(
   return entry.item.bot.id === botId && (entry.hostNodeId ?? null) === (hostNodeId ?? null);
 }
 
-function statePriority(state: BotRuntimeState): number {
-  switch (state) {
-    case 'running':
-      return 3;
-    case 'awake':
-      return 2;
-    case 'sleeping':
-      return 1;
-    case 'disabled':
-      return 0;
-  }
+function createdAtOrderKey(createdAt?: string | null): number {
+  if (!createdAt || !createdAt.trim()) return Number.MAX_SAFE_INTEGER;
+  const ms = Date.parse(createdAt);
+  return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
 }
 
 /**
- * Deterministic cluster-wide ordering:
- * 1. Bots with pending requests first (highest pending count first)
- * 2. Active/awake bots before sleeping/disabled
- * 3. Local host first, then alphabetical by nodeId, then name/id
+ * Deterministic, strictly static cluster-wide ordering (never jumps on runtime state,
+ * unread messages, or pending requests):
+ * 1. Local host first, then alphabetical by nodeId
+ * 2. Creation timestamp ascending (oldest first; missing timestamps last)
+ * 3. Display name, then stable bot ID tie-breaker
  */
 export function sortClusterBots(entries: readonly ClusterBotEntry[]): ClusterBotEntry[] {
   return [...entries].sort((a, b) => {
-    const reqDiff = (b.item.pending_requests ?? 0) - (a.item.pending_requests ?? 0);
-    if (reqDiff !== 0) return reqDiff;
-    const stateDiff = statePriority(b.item.state) - statePriority(a.item.state);
-    if (stateDiff !== 0) return stateDiff;
     if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
     const nodeDiff = a.nodeId.localeCompare(b.nodeId);
     if (nodeDiff !== 0) return nodeDiff;
+    const createdDiff =
+      createdAtOrderKey(a.item.bot.created_at) - createdAtOrderKey(b.item.bot.created_at);
+    if (createdDiff !== 0) return createdDiff;
     const nameDiff = (a.item.bot.name || a.item.bot.id).localeCompare(
       b.item.bot.name || b.item.bot.id,
     );

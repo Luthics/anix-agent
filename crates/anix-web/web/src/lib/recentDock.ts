@@ -137,19 +137,55 @@ export function removeRecentDockItem(
   return current.filter((item) => item.id !== id);
 }
 
-/** Filter out items already pinned in the upper rail so the recent dock stays high-signal. */
+/**
+ * Filter out items already pinned in the upper rail or currently shown in the active overflow
+ * capsule below `More`, so the same module/plugin never appears twice in the sidebar.
+ */
 export function selectVisibleRecentDockItems(
   items: readonly RecentDockItem[],
   pinnedNavIds: ReadonlySet<string>,
   limit = 5,
+  activeOverflowNavId: string | null = null,
 ): RecentDockItem[] {
+  const excludedNavIds = new Set<string>(pinnedNavIds);
+  if (activeOverflowNavId) {
+    excludedNavIds.add(activeOverflowNavId);
+  }
+
+  // Track plugins already represented in the upper rail (pinned or active overflow):
+  // - `excludedRootPluginIds`: root-level `plugin:<id>` entries (covers all subpaths & menus)
+  // - `excludedAnyPluginIds`: any `plugin:<id>` or `plugin:<id>:<menu>` (covers rootless items)
+  const excludedRootPluginIds = new Set<string>();
+  const excludedAnyPluginIds = new Set<string>();
+  for (const navId of excludedNavIds) {
+    if (!navId.startsWith('plugin:')) continue;
+    const rest = navId.slice('plugin:'.length);
+    const colon = rest.indexOf(':');
+    if (colon < 0) {
+      if (rest) {
+        excludedRootPluginIds.add(rest);
+        excludedAnyPluginIds.add(rest);
+      }
+    } else {
+      const rootId = rest.slice(0, colon);
+      if (rootId) excludedAnyPluginIds.add(rootId);
+    }
+  }
+
   const out: RecentDockItem[] = [];
+  const seenPluginLabels = new Set<string>();
   for (const item of items) {
-    if (item.kind !== 'session' && pinnedNavIds.has(item.id)) continue;
-    // Also skip plugin root recent if its exact nav ID (without subpath) is pinned and no subpath
-    if (item.kind === 'plugin' && !item.subpath) {
+    if (item.kind !== 'session' && excludedNavIds.has(item.id)) continue;
+    if (item.kind === 'plugin') {
       const pid = pinnableNavIdForRecent(item);
-      if (pid && pinnedNavIds.has(pid)) continue;
+      if (pid && excludedNavIds.has(pid)) continue;
+      if (excludedRootPluginIds.has(item.pluginId)) continue;
+      if (!item.menuId && excludedAnyPluginIds.has(item.pluginId)) continue;
+      // Collapse duplicate subpath entries that share the same plugin nav root & display label
+      // (e.g. legacy localStorage rows from navigating subroutes of a single-menu plugin).
+      const dedupKey = `${pid ?? `plugin:${item.pluginId}`}::${item.label.trim().toLowerCase()}`;
+      if (seenPluginLabels.has(dedupKey)) continue;
+      seenPluginLabels.add(dedupKey);
     }
     out.push(item);
     if (out.length >= limit) break;

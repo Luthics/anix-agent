@@ -71,6 +71,7 @@ import {
   COMPACT_MODE_PATCH,
   isCompactModeEnabled,
   STANDARD_MODE_PATCH,
+  type BotBusyDeliveryMode,
   type ChatWidthPreset,
   type DisplayPrefs,
   type FoldedRepliesMode,
@@ -1564,6 +1565,36 @@ export function SettingsModal({
                         type="button"
                         className={`anix-disp-seg-btn${displayPrefs.sendKeyMode === val ? ' active' : ''}`}
                         onClick={() => onUpdateDisplayPrefs({ sendKeyMode: val })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">
+                      {t('settings.display_bot_delivery')}
+                    </span>
+                    <span className="anix-disp-row-desc">
+                      {displayPrefs.botBusyDelivery === 'steer'
+                        ? t('settings.display_bot_delivery_steer_desc')
+                        : t('settings.display_bot_delivery_queue_desc')}
+                    </span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        ['steer', t('settings.display_bot_delivery_steer')],
+                        ['queue', t('settings.display_bot_delivery_queue')],
+                      ] as const satisfies ReadonlyArray<readonly [BotBusyDeliveryMode, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.botBusyDelivery === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ botBusyDelivery: val })}
                       >
                         {label}
                       </button>

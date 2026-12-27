@@ -7,6 +7,7 @@ export type ChatWidthPreset = 'default' | 'wide' | 'full';
 export type TranscriptMode = 'compact' | 'standard' | 'detailed';
 export type FoldedRepliesMode = 'all' | 'final';
 export type SendKeyMode = 'mod_enter' | 'enter';
+export type BotBusyDeliveryMode = 'steer' | 'queue';
 
 export interface DisplayPrefs {
   /** Time window for showing agents on the Hive honeycomb canvas (`24h` default). Busy / pending / unread agents are always shown. */
@@ -49,6 +50,8 @@ export interface DisplayPrefs {
   trackAttention: boolean;
   /** Composer submit shortcut (`mod_enter` = ⌘/Ctrl+Enter, `enter` = Enter / Shift+Enter newline). */
   sendKeyMode: SendKeyMode;
+  /** Default delivery mode when messaging a busy Bot (`steer` guides immediately; `queue` waits for turn end). */
+  botBusyDelivery: BotBusyDeliveryMode;
   /** Trigger browser desktop notifications when the tab is hidden or window unfocused. */
   desktopNotifications: boolean;
   /** Play a soft synthesized chime alongside browser desktop notifications. */
@@ -77,6 +80,7 @@ export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
   expandToolsByDefault: false,
   trackAttention: true,
   sendKeyMode: 'mod_enter',
+  botBusyDelivery: 'steer',
   desktopNotifications: false,
   desktopNotifySound: true,
   visualUi: true,
@@ -144,6 +148,7 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
     const validTranscriptModes: TranscriptMode[] = ['compact', 'standard', 'detailed'];
     const validFoldedReplies: FoldedRepliesMode[] = ['all', 'final'];
     const validSendKeys: SendKeyMode[] = ['mod_enter', 'enter'];
+    const validBotDeliveries: BotBusyDeliveryMode[] = ['steer', 'queue'];
     const validFontSizes = [13, 14, 15] as const;
     const validCodeSizes = [11, 12, 13] as const;
     const expandThinkingByDefault =
@@ -220,6 +225,9 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
       sendKeyMode: validSendKeys.includes(parsed.sendKeyMode as SendKeyMode)
         ? (parsed.sendKeyMode as SendKeyMode)
         : DEFAULT_DISPLAY_PREFS.sendKeyMode,
+      botBusyDelivery: validBotDeliveries.includes(parsed.botBusyDelivery as BotBusyDeliveryMode)
+        ? (parsed.botBusyDelivery as BotBusyDeliveryMode)
+        : DEFAULT_DISPLAY_PREFS.botBusyDelivery,
       desktopNotifications:
         typeof parsed.desktopNotifications === 'boolean'
           ? parsed.desktopNotifications

@@ -183,11 +183,6 @@ export function PrimaryRail({
     [resolvedNav.pinned],
   );
 
-  const visibleRecent = useMemo(
-    () => selectVisibleRecentDockItems(recentItems, pinnedIdSet, 5),
-    [recentItems, pinnedIdSet],
-  );
-
   const totalPendingBotRequests = useMemo(
     () => bots.reduce((acc, b) => acc + (b.item.pending_requests ?? 0), 0),
     [bots],
@@ -440,6 +435,17 @@ export function PrimaryRail({
       activePluginMenuId,
       activeSettingsSection,
     ],
+  );
+
+  const visibleRecent = useMemo(
+    () =>
+      selectVisibleRecentDockItems(
+        recentItems,
+        pinnedIdSet,
+        5,
+        activeOverflowItem?.id ?? null,
+      ),
+    [recentItems, pinnedIdSet, activeOverflowItem?.id],
   );
 
   const isDark =
