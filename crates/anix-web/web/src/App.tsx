@@ -62,6 +62,7 @@ import {
   formatPluginAttentionId,
   type PluginDynamicAttention,
 } from './lib/attentionTargets';
+import { isBotSessionBound } from './lib/botViewState';
 import { copyTextToClipboard } from './lib/clipboard';
 import { cleanSessionTitle } from './lib/format';
 import {
@@ -110,6 +111,7 @@ import type {
   GlobalMeshNode,
   InstalledPluginDto,
   PluginNotifyDto,
+  SessionSnapshot,
 } from './types';
 
 const STARTERS = [
@@ -246,7 +248,11 @@ export function App() {
     loadRecentDockItems(),
   );
   const [sessionQuestions, setSessionQuestions] = useState<AsyncQuestionDto[]>([]);
-  const [activeBotTargetSessionId, setActiveBotTargetSessionId] = useState<string | null>(null);
+  const [activeBotBinding, setActiveBotBinding] = useState<{
+    botId: string;
+    hostNodeId: string | null;
+    sessionId: string | null;
+  } | null>(null);
   const [promoteBotOpen, setPromoteBotOpen] = useState(false);
   const [botRefreshTick, setBotRefreshTick] = useState(0);
   const [pluginAttention, setPluginAttention] = useState<PluginDynamicAttention | null>(null);
@@ -770,11 +776,32 @@ export function App() {
     return snapshot?.session_id ? 'anix' : null;
   }, [activeAttentionSessionMeta, snapshot?.import_source, snapshot?.session_id]);
 
+  const effectiveBotNodeId =
+    botNodeId && botNodeId !== localGatewayId ? botNodeId : null;
+
   const activeAttentionBotEntry = useMemo(() => {
     if (activeView !== 'bots' || !selectedBotId) return null;
-    const effectiveBotNode = botNodeId && botNodeId !== localGatewayId ? botNodeId : null;
-    return botsList.find((e) => botEntryMatches(e, selectedBotId, effectiveBotNode)) ?? null;
-  }, [activeView, selectedBotId, botNodeId, localGatewayId, botsList]);
+    return botsList.find((e) => botEntryMatches(e, selectedBotId, effectiveBotNodeId)) ?? null;
+  }, [activeView, selectedBotId, effectiveBotNodeId, botsList]);
+
+  const activeBotTargetSessionId = useMemo(() => {
+    if (activeView !== 'bots' || !selectedBotId) return null;
+    if (
+      activeBotBinding &&
+      activeBotBinding.botId === selectedBotId &&
+      activeBotBinding.hostNodeId === effectiveBotNodeId &&
+      activeBotBinding.sessionId
+    ) {
+      return activeBotBinding.sessionId;
+    }
+    return activeAttentionBotEntry?.item.bot.session_id ?? null;
+  }, [
+    activeView,
+    selectedBotId,
+    activeBotBinding,
+    effectiveBotNodeId,
+    activeAttentionBotEntry,
+  ]);
 
   const activeAttentionPlugin = useMemo(
     () =>
@@ -1407,19 +1434,32 @@ export function App() {
   );
 
   const handleBindBotSession = useCallback(
-    (hostNodeId: string | null, sessionId: string | null) => {
-      setActiveBotTargetSessionId(sessionId);
+    (botId: string | null, hostNodeId: string | null, sessionId: string | null) => {
+      const normalizedHost =
+        hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
+      setActiveBotBinding(
+        botId ? { botId, hostNodeId: normalizedHost, sessionId } : null,
+      );
       if (!sessionId) return;
-      if (hostNodeId === activeNodeId) {
+      const normalizedActiveNode =
+        activeNodeId && activeNodeId !== localGatewayId ? activeNodeId : null;
+      if (normalizedHost === normalizedActiveNode) {
         if (snapshot?.session_id !== sessionId) {
           selectSession(sessionId);
         }
       } else {
-        primeTargetSession(hostNodeId, sessionId);
-        handleSwitchNode(hostNodeId);
+        primeTargetSession(normalizedHost, sessionId);
+        handleSwitchNode(normalizedHost);
       }
     },
-    [activeNodeId, snapshot?.session_id, selectSession, primeTargetSession, handleSwitchNode],
+    [
+      localGatewayId,
+      activeNodeId,
+      snapshot?.session_id,
+      selectSession,
+      primeTargetSession,
+      handleSwitchNode,
+    ],
   );
 
   const handleSelectBot = useCallback(
@@ -2435,89 +2475,110 @@ export function App() {
     t,
   ]);
 
-  const composerElement = (variant: 'hero' | 'docked') => (
-    <Composer
-      variant={variant}
-      host={host}
-      snapshot={snapshot}
-      fallbackModel={activeSessionMeta?.model}
-      activeNodeId={activeNodeId}
-      localNodeId={clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? null}
-      clusterBots={botsList}
-      currentBotKey={
-        activeView === 'bots' && selectedBotId ? botEntryKey(botNodeId, selectedBotId) : null
-      }
-      gateways={hiveMesh.gateways}
-      recentDirs={recentDirs}
-      onSelectNode={handleSwitchNode}
-      onSelectDirectory={(dir) => {
-        const acpProf =
-          snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : undefined;
-        void createNewSession({
-          acp_profile: acpProf,
-          cwd: dir,
-          policy: snapshot?.policy,
-        })
-          .then(() => pushToast(`Opened workspace: ${dir}`, 'info'))
-          .catch((e: Error) => pushToast(e.message, 'error'));
-      }}
-      onOpenHiveView={() => handleChangeView('hive')}
-      onOpenNewModal={() => {
-        setNewModalTab('new');
-        setNewModalNodeId(activeNodeId);
-        setNewModalOpen(true);
-      }}
-      compactMetrics={displayPrefs.compactMetrics}
-      sendKeyMode={displayPrefs.sendKeyMode}
-      defaultBusyDelivery={activeView === 'bots' ? displayPrefs.botBusyDelivery : 'queue'}
-      hideBusyDeliverySwitch={activeView === 'bots' && displayPrefs.botBusyDelivery === 'steer'}
-      externalInsert={composerExternalInsert}
-      onConsumeExternalInsert={() => setComposerExternalInsert(null)}
-      sending={sendingPrompt}
-      onSyncDraft={syncSessionDraft}
-      onSend={handleSend}
-      onSteerQueued={handleSteerQueued}
-      onCancelQueued={handleCancelQueued}
-      onSlashCommand={handleSlashCommand}
-      onInterrupt={() => {
-        if (!snapshot) return;
-        sendCommand({
-          type: 'interrupt',
-          session_id: snapshot.session_id,
-          worker_id: snapshot.focused_worker,
-        });
-      }}
-      onSetModel={(model, effort) => {
-        if (!snapshot) return;
-        sendCommand({
-          type: 'set_model',
-          session_id: snapshot.session_id,
-          model,
-          effort,
-        });
-      }}
-      onRefreshModels={handleRefreshModels}
-      refreshingModels={refreshingModels}
-      onSetPolicy={(policy, mode) => {
-        if (!snapshot) return;
-        sendCommand({
-          type: 'set_policy',
-          session_id: snapshot.session_id,
-          policy,
-          ...(mode ? { mode } : {}),
-        });
-      }}
-      onCompact={() => {
-        if (!snapshot) return;
-        sendCommand({
-          type: 'compact',
-          session_id: snapshot.session_id,
-          worker_id: snapshot.focused_worker,
-        });
-      }}
-      onError={(msg) => pushToast(msg, 'error')}
-    />
-  );
+  const composerElement = (
+    variant: 'hero' | 'docked',
+    overrides?: {
+      snapshot?: SessionSnapshot | null;
+      activeNodeId?: string | null;
+      fallbackCwd?: string | null;
+      fallbackModel?: string | null;
+      targetSessionId?: string | null;
+      binding?: boolean;
+    },
+  ) => {
+    const effectiveSnapshot =
+      overrides && 'snapshot' in overrides ? (overrides.snapshot ?? null) : snapshot;
+    const effectiveNode =
+      overrides && 'activeNodeId' in overrides ? (overrides.activeNodeId ?? null) : activeNodeId;
+    return (
+      <Composer
+        variant={variant}
+        host={host}
+        snapshot={effectiveSnapshot}
+        fallbackModel={overrides?.fallbackModel ?? activeSessionMeta?.model}
+        fallbackCwd={overrides?.fallbackCwd}
+        targetSessionId={overrides?.targetSessionId}
+        binding={overrides?.binding}
+        activeNodeId={effectiveNode}
+        localNodeId={clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? null}
+        clusterBots={botsList}
+        currentBotKey={
+          activeView === 'bots' && selectedBotId ? botEntryKey(botNodeId, selectedBotId) : null
+        }
+        gateways={hiveMesh.gateways}
+        recentDirs={recentDirs}
+        onSelectNode={handleSwitchNode}
+        onSelectDirectory={(dir) => {
+          const acpProf =
+            effectiveSnapshot?.capabilities.kind.type === 'acp'
+              ? effectiveSnapshot.capabilities.kind.profile
+              : undefined;
+          void createNewSession({
+            acp_profile: acpProf,
+            cwd: dir,
+            policy: effectiveSnapshot?.policy,
+          })
+            .then(() => pushToast(`Opened workspace: ${dir}`, 'info'))
+            .catch((e: Error) => pushToast(e.message, 'error'));
+        }}
+        onOpenHiveView={() => handleChangeView('hive')}
+        onOpenNewModal={() => {
+          setNewModalTab('new');
+          setNewModalNodeId(effectiveNode);
+          setNewModalOpen(true);
+        }}
+        compactMetrics={displayPrefs.compactMetrics}
+        sendKeyMode={displayPrefs.sendKeyMode}
+        defaultBusyDelivery={activeView === 'bots' ? displayPrefs.botBusyDelivery : 'queue'}
+        hideBusyDeliverySwitch={activeView === 'bots' && displayPrefs.botBusyDelivery === 'steer'}
+        externalInsert={composerExternalInsert}
+        onConsumeExternalInsert={() => setComposerExternalInsert(null)}
+        sending={sendingPrompt}
+        onSyncDraft={syncSessionDraft}
+        onSend={effectiveSnapshot ? handleSend : () => false}
+        onSteerQueued={effectiveSnapshot ? handleSteerQueued : () => false}
+        onCancelQueued={effectiveSnapshot ? handleCancelQueued : () => false}
+        onSlashCommand={effectiveSnapshot ? handleSlashCommand : () => false}
+        onInterrupt={() => {
+          if (!effectiveSnapshot) return;
+          sendCommand({
+            type: 'interrupt',
+            session_id: effectiveSnapshot.session_id,
+            worker_id: effectiveSnapshot.focused_worker,
+          });
+        }}
+        onSetModel={(model, effort) => {
+          if (!effectiveSnapshot) return;
+          sendCommand({
+            type: 'set_model',
+            session_id: effectiveSnapshot.session_id,
+            model,
+            effort,
+          });
+        }}
+        onRefreshModels={handleRefreshModels}
+        refreshingModels={refreshingModels}
+        onSetPolicy={(policy, mode) => {
+          if (!effectiveSnapshot) return;
+          sendCommand({
+            type: 'set_policy',
+            session_id: effectiveSnapshot.session_id,
+            policy,
+            ...(mode ? { mode } : {}),
+          });
+        }}
+        onCompact={() => {
+          if (!effectiveSnapshot) return;
+          sendCommand({
+            type: 'compact',
+            session_id: effectiveSnapshot.session_id,
+            worker_id: effectiveSnapshot.focused_worker,
+          });
+        }}
+        onError={(msg) => pushToast(msg, 'error')}
+      />
+    );
+  };
 
   const pinnedRailIdSet = useMemo(() => {
     const resolved = resolveSidebarNav(
@@ -2542,12 +2603,15 @@ export function App() {
     [allClusterSessions],
   );
 
-  const activeBotSessionBound = Boolean(
-    activeView === 'bots' &&
-      selectedBotId &&
-      activeBotTargetSessionId &&
-      snapshot?.session_id === activeBotTargetSessionId,
-  );
+  const activeBotSessionBound = isBotSessionBound({
+    activeView,
+    selectedBotId,
+    targetSessionId: activeBotTargetSessionId,
+    targetHostNodeId: effectiveBotNodeId,
+    activeNodeId,
+    localGatewayId,
+    snapshotSessionId: snapshot?.session_id,
+  });
 
   return (
     <div className={`anix-frame${railDragging || sidebarDragging ? ' is-resizing-col' : ''}`}>
@@ -2903,7 +2967,17 @@ export function App() {
                 </>
               ) : null
             }
-            liveComposerSlot={activeBotSessionBound ? composerElement('docked') : null}
+            liveComposerSlot={composerElement('docked', {
+              snapshot: activeBotSessionBound ? snapshot : null,
+              activeNodeId: effectiveBotNodeId,
+              fallbackCwd: activeAttentionBotEntry?.item.bot.binding.cwd ?? null,
+              fallbackModel:
+                activeAttentionBotEntry?.item.bot.binding.model ||
+                activeAttentionBotEntry?.item.bot.binding.acp_profile ||
+                null,
+              targetSessionId: activeBotTargetSessionId,
+              binding: Boolean(activeBotTargetSessionId) && !activeBotSessionBound,
+            })}
             onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
             onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}
             refreshTick={botRefreshTick + notifications.length}

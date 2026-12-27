@@ -73,6 +73,11 @@ interface ComposerProps {
   host: HostInfo | null;
   snapshot: SessionSnapshot | null;
   fallbackModel?: string | null;
+  fallbackCwd?: string | null;
+  /** Target session ID while its live WebSocket snapshot is still binding (keeps draft isolation & preserves typing). */
+  targetSessionId?: string | null;
+  /** True while waiting for an existing session's live WebSocket snapshot to bind (keeps full Composer mounted without flashing fallback UI). */
+  binding?: boolean;
   activeNodeId: string | null;
   localNodeId?: string | null;
   clusterBots?: ClusterBotEntry[];
@@ -179,6 +184,9 @@ export function Composer({
   host,
   snapshot,
   fallbackModel,
+  fallbackCwd,
+  targetSessionId,
+  binding = false,
   activeNodeId,
   localNodeId,
   clusterBots,
@@ -210,11 +218,13 @@ export function Composer({
   onError,
 }: ComposerProps) {
   const { t } = useI18n();
-  const initialDraftKey = makeDraftKey(activeNodeId, snapshot?.session_id);
+  const initialDraftKey = makeDraftKey(activeNodeId, snapshot?.session_id ?? targetSessionId);
   const initialServerDrafts = typeof snapshot?.draft_rev === 'number';
   const initialText = initialServerDrafts
     ? (snapshot?.draft_text ?? '')
-    : readLegacyDraft(initialDraftKey);
+    : binding && !snapshot
+      ? ''
+      : readLegacyDraft(initialDraftKey);
   const [text, setText] = useState(initialText);
   const [cursor, setCursor] = useState(initialText.length);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
@@ -251,7 +261,9 @@ export function Composer({
   }, [snapshot]);
 
   const sessionId = snapshot?.session_id;
-  const draftKey = makeDraftKey(activeNodeId, sessionId);
+  const draftSessionId = sessionId ?? targetSessionId ?? undefined;
+  const isBindingDraft = Boolean(binding && !snapshot && targetSessionId);
+  const draftKey = makeDraftKey(activeNodeId, draftSessionId);
   const supportsServerDraft = typeof snapshot?.draft_rev === 'number';
   const serverDraftText = snapshot?.draft_text ?? '';
   const serverDraftRev = snapshot?.draft_rev ?? 0;
@@ -264,12 +276,14 @@ export function Composer({
     sessionId: string | null;
     nodeId: string | null;
     supportsServer: boolean;
+    isBinding: boolean;
   }>({
-    sessionId: sessionId ?? null,
+    sessionId: draftSessionId ?? null,
     nodeId: activeNodeId,
     supportsServer: supportsServerDraft,
+    isBinding: isBindingDraft,
   });
-  const lastAppliedDraftRevRef = useRef(serverDraftRev);
+  const lastAppliedDraftRevRef = useRef(isBindingDraft ? -1 : serverDraftRev);
   const draftDebounceRef = useRef<number | null>(null);
   const onSyncDraftRef = useRef(onSyncDraft);
   onSyncDraftRef.current = onSyncDraft;
@@ -282,11 +296,11 @@ export function Composer({
   };
 
   const flushDraftFor = (
-    meta: { sessionId: string | null; nodeId: string | null; supportsServer: boolean },
+    meta: { sessionId: string | null; nodeId: string | null; supportsServer: boolean; isBinding?: boolean },
     rawValue: string,
   ) => {
     clearDraftDebounce();
-    if (!meta.sessionId) return;
+    if (!meta.sessionId || meta.isBinding) return;
     const normalized = normalizeDraftText(rawValue);
     if (meta.supportsServer) {
       onSyncDraftRef.current?.(meta.sessionId, normalized, meta.nodeId);
@@ -298,6 +312,12 @@ export function Composer({
   const scheduleDraftSync = (nextValue: string, immediate = false) => {
     const meta = lastDraftMetaRef.current;
     if (!meta.sessionId) return;
+    if (meta.isBinding) {
+      // Preserve text typed during the brief cross-node WS bind window; once snapshot binds,
+      // the effect below keeps it and syncs it to the daemon.
+      draftDirtyRef.current = true;
+      return;
+    }
     if (!meta.supportsServer) {
       writeLegacyDraft(makeDraftKey(meta.nodeId, meta.sessionId), nextValue);
       draftDirtyRef.current = false;
@@ -328,15 +348,21 @@ export function Composer({
     const prevMeta = lastDraftMetaRef.current;
     const sessionChanged = prevKey !== draftKey;
 
-    if (sessionChanged && prevKey && (draftDirtyRef.current || draftDebounceRef.current !== null)) {
+    if (
+      sessionChanged &&
+      prevKey &&
+      !prevMeta.isBinding &&
+      (draftDirtyRef.current || draftDebounceRef.current !== null)
+    ) {
       flushDraftFor(prevMeta, textRef.current);
     }
 
     lastDraftKeyRef.current = draftKey;
     lastDraftMetaRef.current = {
-      sessionId: sessionId ?? null,
+      sessionId: draftSessionId ?? null,
       nodeId: activeNodeId,
       supportsServer: supportsServerDraft,
+      isBinding: isBindingDraft,
     };
 
     if (!draftKey) {
@@ -351,15 +377,39 @@ export function Composer({
       return;
     }
 
-    if (!supportsServerDraft) {
+    if (isBindingDraft) {
+      clearDraftDebounce();
       if (sessionChanged) {
+        if (textRef.current !== '') {
+          textRef.current = '';
+          setText('');
+          setCursor(0);
+        }
+        setPaletteDismissed(false);
+        draftDirtyRef.current = false;
+        lastAppliedDraftRevRef.current = -1;
+      }
+      return;
+    }
+
+    if (!supportsServerDraft) {
+      if (sessionChanged || (prevMeta.isBinding && !draftDirtyRef.current)) {
         const restored = readLegacyDraft(draftKey);
         textRef.current = restored;
         setText(restored);
         setCursor(restored.length);
         setPaletteDismissed(restored.length > 0);
         draftDirtyRef.current = false;
+      } else if (prevMeta.isBinding && draftDirtyRef.current) {
+        writeLegacyDraft(draftKey, textRef.current);
+        draftDirtyRef.current = false;
       }
+      return;
+    }
+
+    if (prevMeta.isBinding && !sessionChanged && draftDirtyRef.current) {
+      lastAppliedDraftRevRef.current = serverDraftRev;
+      scheduleDraftSync(textRef.current);
       return;
     }
 
@@ -381,7 +431,15 @@ export function Composer({
         setPaletteDismissed(decision.nextText.length > 0);
       }
     }
-  }, [draftKey, sessionId, activeNodeId, supportsServerDraft, serverDraftText, serverDraftRev]);
+  }, [
+    draftKey,
+    draftSessionId,
+    activeNodeId,
+    supportsServerDraft,
+    isBindingDraft,
+    serverDraftText,
+    serverDraftRev,
+  ]);
 
   // Flush any pending debounced draft on unmount (e.g. switching to Hive/Usage or hero <-> docked).
   useEffect(() => {
@@ -802,6 +860,7 @@ export function Composer({
   };
 
   const handleFiles = async (files: FileList | File[]) => {
+    if (binding) return;
     const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
     if (imgs.length === 0) return;
     setUploading(true);
@@ -1082,14 +1141,18 @@ export function Composer({
     );
   };
 
-  const activeCwd = snapshot?.cwd || host?.cwd || '';
+  const activeCwd = snapshot?.cwd || fallbackCwd || host?.cwd || '';
   const folderName = useMemo(() => folderBaseName(activeCwd, 'Workspace'), [activeCwd]);
 
   const localGw = gateways.find((g) => g.is_local);
   const activeDeviceLabel = activeNodeId ? activeNodeId : t('common.this_computer');
 
   return (
-    <div ref={rootRef} className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
+    <div
+      ref={rootRef}
+      className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}`}
+      data-binding={binding && !snapshot ? 'true' : undefined}
+    >
       {/* Unified tucked top shelf: optional Plan Drawer + Queue Drawer + Device/Folder bar */}
       <div
         className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}${showPlanDrawer ? ' has-plan' : ''}`}
@@ -1844,7 +1907,7 @@ export function Composer({
               type="button"
               className="anix-circle-add"
               title={t('composer.attach_image_tip')}
-              disabled={uploading}
+              disabled={uploading || binding}
               onClick={() => fileInputRef.current?.click()}
             >
               {uploading ? (
@@ -2320,7 +2383,9 @@ export function Composer({
               title={
                 sending
                   ? 'Sending message…'
-                  : isBusy
+                  : binding && !snapshot
+                    ? t('composer.connecting_session')
+                    : isBusy
                     ? supportsNativeSteer
                       ? defaultBusyDelivery === 'steer'
                         ? t('composer.busy_steer_send_tip')

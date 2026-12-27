@@ -140,6 +140,7 @@
     "composer.stop_generation": "停止生成 (SIGINT)",
     "composer.stop_and_return_queue": "停止当前轮次并将排队消息退回输入框 (SIGINT)",
     "composer.send_tip": "发送消息 (Enter / ⌘Enter)",
+    "composer.connecting_session": "正在连接会话…",
     "composer.queue_origin_agent": "Agent",
     "composer.queue_origin_subagent": "子 Agent",
     "composer.queue_origin_approval": "审批",

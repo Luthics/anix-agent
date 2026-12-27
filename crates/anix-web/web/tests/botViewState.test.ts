@@ -1,0 +1,179 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  isBotSessionBound,
+  normalizeBotHostNodeId,
+  resolveBotComposerMode,
+  shouldShowMobileFullBotRoster,
+} from '../src/lib/botViewState';
+
+describe('botViewState: composer mode & no fallback flash', () => {
+  test('uses legacy cold_starter ONLY when bot has no session_id', () => {
+    expect(resolveBotComposerMode({ botSessionId: null, liveChatBound: false })).toBe(
+      'cold_starter',
+    );
+    expect(resolveBotComposerMode({ botSessionId: undefined, liveChatBound: false })).toBe(
+      'cold_starter',
+    );
+    expect(resolveBotComposerMode({ botSessionId: '   ', liveChatBound: false })).toBe(
+      'cold_starter',
+    );
+    // Even if liveChatBound were somehow true without a session id, stay safe.
+    expect(resolveBotComposerMode({ botSessionId: '', liveChatBound: true })).toBe('cold_starter');
+  });
+
+  test('never falls back to cold_starter while a warm Bot session is binding over WS', () => {
+    expect(resolveBotComposerMode({ botSessionId: 's-0c097a4c52', liveChatBound: false })).toBe(
+      'binding',
+    );
+    expect(resolveBotComposerMode({ botSessionId: 's-0c097a4c52', liveChatBound: true })).toBe(
+      'live',
+    );
+  });
+});
+
+describe('botViewState: strict session binding guard', () => {
+  test('requires matching view, bot, session_id, and normalized host node', () => {
+    expect(
+      isBotSessionBound({
+        activeView: 'bots',
+        selectedBotId: 'ai-music',
+        targetSessionId: 's-bot-1',
+        targetHostNodeId: 'debian-dev',
+        activeNodeId: 'debian-dev',
+        localGatewayId: 'luthicszhao-mb3',
+        snapshotSessionId: 's-bot-1',
+      }),
+    ).toBe(true);
+
+    // Local node normalization: null and localGatewayId match.
+    expect(
+      isBotSessionBound({
+        activeView: 'bots',
+        selectedBotId: 'local-bot',
+        targetSessionId: 's-local-1',
+        targetHostNodeId: null,
+        activeNodeId: 'luthicszhao-mb3',
+        localGatewayId: 'luthicszhao-mb3',
+        snapshotSessionId: 's-local-1',
+      }),
+    ).toBe(true);
+
+    // Still switching nodes (snapshot from another node or previous bot) => not bound.
+    expect(
+      isBotSessionBound({
+        activeView: 'bots',
+        selectedBotId: 'ai-music',
+        targetSessionId: 's-bot-2',
+        targetHostNodeId: 'debian-dev',
+        activeNodeId: null,
+        localGatewayId: 'luthicszhao-mb3',
+        snapshotSessionId: 's-bot-2',
+      }),
+    ).toBe(false);
+
+    // Previous Bot's snapshot still in state while switching to Bot B => not bound.
+    expect(
+      isBotSessionBound({
+        activeView: 'bots',
+        selectedBotId: 'bot-b',
+        targetSessionId: 's-bot-b',
+        targetHostNodeId: 'debian-dev',
+        activeNodeId: 'debian-dev',
+        localGatewayId: 'luthicszhao-mb3',
+        snapshotSessionId: 's-bot-a',
+      }),
+    ).toBe(false);
+
+    expect(normalizeBotHostNodeId('luthicszhao-mb3', 'luthicszhao-mb3')).toBeNull();
+    expect(normalizeBotHostNodeId('debian-dev', 'luthicszhao-mb3')).toBe('debian-dev');
+  });
+});
+
+describe('botViewState: mobile roster -> chat flash elimination', () => {
+  test('never flashes full roster on render #1 of a direct Bot URL before detail effect runs', () => {
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        hasMatchingDetail: false,
+        selectedBotId: 'ai-music',
+        detailFailedForCurrent: false,
+        botsLoading: false,
+        visibleBotsCount: 5,
+      }),
+    ).toBe(false);
+  });
+
+  test('never flashes full roster while switching from Bot A to Bot B on mobile', () => {
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        hasMatchingDetail: false,
+        selectedBotId: 'anix-agent',
+        detailFailedForCurrent: false,
+        botsLoading: false,
+        visibleBotsCount: 10,
+      }),
+    ).toBe(false);
+  });
+
+  test('falls back to full roster on mobile if the selected Bot explicitly failed to load', () => {
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        hasMatchingDetail: false,
+        selectedBotId: 'deleted-bot',
+        detailFailedForCurrent: true,
+        botsLoading: false,
+        visibleBotsCount: 3,
+      }),
+    ).toBe(true);
+  });
+
+  test('never flashes full roster on /bots while bots are loading or about to auto-select Bot #1', () => {
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        hasMatchingDetail: false,
+        selectedBotId: null,
+        detailFailedForCurrent: false,
+        botsLoading: true,
+        visibleBotsCount: 0,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        hasMatchingDetail: false,
+        selectedBotId: null,
+        detailFailedForCurrent: false,
+        botsLoading: false,
+        visibleBotsCount: 4,
+      }),
+    ).toBe(false);
+  });
+
+  test('shows full roster on mobile only when loaded with 0 bots (empty CTA), never on desktop', () => {
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        hasMatchingDetail: false,
+        selectedBotId: null,
+        detailFailedForCurrent: false,
+        botsLoading: false,
+        visibleBotsCount: 0,
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: false,
+        hasMatchingDetail: false,
+        selectedBotId: null,
+        detailFailedForCurrent: false,
+        botsLoading: false,
+        visibleBotsCount: 0,
+      }),
+    ).toBe(false);
+  });
+});

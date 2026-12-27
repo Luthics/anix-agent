@@ -60,6 +60,7 @@ import {
   type ClusterBotEntry,
 } from '../hooks/useClusterBots';
 import { projectBotPureChat } from '../lib/botChatProjection';
+import { resolveBotComposerMode, shouldShowMobileFullBotRoster } from '../lib/botViewState';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtBytes, fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
@@ -100,7 +101,11 @@ interface BotsViewProps {
   pinnedNavIds: ReadonlySet<string>;
   onTogglePinBot: (botId: string, hostNodeId?: string | null) => void;
   /** Notify App of the currently viewed bot's bound session so live WebSocket chat binds to it. */
-  onBindBotSession: (hostNodeId: string | null, sessionId: string | null) => void;
+  onBindBotSession: (
+    botId: string | null,
+    hostNodeId: string | null,
+    sessionId: string | null,
+  ) => void;
   /** Escape hatch: jump straight to the underlying debug Session (thoughts, tools, raw wakeups). */
   onOpenUnderlyingSession: (hostNodeId: string | null, sessionId: string) => void;
   /** Bound live session snapshot when connected to this bot's underlying session. */
@@ -190,8 +195,11 @@ export function BotsView({
   /** Optional node filter for the roster (`null` = All online nodes aggregated). */
   const [rosterNodeFilter, setRosterNodeFilter] = useState<string | null>(null);
   const [createTargetNodeId, setCreateTargetNodeId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<BotDetailDto | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [rawDetail, setRawDetail] = useState<BotDetailDto | null>(null);
+  const [rawDetailKey, setRawDetailKey] = useState<string | null>(null);
+  const rawDetailKeyRef = useRef<string | null>(null);
+  const [detailFailedKey, setDetailFailedKey] = useState<string | null>(null);
+  const detailReqSeqRef = useRef(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [mobileRosterOpen, setMobileRosterOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('profile');
@@ -304,6 +312,16 @@ export function BotsView({
   );
 
   const effectiveNodeId = selectedNodeId === localGatewayId ? null : selectedNodeId;
+  const currentBotSelectionKey = selectedBotId
+    ? botEntryKey(effectiveNodeId, selectedBotId)
+    : null;
+  const detail =
+    rawDetail && currentBotSelectionKey && rawDetailKey === currentBotSelectionKey
+      ? rawDetail
+      : null;
+  const detailFailedForCurrent = Boolean(
+    currentBotSelectionKey && detailFailedKey === currentBotSelectionKey,
+  );
 
   const visibleBots = useMemo(
     () => filterClusterBots(clusterBots, rosterNodeFilter),
@@ -343,16 +361,23 @@ export function BotsView({
 
   const refreshDetail = useCallback(
     async (botId: string | null, hostOverride?: string | null) => {
+      const reqSeq = ++detailReqSeqRef.current;
       if (!botId) {
-        setDetail(null);
-        setDetailLoading(false);
+        setRawDetail(null);
+        setRawDetailKey(null);
+        rawDetailKeyRef.current = null;
+        setDetailFailedKey(null);
         return;
       }
-      setDetailLoading(true);
       const targetNode = hostOverride !== undefined ? hostOverride : effectiveNodeId;
+      const selectionKey = botEntryKey(targetNode, botId);
       try {
         const d = await fetchBotDetail(botId, targetNode);
-        setDetail(d);
+        if (reqSeq !== detailReqSeqRef.current) return;
+        setRawDetail(d);
+        setRawDetailKey(selectionKey);
+        rawDetailKeyRef.current = selectionKey;
+        setDetailFailedKey((prev) => (prev === selectionKey ? null : prev));
         setEditName(d.bot.name);
         setEditDesc(d.bot.description);
         setEditInstr(d.bot.instructions);
@@ -364,9 +389,15 @@ export function BotsView({
         setEditIdleSleep(String(d.bot.binding.idle_sleep_secs ?? 300));
         setMemoryDraft(d.memory ?? '');
       } catch {
-        setDetail(null);
-      } finally {
-        setDetailLoading(false);
+        if (reqSeq !== detailReqSeqRef.current) return;
+        // Keep already-loaded chat visible on transient background refresh failures;
+        // only record load failure when this selection has not loaded yet.
+        if (rawDetailKeyRef.current !== selectionKey) {
+          setRawDetail(null);
+          setRawDetailKey(null);
+          rawDetailKeyRef.current = null;
+          setDetailFailedKey(selectionKey);
+        }
       }
     },
     [effectiveNodeId],
@@ -390,10 +421,13 @@ export function BotsView({
 
   const refreshMessagesOnly = useCallback(
     async (botId: string, targetNode: string | null) => {
+      const expectedKey = botEntryKey(targetNode, botId);
       try {
         const res = await fetchBotMessages(botId, 200, targetNode);
-        setDetail((prev) =>
-          prev && prev.bot.id === botId ? { ...prev, messages: res.messages ?? [] } : prev,
+        setRawDetail((prev) =>
+          prev && prev.bot.id === botId && rawDetailKeyRef.current === expectedKey
+            ? { ...prev, messages: res.messages ?? [] }
+            : prev,
         );
       } catch {
         // Ignore transient poll errors while turn is running.
@@ -421,10 +455,19 @@ export function BotsView({
   }, [selectedBotId, effectiveNodeId, activeBusy, refreshMessagesOnly]);
 
   // Bind the active Bot's underlying persistent session to App's live WebSocket chat!
+  // Uses `selectedEntry`'s `session_id` immediately while `fetchBotDetail` is in flight so
+  // HTTP detail fetch and cross-node WS binding run in parallel without flashing fallback UI.
+  const resolvedBotSessionId = detail
+    ? (detail.bot.session_id ?? null)
+    : (selectedEntry?.item.bot.session_id ?? null);
+  const composerMode = resolveBotComposerMode({
+    botSessionId: resolvedBotSessionId,
+    liveChatBound,
+  });
+
   useEffect(() => {
-    const sid = detail?.bot.session_id ?? null;
-    onBindBotSession(effectiveNodeId, sid);
-  }, [detail?.bot.session_id, effectiveNodeId, onBindBotSession]);
+    onBindBotSession(selectedBotId, effectiveNodeId, resolvedBotSessionId);
+  }, [selectedBotId, effectiveNodeId, resolvedBotSessionId, onBindBotSession]);
 
   const botRequests = useMemo(() => detail?.requests ?? [], [detail?.requests]);
   const pendingBotRequests = useMemo(
@@ -479,8 +522,12 @@ export function BotsView({
       if (alreadyMarked === cursorToken && selectedUnreadCount === 0) return;
       lastMarkedReadRef.current.set(bKey, cursorToken);
       void onMarkBotRead(selectedBotId, effectiveNodeId, latestProactiveMessageId);
-      setDetail((prev) =>
-        prev && prev.bot.id === selectedBotId ? { ...prev, unread_count: 0 } : prev,
+      setRawDetail((prev) =>
+        prev &&
+        prev.bot.id === selectedBotId &&
+        rawDetailKeyRef.current === bKey
+          ? { ...prev, unread_count: 0 }
+          : prev,
       );
     };
 
@@ -591,7 +638,7 @@ export function BotsView({
     try {
       const ensured = await ensureBotSession(detail.bot.id, effectiveNodeId);
       setFirstPrompt('');
-      onBindBotSession(effectiveNodeId, ensured.session_id);
+      onBindBotSession(detail.bot.id, effectiveNodeId, ensured.session_id);
       await refreshDetail(detail.bot.id);
       await onSendFirstBotMessage(effectiveNodeId, ensured.session_id, text);
     } catch (err) {
@@ -689,7 +736,7 @@ export function BotsView({
     try {
       const res = await rolloverBotSession(detail.bot.id, undefined, effectiveNodeId);
       onToast(t('bots.rollover_toast', { count: res.archived_messages }), 'success');
-      onBindBotSession(effectiveNodeId, res.session_id);
+      onBindBotSession(detail.bot.id, effectiveNodeId, res.session_id);
       await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -824,7 +871,10 @@ export function BotsView({
       onToast(t('bots.toast_deleted', { id: detail.bot.id }), 'success');
       setDrawerOpen(false);
       onSelectBot(null, null);
-      setDetail(null);
+      setRawDetail(null);
+      setRawDetailKey(null);
+      rawDetailKeyRef.current = null;
+      setDetailFailedKey(null);
       await refreshList(effectiveNodeId);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -930,10 +980,18 @@ export function BotsView({
     selectedEntry && !selectedEntry.isLocal
       ? selectedEntry.nodeId
       : effectiveNodeId;
-  // On mobile, never stack the Bot roster bar above the live chat:
-  // - When a Bot is selected (or loading), keep a single 48px chat header and open the roster as a bottom sheet on demand.
-  // - Only when no Bot is loaded/selected, render the roster full-screen as the landing list.
-  const showMobileFullRoster = isMobile && !detail && (!selectedBotId || !detailLoading);
+  // On mobile, never stack the Bot roster bar above the live chat or flash Roster -> Chat:
+  // - When a Bot is selected (or bots list is loading / about to auto-select Bot #1), stay in
+  //   the single 48px chat shell and open the roster as a bottom sheet on demand.
+  // - Only show the full-screen roster when there are genuinely 0 bots or the selected Bot failed.
+  const showMobileFullRoster = shouldShowMobileFullBotRoster({
+    isMobile,
+    hasMatchingDetail: Boolean(detail),
+    selectedBotId,
+    detailFailedForCurrent,
+    botsLoading,
+    visibleBotsCount: visibleBots.length,
+  });
   const showMobileRosterSheet = isMobile && !showMobileFullRoster;
 
   return (
@@ -1172,32 +1230,75 @@ export function BotsView({
       {!showMobileFullRoster && (
       <section className="anix-bots-chat-pane">
         {!detail ? (
-          isMobile ? (
+          isMobile || Boolean(selectedBotId && !detailFailedForCurrent) ? (
             <>
               <header className="anix-bots-chat-hdr">
                 <div className="anix-bots-chat-hdr-left">
-                  <button
-                    type="button"
-                    className="anix-icon-btn anix-mobile-menu-btn"
-                    onClick={onOpenMobileMenu}
-                    aria-label="Open menu"
-                  >
-                    <Menu size={18} />
-                  </button>
-                  <button
-                    type="button"
-                    className="anix-bots-mobile-switcher"
-                    onClick={() => setMobileRosterOpen(true)}
-                  >
-                    <span className="anix-bots-chat-name">
-                      {selectedEntry?.item.bot.name || t('nav.bots')}
-                    </span>
-                    <ChevronDown size={14} className="anix-bots-mobile-chevron" />
-                  </button>
+                  {isMobile && (
+                    <button
+                      type="button"
+                      className="anix-icon-btn anix-mobile-menu-btn"
+                      onClick={onOpenMobileMenu}
+                      aria-label="Open menu"
+                    >
+                      <Menu size={18} />
+                    </button>
+                  )}
+                  {isMobile ? (
+                    <button
+                      type="button"
+                      data-testid="bot-mobile-switcher"
+                      className="anix-bots-mobile-switcher"
+                      aria-expanded={mobileRosterOpen}
+                      onClick={() => {
+                        setDrawerOpen(false);
+                        setMobileRosterOpen(true);
+                      }}
+                    >
+                      {selectedEntry && (
+                        <span className="anix-bots-avatar" style={{ marginTop: 0 }}>
+                          <Bot size={15} strokeWidth={1.8} />
+                          <span className={`anix-bots-avatar-dot ${selectedEntry.item.state}`} />
+                        </span>
+                      )}
+                      <span className="anix-bots-chat-name">
+                        {selectedEntry?.item.bot.name || selectedBotId || t('nav.bots')}
+                      </span>
+                      <ChevronDown size={13.5} className="anix-bots-mobile-chevron" />
+                    </button>
+                  ) : (
+                    <>
+                      <span className="anix-bots-avatar" style={{ marginTop: 0 }}>
+                        <Bot size={16} strokeWidth={1.8} />
+                        {selectedEntry && (
+                          <span className={`anix-bots-avatar-dot ${selectedEntry.item.state}`} />
+                        )}
+                      </span>
+                      <div className="anix-bots-chat-hdr-copy">
+                        <div className="anix-bots-chat-hdr-row">
+                          <span className="anix-bots-chat-name">
+                            {selectedEntry?.item.bot.name || selectedBotId || t('nav.bots')}
+                          </span>
+                          {selectedBotId && (
+                            <code className="anix-bots-slug-chip">@{selectedBotId}</code>
+                          )}
+                          {activeHostDisplay && (
+                            <span className="anix-bots-host-chip" title={activeHostDisplay}>
+                              <Server size={10.5} />
+                              <span>{activeHostDisplay}</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               </header>
-              <div className="anix-bots-chat-empty">
-                <span>{t('common.loading')}</span>
+              <div className="anix-bots-chat-stage">
+                <div className="anix-bots-chat-empty">
+                  <span>{t('common.loading')}</span>
+                </div>
+                {composerMode !== 'cold_starter' && liveComposerSlot}
               </div>
             </>
           ) : (
@@ -1508,7 +1609,7 @@ export function BotsView({
                     onRespondQuestion={onRespondSessionQuestion}
                     onRespondBotRequest={handleRespondBotReq}
                   />
-                  {liveChatBound ? (
+                  {composerMode !== 'cold_starter' ? (
                     liveComposerSlot
                   ) : (
                     <div className="anix-bot-fallback-composer">
@@ -1605,7 +1706,7 @@ export function BotsView({
                       onRespondBotRequest={handleRespondBotReq}
                     />
 
-                    {liveChatBound ? (
+                    {composerMode !== 'cold_starter' ? (
                       <div className="anix-bots-welcome-composer">{liveComposerSlot}</div>
                     ) : (
                       <div className="anix-bots-wake" style={{ width: '100%', maxWidth: 720 }}>

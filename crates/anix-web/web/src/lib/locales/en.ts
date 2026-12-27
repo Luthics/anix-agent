@@ -150,6 +150,7 @@ export const EN_MESSAGES = {
   'composer.stop_generation': 'Stop generation (SIGINT)',
   'composer.stop_and_return_queue': 'Stop current turn & return queued message to input (SIGINT)',
   'composer.send_tip': 'Send message (Enter / ⌘Enter)',
+  'composer.connecting_session': 'Connecting to session…',
   'composer.queue_origin_agent': 'Agent',
   'composer.queue_origin_subagent': 'Subagent',
   'composer.queue_origin_approval': 'Approval',
