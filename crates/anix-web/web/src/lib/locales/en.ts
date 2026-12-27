@@ -1052,7 +1052,6 @@ export const EN_MESSAGES = {
   'bots.underlying_session_tip': 'Inspect underlying debug session (thoughts, tools & raw wakeups)',
   'bots.working_direct': 'Working…',
   'bots.working_bg': 'Running background task…',
-  'bots.silent_turn_hint': 'Turn finished silently (no bot say)',
   'bots.view_progress_link': 'Inspect session',
   'bots.proactive_badge': 'Proactive',
   'bots.proactive_interrupt': 'Urgent',

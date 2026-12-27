@@ -4807,6 +4807,24 @@ impl WorkbenchEngine {
                         });
                     }
                     if let Some(sess) = guard.host.session(&session_id) {
+                        if let Some(bot_id) = sess
+                            .meta
+                            .source
+                            .as_deref()
+                            .and_then(|s| s.strip_prefix("bot:"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let bot_store = workbench_core::bots::BotStore::open_default();
+                            if let Ok(mut spec) = bot_store.load(bot_id)
+                                && (spec.binding.policy != sess.meta.approval_policy
+                                    || spec.binding.acp_mode != sess.meta.acp_mode)
+                            {
+                                spec.binding.policy = sess.meta.approval_policy;
+                                spec.binding.acp_mode = sess.meta.acp_mode.clone();
+                                let _ = bot_store.save(&spec);
+                            }
+                        }
                         to_emit.push(ServerEvent::WorkersUpdated {
                             session_id,
                             focused_worker: sess.focused_worker.clone(),

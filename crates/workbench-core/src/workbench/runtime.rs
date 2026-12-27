@@ -1235,6 +1235,10 @@ impl SessionRuntime {
             self.meta.acp_session_id.as_deref(),
             self.meta.reasoning_effort.as_deref(),
         );
+        self.capabilities.seed_acp_session_prefs(
+            self.meta.acp_mode.as_deref(),
+            self.meta.reasoning_effort.as_deref(),
+        );
     }
 
     pub fn persist_meta_if_materialized(&self) {

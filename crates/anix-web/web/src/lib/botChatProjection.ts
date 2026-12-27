@@ -52,11 +52,6 @@ export interface BotPureChatProjection {
   showWorkingIndicator: boolean;
   /** True when the active work appears to be a background wakeup rather than a direct user turn. */
   workingInBackground: boolean;
-  /**
-   * True when the most recent direct human turn finished (`!busy`) with raw underlying output
-   * but zero explicit `bot say` messages afterward (subtle hint to inspect the debug session).
-   */
-  silentTurnHint: boolean;
 }
 
 function parseTsMs(ts?: string | null, fallbackUnix?: number): number {
@@ -152,8 +147,6 @@ export function projectBotPureChat(
   const currentShiftEntries: BotFeedEntry[] = [];
   let hiddenBackgroundTurns = 0;
   let lastTurnWasHuman = false;
-  let lastHumanTurnHadRawOutput = false;
-  let lastHumanUserMs = -1;
 
   if (snapshot && snapshot.timeline.items.length > 0) {
     const items = snapshot.timeline.items;
@@ -184,29 +177,19 @@ export function projectBotPureChat(
         continue;
       }
 
-      let turnHadRawAssistant = false;
       for (const it of turn) {
         if (it.kind === 'user_message' && isHumanOrigin(it)) {
           if (it.text.trim() || (it.media && it.media.length > 0)) {
-            const ms = parseTsMs(it.ts);
-            if (ms >= lastHumanUserMs) {
-              lastHumanUserMs = ms;
-            }
             currentShiftEntries.push({
               kind: 'user',
               id: `live:${it.id}`,
               text: it.text,
               ts: it.ts,
-              sortMs: ms,
+              sortMs: parseTsMs(it.ts),
               media: it.media,
             });
           }
-        } else if (it.kind === 'assistant_message' && it.text.trim().length > 0) {
-          turnHadRawAssistant = true;
         }
-      }
-      if (tIdx === rawTurns.length - 1) {
-        lastHumanTurnHadRawOutput = turnHadRawAssistant;
       }
     }
   }
@@ -249,16 +232,11 @@ export function projectBotPureChat(
   const isBusy = Boolean(snapshot?.workers.some((w) => w.busy));
   const showWorkingIndicator = isBusy;
   const workingInBackground = showWorkingIndicator && !lastTurnWasHuman;
-  const hasSayAfterLastHuman =
-    lastHumanUserMs >= 0 && postProactive.some((p) => p.sortMs >= lastHumanUserMs);
-  const silentTurnHint =
-    !isBusy && lastTurnWasHuman && lastHumanTurnHadRawOutput && !hasSayAfterLastHuman;
 
   return {
     entries,
     hiddenBackgroundTurns,
     showWorkingIndicator,
     workingInBackground,
-    silentTurnHint,
   };
 }

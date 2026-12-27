@@ -1840,8 +1840,46 @@ export function Composer({
 
             {snapshot && (() => {
               const modeSpec = snapshot.capabilities.mode;
-              const backendModes = modeSpec?.options ?? [];
-              const activeModeId = modeSpec?.current ?? null;
+              const isAgySession =
+                snapshot.capabilities.kind.type === 'acp' &&
+                snapshot.capabilities.kind.profile.toLowerCase() === 'agy';
+              const rawBackendModes = modeSpec?.options ?? [];
+              const backendModes =
+                rawBackendModes.length > 0
+                  ? rawBackendModes
+                  : isAgySession
+                    ? [
+                        {
+                          id: 'default',
+                          label: 'Default',
+                          description:
+                            'Ask before edits and commands, per your permission settings.',
+                        },
+                        {
+                          id: 'accept-edits',
+                          label: 'Accept edits',
+                          description: 'Approve file edits in the workspace without asking.',
+                        },
+                        {
+                          id: 'auto',
+                          label: 'Auto',
+                          description:
+                            'Approve edits and safe commands; ask before irreversible actions.',
+                        },
+                        {
+                          id: 'bypassPermissions',
+                          label: 'Turbo',
+                          description:
+                            'Auto-approve all tools without review or sandbox (--dangerously-skip-permissions).',
+                        },
+                        {
+                          id: 'plan',
+                          label: 'Plan',
+                          description: 'Plan carefully before executing a task.',
+                        },
+                      ]
+                    : [];
+              const activeModeId = modeSpec?.current ?? snapshot.acp_mode ?? null;
               const activeModeOpt =
                 (activeModeId ? backendModes.find((m) => m.id === activeModeId) : null) ?? null;
               const formatModeLabel = (label: string) =>

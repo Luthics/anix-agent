@@ -2010,18 +2010,6 @@ export function Timeline({
                   <ExternalLink size={11} />
                 </button>
               </div>
-            ) : botFeed.silentTurnHint ? (
-              <div className="anix-bot-working-bar" role="status" style={{ opacity: 0.78 }}>
-                <span>{t('bots.silent_turn_hint')}</span>
-                <button
-                  type="button"
-                  className="anix-bot-working-inspect"
-                  onClick={() => botView.onInspectSession()}
-                >
-                  <span>{t('bots.view_progress_link')}</span>
-                  <ExternalLink size={11} />
-                </button>
-              </div>
             ) : null
           ) : (
             snapshot &&

@@ -143,10 +143,9 @@ describe('projectBotPureChat', () => {
     expect(res.entries[0].text).toBe('hi, any updates?');
     expect(res.entries[1].text).toBe('Got it, checking logs now...');
     expect(res.entries[2].text).toBe('Found 3 new meeting recordings and drafted the summary.');
-    expect(res.silentTurnHint).toBe(false);
   });
 
-  it('surfaces silentTurnHint when a direct human turn ends with zero bot say calls', () => {
+  it('keeps silent direct turns completely clean without leaking raw output', () => {
     const snap = makeSnapshot(
       [
         {
@@ -164,7 +163,7 @@ describe('projectBotPureChat', () => {
           ts: '2026-12-27T02:00:02Z',
           kind: 'assistant_message',
           worker_id: 'main',
-          text: 'Forgot to call bot say!',
+          text: 'Internal thought without bot say.',
         },
       ],
       false,
@@ -172,7 +171,6 @@ describe('projectBotPureChat', () => {
 
     const res = projectBotPureChat([], snap);
     expect(res.entries.map((e) => e.kind)).toEqual(['user']);
-    expect(res.silentTurnHint).toBe(true);
     expect(res.showWorkingIndicator).toBe(false);
   });
 

@@ -148,6 +148,39 @@ pub fn agy_bypass_mode_option() -> ModeOptionInfo {
     }
 }
 
+/// Default Antigravity (`agy`) permission modes seeded on cold/sleeping ACP sessions so the
+/// permission switcher (including `Turbo`) stays usable before `agy acp --stdio` spawns.
+/// Live `run_start` announcements supersede these defaults automatically.
+pub fn default_agy_mode_options() -> Vec<ModeOptionInfo> {
+    vec![
+        ModeOptionInfo {
+            id: "default".to_owned(),
+            label: "Default".to_owned(),
+            description: Some("Ask before edits and commands, per your permission settings.".to_owned()),
+            group: None,
+        },
+        ModeOptionInfo {
+            id: "accept-edits".to_owned(),
+            label: "Accept edits".to_owned(),
+            description: Some("Approve file edits in the workspace without asking.".to_owned()),
+            group: None,
+        },
+        ModeOptionInfo {
+            id: "auto".to_owned(),
+            label: "Auto".to_owned(),
+            description: Some("Approve edits and safe commands; ask before irreversible actions.".to_owned()),
+            group: None,
+        },
+        agy_bypass_mode_option(),
+        ModeOptionInfo {
+            id: "plan".to_owned(),
+            label: "Plan".to_owned(),
+            description: Some("Plan carefully before executing a task.".to_owned()),
+            group: None,
+        },
+    ]
+}
+
 /// Optional ACP session capabilities announced on `run_start` by `anix-acp bridge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpRunStartMeta {
@@ -266,6 +299,15 @@ impl BackendCapabilities {
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
             && matches!(lower.as_str(), "agy" | "codex");
+        let default_mode = if lower == "agy" {
+            Some(Box::new(ModeControlSpec {
+                config_id: Some("mode".into()),
+                current: None,
+                options: default_agy_mode_options(),
+            }))
+        } else {
+            None
+        };
         Self {
             kind: BackendKind::Acp { profile },
             supports_wal_tree: false,
@@ -276,7 +318,7 @@ impl BackendCapabilities {
             available_models: Vec::new(),
             model_options: Vec::new(),
             effort: None,
-            mode: None,
+            mode: default_mode,
             external_session_id,
             supports_load_session: false,
             supports_native_steer: default_steer,
@@ -610,6 +652,20 @@ mod tests {
         assert_eq!(
             acp.effort.as_ref().map(|e| e.available.clone()),
             Some(vec!["medium".to_owned(), "xhigh".to_owned()])
+        );
+    }
+
+    #[test]
+    fn cold_agy_capabilities_expose_turbo_mode_before_worker_wakes() {
+        let mut acp = BackendCapabilities::for_acp("agy", Some("ext-1".into()));
+        acp.seed_acp_session_prefs(Some(AGY_BYPASS_MODE_ID), Some("medium"));
+        let mode = acp.mode.as_ref().expect("agy cold capabilities must expose mode options");
+        assert_eq!(mode.current.as_deref(), Some(AGY_BYPASS_MODE_ID));
+        assert!(
+            mode.options
+                .iter()
+                .any(|o| o.id == AGY_BYPASS_MODE_ID && o.label == "Turbo"),
+            "cold agy session must include Turbo option"
         );
     }
 }
