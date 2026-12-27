@@ -2481,6 +2481,10 @@ async fn handle_incoming_tunnel_ws(
             .headers_mut()
             .insert(HeaderName::from_static("x-anix-verified-caller"), val);
     }
+    ws_req.headers_mut().insert(
+        HeaderName::from_static("x-anix-verified-role"),
+        HeaderValue::from_static(caller.role().as_str()),
+    );
     let (ws_stream, _) = match tokio_tungstenite::client_async(ws_req, stream).await {
         Ok(pair) => pair,
         Err(err) => {

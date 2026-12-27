@@ -34,6 +34,13 @@ impl VerifiedCaller {
             Self::RemoteNode { node_id, .. } => node_id.as_str(),
         }
     }
+
+    pub fn role(&self) -> NodeRole {
+        match self {
+            Self::LocalAdmin => NodeRole::Admin,
+            Self::RemoteNode { role, .. } => *role,
+        }
+    }
 }
 
 /// Protected action evaluated by [`AclEngine`].

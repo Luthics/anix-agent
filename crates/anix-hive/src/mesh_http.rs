@@ -1713,8 +1713,9 @@ fn validate_plugin_route_id(raw: &str) -> Result<String, Response> {
 }
 
 /// Forward an already-authorized HTTP request to this node's local `anix-agent daemon` internal
-/// workbench socket, stripping hop-by-hop/auth headers, stamping `x-anix-verified-caller`, and
-/// preserving `x-anix-ingress: human` strictly for authenticated cluster `Admin` callers.
+/// workbench socket, stripping hop-by-hop/auth headers, stamping `x-anix-verified-caller` and
+/// `x-anix-verified-role`, and preserving `x-anix-ingress: human` strictly for authenticated
+/// cluster `Admin` callers.
 pub(crate) async fn forward_to_local_workbench(
     web_sock: &std::path::Path,
     method: axum::http::Method,
@@ -1782,6 +1783,7 @@ pub(crate) async fn forward_to_local_workbench(
                 && name != header::AUTHORIZATION
                 && lower != "x-hive-token"
                 && lower != "x-anix-verified-caller"
+                && lower != "x-anix-verified-role"
                 && lower != "x-anix-acl-plugin-access"
                 && !lower.starts_with("x-anix-plugin-")
                 && lower != "x-anix-caller"
@@ -1792,6 +1794,10 @@ pub(crate) async fn forward_to_local_workbench(
         if let Ok(val) = HeaderValue::from_str(verified_caller.display_id()) {
             hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), val);
         }
+        hdrs.insert(
+            HeaderName::from_static("x-anix-verified-role"),
+            HeaderValue::from_static(verified_caller.role().as_str()),
+        );
         if let Some(access) = acl_plugin_access
             && let Ok(val) = HeaderValue::from_str(access)
         {
@@ -1982,6 +1988,10 @@ async fn bridge_workbench_ws(
             .headers_mut()
             .insert(HeaderName::from_static("x-anix-verified-caller"), val);
     }
+    ws_req.headers_mut().insert(
+        HeaderName::from_static("x-anix-verified-role"),
+        HeaderValue::from_static(caller.role().as_str()),
+    );
     if human_ingress {
         ws_req.headers_mut().insert(
             HeaderName::from_static("x-anix-ingress"),
@@ -2146,6 +2156,10 @@ async fn handle_workbench_plugin_ws_inner(
             .headers_mut()
             .insert(HeaderName::from_static("x-anix-verified-caller"), val);
     }
+    ws_req.headers_mut().insert(
+        HeaderName::from_static("x-anix-verified-role"),
+        HeaderValue::from_static(verified_caller.role().as_str()),
+    );
     ws_req.headers_mut().insert(
         HeaderName::from_static("x-anix-acl-plugin-access"),
         HeaderValue::from_static(acl_plugin_access),

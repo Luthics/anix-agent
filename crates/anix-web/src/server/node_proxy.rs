@@ -276,6 +276,7 @@ pub(super) async fn relay_http_fallback(
                 && *name != header::AUTHORIZATION
                 && lower != "x-hive-token"
                 && lower != "x-anix-verified-caller"
+                && lower != "x-anix-verified-role"
                 && lower != "x-anix-ingress"
                 && lower != "x-anix-acl-plugin-access"
                 && !lower.starts_with("x-anix-plugin-")

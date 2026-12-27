@@ -864,7 +864,12 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("none")
                         .to_owned();
-                    axum::Json(serde_json::json!({ "ok": true, "caller": caller }))
+                    let role = headers
+                        .get("x-anix-verified-role")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none")
+                        .to_owned();
+                    axum::Json(serde_json::json!({ "ok": true, "caller": caller, "role": role }))
                 }),
             );
             let _ = wb_ready_tx.send(());
@@ -937,13 +942,16 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
         .build()
         .unwrap();
 
-    // 1. Admin -> NAT node `/api/config/node` via Blind-E2E Relay MUST succeed & propagate verified caller!
+    // 1. Admin -> NAT node `/api/config/node` via Blind-E2E Relay MUST succeed & propagate verified caller + role!
     let admin_resp = rt
         .block_on(admin_relay.tunnel_http(
             "nat-node",
             "GET".into(),
             "/api/config/node".into(),
-            vec![("x-anix-verified-caller".into(), "spoofed".into())],
+            vec![
+                ("x-anix-verified-caller".into(), "spoofed".into()),
+                ("x-anix-verified-role".into(), "worker".into()),
+            ],
             Vec::new(),
             Duration::from_secs(10),
         ))
@@ -954,6 +962,10 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
     assert_eq!(
         body["caller"], "mac-admin",
         "spoofed header must be stripped and replaced with cryptographically verified caller"
+    );
+    assert_eq!(
+        body["role"], "admin",
+        "spoofed role header must be stripped and replaced with cryptographically verified PQ cert role"
     );
 
     // 2. Worker -> NAT node `/api/config/node` via Blind-E2E Relay MUST be denied (403)!
