@@ -637,7 +637,7 @@ pub(super) async fn bridge_remote_node_ws(
             })
             .unwrap_or_default();
         if let Ok(mut tunnel) = relay
-            .open_ws_tunnel(&node_id, query, Duration::from_secs(12))
+            .open_ws_tunnel(&node_id, query, human_ingress, Duration::from_secs(12))
             .await
         {
             let (mut client_tx, mut client_rx) = client_ws.split();

@@ -148,6 +148,10 @@ pub enum RelayFrame<
     },
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Decrypted payload carried inside [`RelayFrame::SealedTunnel`] (never visible to Relay VPS).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -171,6 +175,8 @@ pub enum RelayTunnelPayload<Ring = Value, Crl = Value, Policy = Value> {
         stream_id: String,
         #[serde(default)]
         query: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        human_ingress: bool,
     },
     WsOpened {
         stream_id: String,

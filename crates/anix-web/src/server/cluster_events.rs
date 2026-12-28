@@ -845,7 +845,7 @@ async fn connect_and_watch_remote_events_ws(
 
     if let Some(relay) = relay_fallback {
         match relay
-            .open_ws_tunnel(peer_id, "mode=events".to_owned(), Duration::from_secs(12))
+            .open_ws_tunnel(peer_id, "mode=events".to_owned(), false, Duration::from_secs(12))
             .await
         {
             Ok(mut tunnel) => {

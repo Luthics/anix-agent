@@ -1559,6 +1559,7 @@ impl RelayClientHandle {
         &self,
         to_node: &str,
         query: String,
+        human_ingress: bool,
         timeout: Duration,
     ) -> Result<RelayWsClientStream, String> {
         let stream_id = Uuid::new_v4().simple().to_string();
@@ -1571,6 +1572,7 @@ impl RelayClientHandle {
             &RelayTunnelPayload::WsOpen {
                 stream_id: stream_id.clone(),
                 query,
+                human_ingress,
             },
         ) {
             if let Ok(mut guard) = self.client_ws_streams.lock() {
@@ -2097,7 +2099,11 @@ fn spawn_relay_slot_worker(
                                                             });
                                                         }
                                                     }
-                                                    RelayTunnelPayload::WsOpen { stream_id, query } => {
+                                                    RelayTunnelPayload::WsOpen {
+                                                        stream_id,
+                                                        query,
+                                                        human_ingress,
+                                                    } => {
                                                         if let Some(ref shared) = handle.ctx.mesh_shared {
                                                             let shared_c = Arc::clone(shared);
                                                             let h_c = handle.clone();
@@ -2111,6 +2117,7 @@ fn spawn_relay_slot_worker(
                                                                     caller,
                                                                     stream_id,
                                                                     query,
+                                                                    human_ingress,
                                                                     srv_map,
                                                                 )
                                                                 .await;
@@ -2417,6 +2424,46 @@ async fn handle_incoming_tunnel_http(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Fail-closed gate matching `mesh_http::workbench_ws_upgrade`: only verified Admin nodes (or
+/// local Admin) are permitted to assert `x-anix-ingress: human` across an E2E Relay WS tunnel.
+/// Non-Admin callers (`Worker` / `Observer` / `Device` / `Iot`) are strictly stripped even if they
+/// set `human_ingress: true` on the wire.
+pub(crate) fn should_forward_tunnel_ws_human_ingress(
+    caller: &VerifiedCaller,
+    requested_human_ingress: bool,
+) -> bool {
+    requested_human_ingress
+        && matches!(
+            caller,
+            VerifiedCaller::LocalAdmin
+                | VerifiedCaller::RemoteNode {
+                    role: hive_auth::NodeRole::Admin,
+                    ..
+                }
+        )
+}
+
+fn apply_tunnel_ws_identity_headers(
+    headers: &mut axum::http::HeaderMap,
+    caller: &VerifiedCaller,
+    requested_human_ingress: bool,
+) {
+    if let Ok(val) = HeaderValue::from_str(caller.display_id()) {
+        headers.insert(HeaderName::from_static("x-anix-verified-caller"), val);
+    }
+    headers.insert(
+        HeaderName::from_static("x-anix-verified-role"),
+        HeaderValue::from_static(caller.role().as_str()),
+    );
+    if should_forward_tunnel_ws_human_ingress(caller, requested_human_ingress) {
+        headers.insert(
+            HeaderName::from_static("x-anix-ingress"),
+            HeaderValue::from_static("human"),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_tunnel_ws(
     state: Arc<MeshSharedState>,
     relay: RelayClientHandle,
@@ -2424,6 +2471,7 @@ async fn handle_incoming_tunnel_ws(
     caller: VerifiedCaller,
     stream_id: String,
     query: String,
+    human_ingress: bool,
     server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
 ) {
     if state.caller_revoked(&caller) {
@@ -2476,15 +2524,7 @@ async fn handle_incoming_tunnel_ws(
                 return;
             }
         };
-    if let Ok(val) = HeaderValue::from_str(caller.display_id()) {
-        ws_req
-            .headers_mut()
-            .insert(HeaderName::from_static("x-anix-verified-caller"), val);
-    }
-    ws_req.headers_mut().insert(
-        HeaderName::from_static("x-anix-verified-role"),
-        HeaderValue::from_static(caller.role().as_str()),
-    );
+    apply_tunnel_ws_identity_headers(ws_req.headers_mut(), &caller, human_ingress);
     let (ws_stream, _) = match tokio_tungstenite::client_async(ws_req, stream).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -2785,5 +2825,104 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn ws_open_human_ingress_serde_is_backward_compatible_and_fail_closed_by_role() {
+        // 1. Legacy peers omitting `human_ingress` deserialize cleanly to `false`.
+        let legacy: RelayTunnelPayload =
+            serde_json::from_str(r#"{"kind":"ws_open","stream_id":"st-1","query":"slim=1"}"#)
+                .expect("legacy ws_open must deserialize");
+        match legacy {
+            RelayTunnelPayload::WsOpen {
+                stream_id,
+                query,
+                human_ingress,
+            } => {
+                assert_eq!(stream_id, "st-1");
+                assert_eq!(query, "slim=1");
+                assert!(!human_ingress);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 2. New peers setting `human_ingress: true` round-trip accurately.
+        let human_payload = RelayTunnelPayload::WsOpen {
+            stream_id: "st-2".into(),
+            query: "session_id=s-1".into(),
+            human_ingress: true,
+        };
+        let encoded = serde_json::to_string(&human_payload).expect("serialize ws_open");
+        assert!(encoded.contains(r#""human_ingress":true"#));
+        let decoded: RelayTunnelPayload =
+            serde_json::from_str(&encoded).expect("deserialize ws_open");
+        assert!(matches!(
+            decoded,
+            RelayTunnelPayload::WsOpen {
+                human_ingress: true,
+                ..
+            }
+        ));
+
+        // 3. Verified Admin caller + `human_ingress = true` -> forwards `x-anix-ingress: human`.
+        let admin_caller = VerifiedCaller::RemoteNode {
+            node_id: "cdn-01".into(),
+            role: hive_auth::NodeRole::Admin,
+            tags: vec![],
+            cert_serial: 1,
+            key_fp: "fp-admin".into(),
+        };
+        let mut admin_headers = axum::http::HeaderMap::new();
+        apply_tunnel_ws_identity_headers(&mut admin_headers, &admin_caller, true);
+        assert_eq!(
+            admin_headers
+                .get("x-anix-ingress")
+                .and_then(|v| v.to_str().ok()),
+            Some("human")
+        );
+        assert_eq!(
+            admin_headers
+                .get("x-anix-verified-caller")
+                .and_then(|v| v.to_str().ok()),
+            Some("cdn-01")
+        );
+        assert_eq!(
+            admin_headers
+                .get("x-anix-verified-role")
+                .and_then(|v| v.to_str().ok()),
+            Some("admin")
+        );
+
+        // 4. Verified Admin caller + `human_ingress = false` (e.g. background events WS) -> NO header.
+        let mut admin_bg_headers = axum::http::HeaderMap::new();
+        apply_tunnel_ws_identity_headers(&mut admin_bg_headers, &admin_caller, false);
+        assert!(admin_bg_headers.get("x-anix-ingress").is_none());
+
+        // 5. LocalAdmin + `human_ingress = true` -> forwards `x-anix-ingress: human`.
+        let mut local_headers = axum::http::HeaderMap::new();
+        apply_tunnel_ws_identity_headers(&mut local_headers, &VerifiedCaller::LocalAdmin, true);
+        assert_eq!(
+            local_headers
+                .get("x-anix-ingress")
+                .and_then(|v| v.to_str().ok()),
+            Some("human")
+        );
+
+        // 6. Non-Admin roles (`Worker`, `Readonly`) + `human_ingress = true` -> FAIL-CLOSED stripped!
+        for role in [hive_auth::NodeRole::Worker, hive_auth::NodeRole::Readonly] {
+            let caller = VerifiedCaller::RemoteNode {
+                node_id: "untrusted-node".into(),
+                role,
+                tags: vec![],
+                cert_serial: 9,
+                key_fp: "fp-non-admin".into(),
+            };
+            let mut hdrs = axum::http::HeaderMap::new();
+            apply_tunnel_ws_identity_headers(&mut hdrs, &caller, true);
+            assert!(
+                hdrs.get("x-anix-ingress").is_none(),
+                "role {role:?} must NEVER receive x-anix-ingress: human"
+            );
+        }
     }
 }

@@ -62,6 +62,7 @@ fn every_tunnel_kind_and_android_request_defaults() {
         r#"{"kind":"http_request","req_id":"q","method":"POST","path_and_query":"/api/sessions?x=1","headers":[["x","1"],["x","2"]],"body_b64":"e30"}"#,
         r#"{"kind":"http_response","req_id":"q","status":201,"headers":[],"body_b64":""}"#,
         r#"{"kind":"ws_open","stream_id":"s","query":"since_seq=42"}"#,
+        r#"{"kind":"ws_open","stream_id":"s","query":"since_seq=42","human_ingress":true}"#,
         r#"{"kind":"ws_opened","stream_id":"s","ok":true}"#,
         r#"{"kind":"ws_opened","stream_id":"s","ok":false,"error":"denied"}"#,
         r#"{"kind":"ws_client_text","stream_id":"s","text":"{}"}"#,
