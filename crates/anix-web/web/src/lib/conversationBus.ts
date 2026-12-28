@@ -1,5 +1,7 @@
 import type { ClusterBotEntry } from '../hooks/useClusterBots';
+import { type ClusterSessionEntry, parseIsoMs } from '../hooks/useClusterSessions';
 import { canonicalBotOrderKey, normalizeBotOrderKey } from './botOrder';
+import { normalizeBotHostNodeId } from './botViewState';
 import { isSafePluginId, resolvePluginServiceUrl } from './uiSlots';
 import type {
   ConversationEntryDto,
@@ -10,6 +12,9 @@ import type {
   SessionSnapshot,
   TimelineItem,
 } from '../types';
+
+export const DEFAULT_IM_RECENT_WINDOW_MS = 24 * 3600 * 1000;
+export const DEFAULT_IM_MAX_RECENT_UNORDERED = 8;
 
 export interface PluginConversationItem {
   /** Stable local/cluster key: `${nodeId}:conv:${pluginId}:${conversation.id}` */
@@ -26,7 +31,8 @@ export interface PluginConversationItem {
 
 export type UnifiedRosterEntry =
   | { type: 'bot'; orderKey: string; bot: ClusterBotEntry }
-  | { type: 'plugin_conv'; orderKey: string; conv: PluginConversationItem };
+  | { type: 'plugin_conv'; orderKey: string; conv: PluginConversationItem }
+  | { type: 'session'; orderKey: string; entry: ClusterSessionEntry };
 
 function hasControlChar(s: string): boolean {
   for (let i = 0; i < s.length; i += 1) {
@@ -136,7 +142,8 @@ export function resolveConversationWsUrl(
 
 /**
  * Canonical cross-device roster sort key for a plugin-provided conversation.
- * Coexists cleanly with native Bot keys (`<nodeId>:<botId>`) inside `PeerStore ui_prefs/bot_order`.
+ * Coexists cleanly with native Bot keys (`<nodeId>:<botId>`) and human session keys
+ * (`<nodeId>:sess:<sessionId>`) inside `PeerStore ui_prefs/bot_order`.
  */
 export function canonicalPluginConvOrderKey(
   nodeId: string,
@@ -146,12 +153,128 @@ export function canonicalPluginConvOrderKey(
   return `${nodeId}:conv:${pluginId}:${conversationId}`;
 }
 
+/**
+ * Canonical cross-device roster sort key for a regular human conversation session.
+ * Fully compatible with `normalizeBotOrderKey` and `PeerStore ui_prefs/bot_order`.
+ */
+export function canonicalSessionOrderKey(nodeId: string, sessionId: string): string {
+  return `${nodeId}:sess:${sessionId}`;
+}
+
+export function isSessionOrderKey(orderKey: string): boolean {
+  const sep = orderKey.indexOf(':');
+  return sep > 0 && orderKey.slice(sep + 1).startsWith('sess:');
+}
+
 export function pluginConvSelectionKey(
   hostNodeId: string | null,
   pluginId: string,
   conversationId: string,
 ): string {
   return `${hostNodeId ?? '__local__'}:${pluginId}:${conversationId}`;
+}
+
+export interface PartitionImHumanSessionsParams {
+  sessions: readonly ClusterSessionEntry[];
+  customOrder: readonly string[];
+  localGatewayId?: string | null;
+  activeSession?: {
+    hostNodeId: string | null;
+    sessionId: string | null;
+  } | null;
+  pinnedNavIds?: ReadonlySet<string>;
+  nowMs?: number;
+  recentWindowMs?: number;
+  maxRecentUnordered?: number;
+}
+
+function compareSessionsByUpdatedDesc(a: ClusterSessionEntry, b: ClusterSessionEntry): number {
+  const diff = parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at);
+  if (diff !== 0) return diff;
+  return a.nodeId.localeCompare(b.nodeId) || a.session.id.localeCompare(b.session.id);
+}
+
+/**
+ * Partition human conversations into:
+ * - `primary`: first-class members merged directly into the main IM roster alongside Bots and
+ *   plugin-provided external conversations (supports cross-type drag-to-reorder).
+ * - `older`: dormant historical sessions (>24h idle & read, or beyond `maxRecentUnordered`)
+ *   kept cleanly in a collapsed paginated section so ~150+ old sessions never dilute the IM list.
+ *
+ * Promotion rules into `primary`:
+ * 1. Canonical key `<nodeId>:sess:<sessionId>` exists in `customOrder` (manually dragged -> permanent);
+ * 2. Matches `activeSession` (currently open or switching);
+ * 3. Active/actionable (`is_busy || has_pending_approval || has_pending_elicitation || has_unread`);
+ * 4. Optional pinned nav match (`pinnedNavIds`);
+ * 5. Updated within `recentWindowMs` (default 24h), capped at the newest `maxRecentUnordered` (default 8)
+ *    unordered idle/read sessions.
+ */
+export function partitionImHumanSessions({
+  sessions,
+  customOrder,
+  localGatewayId,
+  activeSession,
+  pinnedNavIds,
+  nowMs = Date.now(),
+  recentWindowMs = DEFAULT_IM_RECENT_WINDOW_MS,
+  maxRecentUnordered = DEFAULT_IM_MAX_RECENT_UNORDERED,
+}: PartitionImHumanSessionsParams): {
+  primary: ClusterSessionEntry[];
+  older: ClusterSessionEntry[];
+} {
+  const orderedSet = new Set<string>();
+  for (const raw of customOrder) {
+    const norm = normalizeBotOrderKey(raw, localGatewayId);
+    if (norm) orderedSet.add(norm);
+  }
+
+  const activeSid = activeSession?.sessionId?.trim() || null;
+  const activeHost = activeSid
+    ? normalizeBotHostNodeId(activeSession?.hostNodeId ?? null, localGatewayId)
+    : null;
+
+  const sorted = [...sessions].sort(compareSessionsByUpdatedDesc);
+  const primary: ClusterSessionEntry[] = [];
+  const older: ClusterSessionEntry[] = [];
+  let recentUnorderedCount = 0;
+
+  for (const entry of sorted) {
+    const s = entry.session;
+    const rawKey = canonicalSessionOrderKey(entry.nodeId, s.id);
+    const normKey = normalizeBotOrderKey(rawKey, localGatewayId) ?? rawKey;
+
+    const inCustomOrder = orderedSet.has(normKey);
+    const isActive =
+      Boolean(activeSid) &&
+      s.id === activeSid &&
+      normalizeBotHostNodeId(entry.hostNodeId, localGatewayId) === activeHost;
+    const isLiveOrUnread = Boolean(
+      s.is_busy || s.has_pending_approval || s.has_pending_elicitation || s.has_unread,
+    );
+    const isPinned = Boolean(
+      pinnedNavIds &&
+        (pinnedNavIds.has(normKey) ||
+          pinnedNavIds.has(`session:${s.id}`) ||
+          pinnedNavIds.has(`session:${entry.nodeId}:${s.id}`)),
+    );
+
+    if (inCustomOrder || isActive || isLiveOrUnread || isPinned) {
+      primary.push(entry);
+      continue;
+    }
+
+    const updatedMs = parseIsoMs(s.updated_at);
+    const isRecent = updatedMs > 0 && nowMs - updatedMs <= recentWindowMs;
+    if (isRecent && recentUnorderedCount < maxRecentUnordered) {
+      recentUnorderedCount += 1;
+      primary.push(entry);
+      continue;
+    }
+
+    older.push(entry);
+  }
+
+  return { primary, older };
 }
 
 /**
@@ -173,14 +296,18 @@ export function collectConversationProviderPlugins(
 }
 
 /**
- * Merge native Always-On Bots and plugin-provided conversations into one unified, fixed-order
- * IM roster sharing `PeerStore ui_prefs/bot_order` drag-to-reorder persistence.
+ * Merge native Always-On Bots, plugin-provided conversations, and promoted human sessions
+ * into one unified, fixed-order IM roster sharing `PeerStore ui_prefs/bot_order` drag-to-reorder
+ * persistence.
  *
- * Never re-sorts dynamically on busy/unread state changes so rows never jump under the cursor.
+ * Default order (when not present in `customOrder`):
+ *   `staticBots` -> `staticPluginConvs` -> `primarySessions` (sorted `updated_at desc`).
+ * When `customOrder` exists, sorts uniformly by `orderRank` across all 3 types with zero jumping.
  */
 export function mergeUnifiedConversationsRoster(
   bots: readonly ClusterBotEntry[],
   pluginConvs: readonly PluginConversationItem[],
+  primarySessions: readonly ClusterSessionEntry[],
   customOrder: readonly string[],
   localGatewayId?: string | null,
 ): UnifiedRosterEntry[] {
@@ -192,11 +319,14 @@ export function mergeUnifiedConversationsRoster(
     }
   }
 
-  const staticBots: UnifiedRosterEntry[] = bots.map((bot) => ({
-    type: 'bot',
-    orderKey: canonicalBotOrderKey(bot),
-    bot,
-  }));
+  const staticBots: UnifiedRosterEntry[] = bots.map((bot) => {
+    const raw = canonicalBotOrderKey(bot);
+    return {
+      type: 'bot',
+      orderKey: normalizeBotOrderKey(raw, localGatewayId) ?? raw,
+      bot,
+    };
+  });
 
   const sortedPluginConvs = [...pluginConvs].sort((a, b) => {
     const pCmp = a.pluginId.localeCompare(b.pluginId);
@@ -205,11 +335,21 @@ export function mergeUnifiedConversationsRoster(
   });
   const staticConvs: UnifiedRosterEntry[] = sortedPluginConvs.map((conv) => ({
     type: 'plugin_conv',
-    orderKey: conv.orderKey,
+    orderKey: normalizeBotOrderKey(conv.orderKey, localGatewayId) ?? conv.orderKey,
     conv,
   }));
 
-  const combined: UnifiedRosterEntry[] = [...staticBots, ...staticConvs];
+  const sortedSessions = [...primarySessions].sort(compareSessionsByUpdatedDesc);
+  const staticSessions: UnifiedRosterEntry[] = sortedSessions.map((entry) => {
+    const raw = canonicalSessionOrderKey(entry.nodeId, entry.session.id);
+    return {
+      type: 'session',
+      orderKey: normalizeBotOrderKey(raw, localGatewayId) ?? raw,
+      entry,
+    };
+  });
+
+  const combined: UnifiedRosterEntry[] = [...staticBots, ...staticConvs, ...staticSessions];
   if (orderRank.size === 0) return combined;
 
   const naturalIdx = new Map<string, number>();
@@ -229,7 +369,8 @@ export function mergeUnifiedConversationsRoster(
 
 /**
  * Build global canonical order keys covering offline/hidden persisted keys + all active unified
- * roster entries (native Bots + plugin conversations) before committing a drag reorder.
+ * roster entries (native Bots + plugin conversations + promoted human sessions) before committing
+ * a drag reorder.
  */
 export function buildUnifiedGlobalOrderKeys(
   persistedOrder: readonly string[],
@@ -248,6 +389,35 @@ export function buildUnifiedGlobalOrderKeys(
     if (seen.has(entry.orderKey)) continue;
     seen.add(entry.orderKey);
     out.push(entry.orderKey);
+  }
+  return out;
+}
+
+/**
+ * Trim trailing auto-surfaced `:sess:` keys that were never explicitly persisted and were not
+ * dragged by the user, so reordering two Bots never accidentally locks untouched 24h sessions
+ * into `customOrder` permanently.
+ */
+export function pruneTrailingAutoSessionOrderKeys(
+  nextOrder: readonly string[],
+  persistedOrder: readonly string[],
+  draggedKey: string,
+  localGatewayId?: string | null,
+): string[] {
+  const persistedSet = new Set<string>();
+  for (const raw of persistedOrder) {
+    const norm = normalizeBotOrderKey(raw, localGatewayId);
+    if (norm) persistedSet.add(norm);
+  }
+  const normDragged = normalizeBotOrderKey(draggedKey, localGatewayId) ?? draggedKey;
+  const out = [...nextOrder];
+  while (out.length > 0) {
+    const tail = out[out.length - 1];
+    if (isSessionOrderKey(tail) && tail !== normDragged && !persistedSet.has(tail)) {
+      out.pop();
+    } else {
+      break;
+    }
   }
   return out;
 }

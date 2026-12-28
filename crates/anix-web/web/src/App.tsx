@@ -93,11 +93,12 @@ import { isBotSessionBound } from './lib/botViewState';
 import {
   collectBotSessionIds,
   filterDirectorySessions,
-  filterHumanTempSessions,
+  filterHumanConversations,
 } from './lib/conversationClassify';
 import {
   computeBotBadgeTotals,
   computePluginBadgeSummary,
+  computeSessionActionableTotals,
   mobileTabForView,
   resolveInitialMobileNav,
   shouldShowMobileBottomTabs,
@@ -1246,12 +1247,45 @@ export function App() {
     [pluginConvs.conversations, activePluginConvSelectionKey],
   );
 
+  const botSessionIdSet = useMemo(() => collectBotSessionIds(botsList), [botsList]);
+
+  const humanConversations = useMemo(
+    () => filterHumanConversations(allClusterSessions, botSessionIdSet),
+    [allClusterSessions, botSessionIdSet],
+  );
+
+  const sessionActionableTotals = useMemo(
+    () =>
+      computeSessionActionableTotals(
+        humanConversations,
+        activeView === 'chat'
+          ? {
+              hostNodeId: activeNodeId,
+              sessionId: activeLightNodeId ? null : (switchingSessionId ?? snapshot?.session_id ?? null),
+              localGatewayId,
+            }
+          : undefined,
+      ),
+    [
+      humanConversations,
+      activeView,
+      activeNodeId,
+      activeLightNodeId,
+      switchingSessionId,
+      snapshot?.session_id,
+      localGatewayId,
+    ],
+  );
+
   // Dynamic browser tab title `(N) ... · Anix` + live favicon unread/approval badge dot.
-  // Intentionally decoupled from temporary human chat unread flags (which live strictly inside
-  // the bottom `Temporary chats` section badge) — tracks Bot + Conversation Bus unreads + notifications only.
+  // Tracks Bot unreads & pending requests + Conversation Bus unreads + human sessions awaiting
+  // approval/elicitation + notifications only (plain stale `has_unread` never pollutes global red dots).
   useEffect(() => {
-    let unreadOrActionCount = unreadNotifications + pluginConvBadgeTotals.totalUnread;
-    let hasUrgentAction = false;
+    let unreadOrActionCount =
+      unreadNotifications +
+      pluginConvBadgeTotals.totalUnread +
+      sessionActionableTotals.totalActionable;
+    let hasUrgentAction = sessionActionableTotals.totalActionable > 0;
     for (const entry of botsList) {
       const unread = entry.item.unread_count ?? 0;
       const pending = entry.item.pending_requests ?? 0;
@@ -1319,6 +1353,7 @@ export function App() {
     allClusterSessions,
     botsList,
     pluginConvBadgeTotals.totalUnread,
+    sessionActionableTotals.totalActionable,
     activePluginConvItem?.conversation.name,
     selectedPluginConv?.conversationId,
     unreadNotifications,
@@ -3159,13 +3194,6 @@ export function App() {
     return new Set(resolved.pinned.map((i) => i.id));
   }, [botsList, displayPrefs.sidebarPinnedNavIds, host?.default_pinned_nav, installedPlugins]);
 
-  const botSessionIdSet = useMemo(() => collectBotSessionIds(botsList), [botsList]);
-
-  const humanTempSessions = useMemo(
-    () => filterHumanTempSessions(allClusterSessions, botSessionIdSet),
-    [allClusterSessions, botSessionIdSet],
-  );
-
   const { visible: directorySessions, hiddenCount: hiddenBotInternalsCount } = useMemo(
     () => filterDirectorySessions(allClusterSessions, botSessionIdSet, dirIncludeBotInternals),
     [allClusterSessions, botSessionIdSet, dirIncludeBotInternals],
@@ -3181,16 +3209,31 @@ export function App() {
     [botsList, activeView, selectedBotId, effectiveBotNodeId, localGatewayId],
   );
 
-  // Global / top-left / mobile bottom-tab / back-pill badges count Bot + Conversation Bus unreads
-  // & pending requests only; temporary chat unreads remain isolated to the bottom collapsible badge.
-  const conversationsUnreadCount = botBadgeTotals.totalUnread + pluginConvBadgeTotals.totalUnread;
+  // Global / top-left / mobile bottom-tab / back-pill badges count Bot unreads & pending requests +
+  // Conversation Bus unreads + human conversations awaiting approval/elicitation only (plain stale
+  // `has_unread` on older sessions never pollutes global red dots).
+  const conversationsUnreadCount =
+    botBadgeTotals.totalUnread +
+    pluginConvBadgeTotals.totalUnread +
+    sessionActionableTotals.totalActionable;
   const conversationsHasWarnBadge = useMemo(
-    () => botsList.some((b) => (b.item.pending_requests ?? 0) > 0),
-    [botsList],
+    () =>
+      botsList.some((b) => (b.item.pending_requests ?? 0) > 0) ||
+      sessionActionableTotals.totalActionable > 0,
+    [botsList, sessionActionableTotals.totalActionable],
   );
-  const otherUnreadForBotBack = botBadgeTotals.otherUnread + pluginConvBadgeTotals.totalUnread;
-  const otherUnreadForConvBack = botBadgeTotals.totalUnread + pluginConvBadgeTotals.otherUnread;
-  const otherUnreadForChatBack = botBadgeTotals.totalUnread + pluginConvBadgeTotals.totalUnread;
+  const otherUnreadForBotBack =
+    botBadgeTotals.otherUnread +
+    pluginConvBadgeTotals.totalUnread +
+    sessionActionableTotals.totalActionable;
+  const otherUnreadForConvBack =
+    botBadgeTotals.totalUnread +
+    pluginConvBadgeTotals.otherUnread +
+    sessionActionableTotals.totalActionable;
+  const otherUnreadForChatBack =
+    botBadgeTotals.totalUnread +
+    pluginConvBadgeTotals.totalUnread +
+    sessionActionableTotals.otherActionable;
 
   const pluginBadgeSummary = useMemo(
     () => computePluginBadgeSummary(installedPlugins, pluginBadges),
@@ -3226,7 +3269,7 @@ export function App() {
           pluginConversations={pluginConvs.conversations}
           customOrder={botOrder}
           onReorderBots={handleReorderBots}
-          tempSessions={humanTempSessions}
+          humanSessions={humanConversations}
           activeView={activeView}
           selectedBotId={selectedBotId}
           selectedBotNodeId={botNodeId}
@@ -3236,7 +3279,7 @@ export function App() {
           switchingSessionId={switchingSessionId}
           onSelectBot={handleSelectBot}
           onSelectPluginConversation={handleSelectPluginConversation}
-          onSelectTempSession={(hostNodeId, sid) => {
+          onSelectSession={(hostNodeId, sid) => {
             setActiveLightNodeId(null);
             const matched = allClusterSessions.find(
               (e) => e.hostNodeId === hostNodeId && e.session.id === sid,
@@ -3257,7 +3300,7 @@ export function App() {
             void pluginConvs.refreshAll();
           }}
           onOpenCreateBot={handleOpenCreateBotModal}
-          onOpenNewTempSession={(hostNodeId) => {
+          onOpenNewSession={(hostNodeId) => {
             setActiveLightNodeId(null);
             setNewModalTab('new');
             setNewModalCwd(null);

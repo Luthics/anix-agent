@@ -1684,7 +1684,7 @@ export function Sidebar({
                     <button
                       type="button"
                       role="menuitem"
-                      data-testid="conv-new-temp"
+                      data-testid="conv-new-chat"
                       className="anix-im-new-item"
                       onClick={() => {
                         setNewMenuOpen(false);
@@ -1698,7 +1698,7 @@ export function Sidebar({
                       }}
                     >
                       <SquarePen size={14} strokeWidth={1.8} />
-                      <span>{t('conv.new_temp_chat')}</span>
+                      <span>{t('conv.new_chat')}</span>
                     </button>
                   </div>
                 )}

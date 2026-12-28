@@ -1133,11 +1133,11 @@ export const EN_MESSAGES = {
   // Unified Pure IM Conversations & Directory View
   'conv.new_btn': 'New',
   'conv.new_bot': 'New Bot',
-  'conv.new_temp_chat': 'Start temporary chat',
+  'conv.new_chat': 'New conversation',
   'conv.switch_to_directory': 'Switch to node & project directory view',
   'conv.switch_to_im': 'Switch to pure IM view',
-  'conv.temp_section': 'Temporary chats',
-  'conv.temp_empty': 'No temporary chats yet',
+  'conv.older_section': 'Older conversations',
+  'conv.older_show_more': 'Show {count} more',
   'conv.dir_include_bot_internals': 'Include Bot & subagent internals',
 
   // Mobile-First Two-Tier Navigation & Compact Composer

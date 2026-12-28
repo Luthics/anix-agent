@@ -155,11 +155,10 @@ export function computeChatUnreadTotals(
 }
 
 /**
- * Count unread/actionable temporary chat sessions for the isolated bottom `Temporary chats`
- * section badge (excluding the currently active open session).
+ * Count unread or actionable human conversations (excluding the currently active open session).
  */
-export function countTempSessionUnread(
-  tempSessions: readonly ClusterSessionEntry[],
+export function countSessionUnread(
+  sessions: readonly ClusterSessionEntry[],
   active?: {
     hostNodeId: string | null;
     sessionId: string | null;
@@ -170,7 +169,7 @@ export function countTempSessionUnread(
     ? normalizeBotHostNodeId(active.hostNodeId, active.localGatewayId)
     : null;
   let count = 0;
-  for (const e of tempSessions) {
+  for (const e of sessions) {
     const isUnread = Boolean(
       e.session.has_pending_approval ||
         e.session.has_pending_elicitation ||
@@ -184,6 +183,44 @@ export function countTempSessionUnread(
     count += 1;
   }
   return count;
+}
+
+export interface SessionActionableTotals {
+  /** Human conversations awaiting approval or elicitation (never plain stale `has_unread`). */
+  totalActionable: number;
+  /** Actionable human conversations excluding the currently open session (`← N` back pill). */
+  otherActionable: number;
+}
+
+export function computeSessionActionableTotals(
+  sessions: readonly ClusterSessionEntry[],
+  exclude?: {
+    hostNodeId: string | null;
+    sessionId: string | null;
+    localGatewayId?: string | null;
+  },
+): SessionActionableTotals {
+  const excludedHost = exclude
+    ? normalizeBotHostNodeId(exclude.hostNodeId, exclude.localGatewayId)
+    : null;
+  let totalActionable = 0;
+  let otherActionable = 0;
+  for (const e of sessions) {
+    const actionable = Boolean(
+      e.session.has_pending_approval || e.session.has_pending_elicitation,
+    );
+    if (!actionable) continue;
+    totalActionable += 1;
+    const entryHost = normalizeBotHostNodeId(e.hostNodeId, exclude?.localGatewayId);
+    const isExcluded =
+      Boolean(exclude?.sessionId) &&
+      e.session.id === exclude?.sessionId &&
+      entryHost === excludedHost;
+    if (!isExcluded) {
+      otherActionable += 1;
+    }
+  }
+  return { totalActionable, otherActionable };
 }
 
 export interface PluginBadgeSummary {

@@ -3,7 +3,7 @@ import {
   canonicalSessionKey,
   collectBotSessionIds,
   filterDirectorySessions,
-  filterHumanTempSessions,
+  filterHumanConversations,
   findBotChildThreads,
   isBotUnderlyingSession,
 } from '../src/lib/conversationClassify';
@@ -166,7 +166,7 @@ describe('conversationClassify: Bot underlying sessions, child threads, and temp
     ]);
   });
 
-  test('filterHumanTempSessions strips bot underlying sessions, bot delegates, transitive subagents, workflows, and muted entries', () => {
+  test('filterHumanConversations strips bot underlying sessions, bot delegates, transitive subagents, workflows, and muted entries', () => {
     const all: ClusterSessionEntry[] = [
       mkSession('debian-dev', 's-bot-curr', { updatedAt: '2026-12-28T13:00:00Z' }),
       mkSession('debian-dev', 's-bot-old', {
@@ -202,8 +202,8 @@ describe('conversationClassify: Bot underlying sessions, child threads, and temp
       }),
     ];
 
-    const temps = filterHumanTempSessions(all, botSessionIds);
-    expect(temps.map((e) => e.session.id)).toEqual(['s-human-newer', 's-human-older']);
+    const humanConvs = filterHumanConversations(all, botSessionIds);
+    expect(humanConvs.map((e) => e.session.id)).toEqual(['s-human-newer', 's-human-older']);
   });
 
   test('filterDirectorySessions hides Bot underlying & delegated descendants by default and restores them when toggled ON', () => {

@@ -37,14 +37,18 @@ import {
 import {
   buildUnifiedGlobalOrderKeys,
   mergeUnifiedConversationsRoster,
+  partitionImHumanSessions,
   pluginConvSelectionKey,
+  pruneTrailingAutoSessionOrderKeys,
   type PluginConversationItem,
 } from '../lib/conversationBus';
 import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { useI18n } from '../lib/i18n';
-import { countTempSessionUnread } from '../lib/mobileNav';
+import { countSessionUnread } from '../lib/mobileNav';
 import { botNavId } from '../lib/sidebarNav';
 import type { GlobalMeshNode } from '../types';
+
+const OLDER_CONVERSATIONS_PAGE_SIZE = 20;
 
 export interface ImConversationsPaneProps {
   width: number;
@@ -60,8 +64,8 @@ export interface ImConversationsPaneProps {
   pluginConversations?: readonly PluginConversationItem[];
   customOrder?: readonly string[];
   onReorderBots?: (nextOrder: string[]) => void;
-  /** Human-initiated temporary sessions strictly filtered by `filterHumanTempSessions`. */
-  tempSessions: readonly ClusterSessionEntry[];
+  /** Human-initiated conversations strictly filtered by `filterHumanConversations`. */
+  humanSessions: readonly ClusterSessionEntry[];
   activeView:
     | 'chat'
     | 'bots'
@@ -88,10 +92,10 @@ export interface ImConversationsPaneProps {
     conversationId: string,
     hostNodeId: string | null,
   ) => void;
-  onSelectTempSession: (hostNodeId: string | null, sessionId: string) => void;
+  onSelectSession: (hostNodeId: string | null, sessionId: string) => void;
   onRefresh: () => void;
   onOpenCreateBot: (defaultHostNodeId?: string | null) => void;
-  onOpenNewTempSession: (defaultHostNodeId?: string | null) => void;
+  onOpenNewSession: (defaultHostNodeId?: string | null) => void;
   onSwitchToDirectoryView: () => void;
   pinnedNavIds: ReadonlySet<string>;
   onTogglePinBot: (botId: string, hostNodeId?: string | null) => void;
@@ -119,7 +123,7 @@ export function ImConversationsPane({
   pluginConversations = [],
   customOrder = [],
   onReorderBots,
-  tempSessions,
+  humanSessions,
   activeView,
   selectedBotId,
   selectedBotNodeId,
@@ -129,10 +133,10 @@ export function ImConversationsPane({
   switchingSessionId,
   onSelectBot,
   onSelectPluginConversation,
-  onSelectTempSession,
+  onSelectSession,
   onRefresh,
   onOpenCreateBot,
-  onOpenNewTempSession,
+  onOpenNewSession,
   onSwitchToDirectoryView,
   pinnedNavIds,
   onTogglePinBot,
@@ -142,9 +146,14 @@ export function ImConversationsPane({
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const newMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Option A: bottom collapsible "Temporary chats (N)" starts collapsed by default,
-  // and expands automatically whenever the user opens a temporary session.
-  const [tempExpanded, setTempExpanded] = useState<boolean>(false);
+  // Dormant historical sessions (>24h idle & read) live in a collapsed, paginated bottom section
+  // so 150+ older chats never dilute the primary IM list.
+  const [olderExpanded, setOlderExpanded] = useState<boolean>(false);
+  const [olderVisibleLimit, setOlderVisibleLimit] = useState<number>(OLDER_CONVERSATIONS_PAGE_SIZE);
+
+  useEffect(() => {
+    setOlderVisibleLimit(OLDER_CONVERSATIONS_PAGE_SIZE);
+  }, [rosterNodeFilter, olderExpanded]);
 
   const effectiveBotNodeId =
     selectedBotNodeId && selectedBotNodeId !== localGatewayId ? selectedBotNodeId : null;
@@ -164,9 +173,47 @@ export function ImConversationsPane({
     return pluginConversations.filter((c) => c.nodeId === rosterNodeFilter);
   }, [pluginConversations, rosterNodeFilter]);
 
+  const activeChatSessionId = activeView === 'chat' ? (switchingSessionId ?? activeSessionId) : null;
+  const activeSessionRef = useMemo(
+    () =>
+      activeChatSessionId
+        ? { hostNodeId: activeSessionNodeId, sessionId: activeChatSessionId }
+        : null,
+    [activeChatSessionId, activeSessionNodeId],
+  );
+
+  const allSessionPartition = useMemo(
+    () =>
+      partitionImHumanSessions({
+        sessions: humanSessions,
+        customOrder,
+        localGatewayId,
+        activeSession: activeSessionRef,
+        pinnedNavIds,
+      }),
+    [humanSessions, customOrder, localGatewayId, activeSessionRef, pinnedNavIds],
+  );
+
+  const visiblePrimarySessions = useMemo(() => {
+    if (!rosterNodeFilter) return allSessionPartition.primary;
+    return allSessionPartition.primary.filter((e) => e.nodeId === rosterNodeFilter);
+  }, [allSessionPartition.primary, rosterNodeFilter]);
+
+  const visibleOlderSessions = useMemo(() => {
+    if (!rosterNodeFilter) return allSessionPartition.older;
+    return allSessionPartition.older.filter((e) => e.nodeId === rosterNodeFilter);
+  }, [allSessionPartition.older, rosterNodeFilter]);
+
   const allUnifiedRoster = useMemo(
-    () => mergeUnifiedConversationsRoster(bots, pluginConversations, customOrder, localGatewayId),
-    [bots, pluginConversations, customOrder, localGatewayId],
+    () =>
+      mergeUnifiedConversationsRoster(
+        bots,
+        pluginConversations,
+        allSessionPartition.primary,
+        customOrder,
+        localGatewayId,
+      ),
+    [bots, pluginConversations, allSessionPartition.primary, customOrder, localGatewayId],
   );
 
   const visibleUnifiedRoster = useMemo(
@@ -174,10 +221,11 @@ export function ImConversationsPane({
       mergeUnifiedConversationsRoster(
         visibleBots,
         visiblePluginConvs,
+        visiblePrimarySessions,
         customOrder,
         localGatewayId,
       ),
-    [visibleBots, visiblePluginConvs, customOrder, localGatewayId],
+    [visibleBots, visiblePluginConvs, visiblePrimarySessions, customOrder, localGatewayId],
   );
 
   const distinctVisibleNodeCount = useMemo(
@@ -185,49 +233,26 @@ export function ImConversationsPane({
     [visibleBots],
   );
 
-  const visibleTempSessions = useMemo(() => {
-    if (!rosterNodeFilter) return tempSessions;
-    return tempSessions.filter((e) => e.nodeId === rosterNodeFilter);
-  }, [tempSessions, rosterNodeFilter]);
-
-  const activeTempSessionId = activeView === 'chat' ? (switchingSessionId ?? activeSessionId) : null;
-  const activeTempKey = useMemo(() => {
-    if (!activeTempSessionId) return null;
-    const match = visibleTempSessions.find(
-      (e) => e.session.id === activeTempSessionId && e.hostNodeId === activeSessionNodeId,
-    );
-    return match ? `${match.nodeId}:${match.session.id}` : null;
-  }, [activeTempSessionId, activeSessionNodeId, visibleTempSessions]);
-
-  const lastAutoExpandedTempKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (activeTempKey && activeTempKey !== lastAutoExpandedTempKeyRef.current) {
-      lastAutoExpandedTempKeyRef.current = activeTempKey;
-      setTempExpanded(true);
-    } else if (!activeTempKey) {
-      lastAutoExpandedTempKeyRef.current = null;
-    }
-  }, [activeTempKey]);
-
-  const tempUnreadCount = useMemo(
+  const olderUnreadCount = useMemo(
     () =>
-      countTempSessionUnread(
-        visibleTempSessions,
+      countSessionUnread(
+        visibleOlderSessions,
         activeView === 'chat'
           ? {
               hostNodeId: activeSessionNodeId,
-              sessionId: activeTempSessionId,
+              sessionId: activeChatSessionId,
               localGatewayId,
             }
           : undefined,
       ),
-    [visibleTempSessions, activeView, activeSessionNodeId, activeTempSessionId, localGatewayId],
+    [visibleOlderSessions, activeView, activeSessionNodeId, activeChatSessionId, localGatewayId],
   );
 
-  const tempHasBusy = useMemo(
-    () => visibleTempSessions.some((e) => Boolean(e.session.is_busy)),
-    [visibleTempSessions],
+  const pagedOlderSessions = useMemo(
+    () => visibleOlderSessions.slice(0, olderVisibleLimit),
+    [visibleOlderSessions, olderVisibleLimit],
   );
+  const remainingOlderCount = Math.max(0, visibleOlderSessions.length - pagedOlderSessions.length);
 
   // Close `+` popover on outside click / Escape
   useEffect(() => {
@@ -377,14 +402,20 @@ export function ImConversationsPane({
         localGatewayIdRef.current,
       );
       const visibleKeys = visibleUnifiedRef.current.map((e) => e.orderKey);
-      const nextOrder = reorderBotKeysWithinSubset({
+      const rawNextOrder = reorderBotKeysWithinSubset({
         allOrderedKeys,
         visibleKeys,
         fromKey: cur.fromKey,
         toKey: cur.targetKey,
         position: cur.position,
       });
-      if (!botOrdersEqual(allOrderedKeys, nextOrder)) {
+      const nextOrder = pruneTrailingAutoSessionOrderKeys(
+        rawNextOrder,
+        customOrderRef.current,
+        cur.fromKey,
+        localGatewayIdRef.current,
+      );
+      if (!botOrdersEqual(customOrderRef.current, nextOrder)) {
         reorder(nextOrder);
       }
     };
@@ -484,15 +515,15 @@ export function ImConversationsPane({
                 <button
                   type="button"
                   role="menuitem"
-                  data-testid="conv-new-temp"
+                  data-testid="conv-new-chat"
                   className="anix-im-new-item"
                   onClick={() => {
                     setNewMenuOpen(false);
-                    onOpenNewTempSession(targetCreateHostNode);
+                    onOpenNewSession(targetCreateHostNode);
                   }}
                 >
                   <SquarePen size={14} strokeWidth={1.8} />
-                  <span>{t('conv.new_temp_chat')}</span>
+                  <span>{t('conv.new_chat')}</span>
                 </button>
               </div>
             )}
@@ -559,6 +590,102 @@ export function ImConversationsPane({
                 rosterDrag.targetKey === orderKey &&
                 rosterDrag.position === 'after',
             );
+
+            if (unified.type === 'session') {
+              const sessEntry = unified.entry;
+              const s = sessEntry.session;
+              const isSelected =
+                activeView === 'chat' &&
+                sessEntry.hostNodeId === activeSessionNodeId &&
+                (s.id === activeSessionId || s.id === switchingSessionId);
+              const hasPending = Boolean(s.has_pending_approval || s.has_pending_elicitation);
+              const isUnread = Boolean(hasPending || s.has_unread);
+              const title = cleanSessionTitle(s.title || s.id);
+              const folder = folderBaseName(s.cwd);
+              const subtitle = folder ? `${sessEntry.nodeId} · ${folder}` : sessEntry.nodeId;
+              const lastTime = s.updated_at ? fmtRelativeTime(s.updated_at) : '';
+              const dotClass = hasPending
+                ? 'warn'
+                : s.is_busy
+                  ? 'running'
+                  : s.has_unread
+                    ? 'awake'
+                    : null;
+              return (
+                <div
+                  key={orderKey}
+                  ref={(el) => {
+                    if (el) {
+                      rosterRowRefs.current.set(orderKey, el);
+                    } else {
+                      rosterRowRefs.current.delete(orderKey);
+                    }
+                  }}
+                  data-session-id={s.id}
+                  data-bot-order-key={orderKey}
+                  data-testid={`im-session-row-${s.id}`}
+                  className={`anix-bots-roster-wrap${canReorderRoster ? ' can-reorder' : ''}${isDraggingRow ? ' is-dragging' : ''}${showDropBefore ? ' drop-before' : ''}${showDropAfter ? ' drop-after' : ''}`}
+                >
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      if (!isMobile && canReorderRoster) {
+                        startRosterDrag(e, orderKey, { fromHandle: false });
+                      }
+                    }}
+                    onClick={() => {
+                      if (suppressRowClickRef.current) return;
+                      onSelectSession(sessEntry.hostNodeId, s.id);
+                    }}
+                    className={`anix-bots-roster-item${isSelected ? ' active' : ''}${isUnread ? ' has-unread' : ''}`}
+                  >
+                    <span className="anix-bots-avatar anix-session-avatar">
+                      <MessageSquare size={15.5} strokeWidth={1.8} />
+                      {dotClass && <span className={`anix-bots-avatar-dot ${dotClass}`} />}
+                    </span>
+                    <span className="anix-bots-roster-copy">
+                      <span className="anix-bots-roster-top">
+                        <span className="anix-bots-roster-name">{title}</span>
+                        <span className="anix-bots-roster-badges">
+                          {lastTime && <span className="anix-bots-roster-time">{lastTime}</span>}
+                          {hasPending && (
+                            <span
+                              className="anix-bots-roster-pill warn"
+                              data-testid={`im-session-pending-${s.id}`}
+                            >
+                              !
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                      <span className="anix-bots-roster-meta-row">
+                        <span
+                          className="anix-bots-roster-preview"
+                          title={s.cwd || sessEntry.nodeId}
+                        >
+                          {subtitle}
+                        </span>
+                      </span>
+                    </span>
+                  </button>
+                  {canReorderRoster && (
+                    <span
+                      role="button"
+                      tabIndex={-1}
+                      aria-label={t('bots.drag_reorder_handle')}
+                      title={t('bots.drag_reorder_handle')}
+                      data-testid={`session-drag-handle-${s.id}`}
+                      className="anix-bots-roster-grip"
+                      style={{ touchAction: 'none' }}
+                      onPointerDown={(e) => startRosterDrag(e, orderKey, { fromHandle: true })}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <GripVertical size={isMobile ? 15 : 13} strokeWidth={1.8} />
+                    </span>
+                  )}
+                </div>
+              );
+            }
 
             if (unified.type === 'plugin_conv') {
               const convItem = unified.conv;
@@ -802,46 +929,35 @@ export function ImConversationsPane({
           })
         )}
 
-        {/* Option A: Subtle collapsible bottom section for human-initiated temporary chats */}
-        <div className="anix-im-temp-section" data-testid="im-temp-chats-section">
-          <button
-            type="button"
-            className={`anix-im-temp-toggle${tempExpanded ? ' is-open' : ''}`}
-            data-testid="im-temp-chats-toggle"
-            aria-expanded={tempExpanded}
-            onClick={() => setTempExpanded((v) => !v)}
-          >
-            <span className="anix-im-temp-toggle-left">
-              {tempExpanded ? <ChevronDown size={12.5} /> : <ChevronRight size={12.5} />}
-              <span>{t('conv.temp_section')}</span>
-              <span className="anix-im-temp-count">({visibleTempSessions.length})</span>
-            </span>
-            {tempUnreadCount > 0 ? (
-              <span
-                className="anix-im-temp-unread-badge"
-                data-testid="im-temp-unread-badge"
-              >
-                {tempUnreadCount > 99 ? '99+' : tempUnreadCount}
+        {/* Minimal bottom paginated section for dormant historical sessions (>24h idle & read) */}
+        {visibleOlderSessions.length > 0 && (
+          <div className="anix-im-older-section" data-testid="im-older-conversations-section">
+            <button
+              type="button"
+              className={`anix-im-older-toggle${olderExpanded ? ' is-open' : ''}`}
+              data-testid="im-older-conversations-toggle"
+              aria-expanded={olderExpanded}
+              onClick={() => setOlderExpanded((v) => !v)}
+            >
+              <span className="anix-im-older-toggle-left">
+                {olderExpanded ? <ChevronDown size={12.5} /> : <ChevronRight size={12.5} />}
+                <span>{t('conv.older_section')}</span>
+                <span className="anix-im-older-count">({visibleOlderSessions.length})</span>
               </span>
-            ) : !tempExpanded && tempHasBusy ? (
-              <span className="anix-im-temp-indicator is-busy" aria-hidden="true" />
-            ) : null}
-          </button>
+              {olderUnreadCount > 0 && (
+                <span
+                  className="anix-im-older-badge"
+                  data-testid="im-older-unread-badge"
+                >
+                  {olderUnreadCount > 99 ? '99+' : olderUnreadCount}
+                </span>
+              )}
+            </button>
 
-          {tempExpanded && (
-            <div className="anix-im-temp-list" data-testid="im-temp-chats-list">
-              {visibleTempSessions.length === 0 ? (
-                <div className="anix-im-temp-empty">{t('conv.temp_empty')}</div>
-              ) : (
-                visibleTempSessions.map((entry) => {
+            {olderExpanded && (
+              <div className="anix-im-older-list" data-testid="im-older-conversations-list">
+                {pagedOlderSessions.map((entry) => {
                   const s = entry.session;
-                  const isSelected =
-                    activeView === 'chat' &&
-                    entry.hostNodeId === activeSessionNodeId &&
-                    (s.id === activeSessionId || s.id === switchingSessionId);
-                  const isUnread = Boolean(
-                    s.has_pending_approval || s.has_pending_elicitation || s.has_unread,
-                  );
                   const title = cleanSessionTitle(s.title || s.id);
                   const folder = folderBaseName(s.cwd);
                   const subtitle = folder ? `${entry.nodeId} · ${folder}` : entry.nodeId;
@@ -849,36 +965,45 @@ export function ImConversationsPane({
                     <button
                       key={`${entry.nodeId}:${s.id}`}
                       type="button"
-                      data-testid={`im-temp-session-${s.id}`}
-                      className={`anix-im-temp-row${isSelected ? ' active' : ''}${isUnread ? ' has-unread' : ''}`}
-                      onClick={() => onSelectTempSession(entry.hostNodeId, s.id)}
+                      data-testid={`im-older-session-${s.id}`}
+                      className="anix-im-older-row"
+                      onClick={() => onSelectSession(entry.hostNodeId, s.id)}
                     >
-                      <span className="anix-im-temp-ico">
-                        <MessageSquare size={13.5} strokeWidth={1.75} />
-                        {s.is_busy ? (
-                          <span className="anix-im-temp-dot is-busy" aria-hidden="true" />
-                        ) : isUnread ? (
-                          <span className="anix-im-temp-dot is-unread" aria-hidden="true" />
-                        ) : null}
+                      <span className="anix-im-older-ico">
+                        <MessageSquare size={13} strokeWidth={1.75} />
                       </span>
-                      <span className="anix-im-temp-copy">
-                        <span className="anix-im-temp-top">
-                          <span className="anix-im-temp-title">{title}</span>
-                          <span className="anix-im-temp-time">
+                      <span className="anix-im-older-copy">
+                        <span className="anix-im-older-top">
+                          <span className="anix-im-older-title">{title}</span>
+                          <span className="anix-im-older-time">
                             {fmtRelativeTime(s.updated_at)}
                           </span>
                         </span>
-                        <span className="anix-im-temp-sub" title={s.cwd || entry.nodeId}>
+                        <span className="anix-im-older-sub" title={s.cwd || entry.nodeId}>
                           {subtitle}
                         </span>
                       </span>
                     </button>
                   );
-                })
-              )}
-            </div>
-          )}
-        </div>
+                })}
+                {remainingOlderCount > 0 && (
+                  <button
+                    type="button"
+                    className="anix-im-older-more"
+                    data-testid="im-older-show-more"
+                    onClick={() =>
+                      setOlderVisibleLimit((n) => n + OLDER_CONVERSATIONS_PAGE_SIZE)
+                    }
+                  >
+                    {t('conv.older_show_more', {
+                      count: Math.min(OLDER_CONVERSATIONS_PAGE_SIZE, remainingOlderCount),
+                    })}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </aside>
   );

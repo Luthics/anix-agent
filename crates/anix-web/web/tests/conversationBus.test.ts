@@ -1,17 +1,21 @@
 import { describe, expect, test } from 'bun:test';
 import type { ClusterBotEntry } from '../src/hooks/useClusterBots';
-import { reorderBotKeysWithinSubset } from '../src/lib/botOrder';
+import type { ClusterSessionEntry } from '../src/hooks/useClusterSessions';
+import { normalizeBotOrderKey, reorderBotKeysWithinSubset } from '../src/lib/botOrder';
 import {
   applyConversationWsEvent,
   buildSyntheticConversationSnapshot,
   buildUnifiedGlobalOrderKeys,
   canonicalPluginConvOrderKey,
+  canonicalSessionOrderKey,
   computePluginConvBadgeTotals,
   conversationMessageToTimelineItem,
   isSafeConversationId,
   mergeConversationMessages,
   mergeUnifiedConversationsRoster,
+  partitionImHumanSessions,
   pluginConvSelectionKey,
+  pruneTrailingAutoSessionOrderKeys,
   resolveConversationEndpoint,
   resolveConversationWsUrl,
   type PluginConversationItem,
@@ -70,6 +74,37 @@ function makePluginConv(
       name: `Room ${convId}`,
       unread_count: 0,
       ...overrides,
+    },
+  };
+}
+
+function makeSessionEntry(
+  nodeId: string,
+  id: string,
+  updatedAt: string,
+  opts?: {
+    isBusy?: boolean;
+    hasUnread?: boolean;
+    hasApproval?: boolean;
+    hasElicitation?: boolean;
+    hostNodeId?: string | null;
+  },
+): ClusterSessionEntry {
+  const hostNodeId = opts && 'hostNodeId' in opts ? opts.hostNodeId ?? null : nodeId === 'mb3' ? null : nodeId;
+  return {
+    nodeId,
+    hostNodeId,
+    isLocal: hostNodeId === null,
+    session: {
+      id,
+      title: `Session ${id}`,
+      cwd: `/work/${id}`,
+      created_at: updatedAt,
+      updated_at: updatedAt,
+      is_busy: Boolean(opts?.isBusy),
+      has_pending_approval: Boolean(opts?.hasApproval),
+      has_pending_elicitation: Boolean(opts?.hasElicitation),
+      has_unread: Boolean(opts?.hasUnread),
     },
   };
 }
@@ -167,37 +202,116 @@ describe('conversationMessageToTimelineItem & multi-party mapping', () => {
   });
 });
 
-describe('unified roster ordering, WS incremental merge, and routing', () => {
-  test('coexists native Bot keys and plugin conversation keys in shared drag-reorder order', () => {
+describe('unified roster ordering, anti-dilution partitioning, WS incremental merge, and routing', () => {
+  test('coexists Bots, plugin conversations, and human sessions in shared cross-type drag-reorder order', () => {
     const bots = [makeBot('mb3', 'alpha'), makeBot('mb3', 'beta')];
     const convs = [
       makePluginConv('mb3', 'bridge', 'team-room'),
       makePluginConv('mb3', 'bridge', 'friend-bot', { kind: 'external_bot' }),
     ];
+    const sessions = [
+      makeSessionEntry('mb3', 's-older-recent', '2026-12-28T09:00:00Z'),
+      makeSessionEntry('debian-dev', 's-newer-recent', '2026-12-28T11:00:00Z'),
+    ];
 
-    const initial = mergeUnifiedConversationsRoster(bots, convs, [], 'mb3');
+    expect(canonicalSessionOrderKey('mb3', 's-1')).toBe('mb3:sess:s-1');
+    expect(normalizeBotOrderKey('local:sess:s-1', 'mb3')).toBe('mb3:sess:s-1');
+
+    // Default order: staticBots -> staticPluginConvs -> primarySessions (updated_at desc)
+    const initial = mergeUnifiedConversationsRoster(bots, convs, sessions, [], 'mb3');
     expect(initial.map((e) => e.orderKey)).toEqual([
       'mb3:alpha',
       'mb3:beta',
       'mb3:conv:bridge:friend-bot',
       'mb3:conv:bridge:team-room',
+      'debian-dev:sess:s-newer-recent',
+      'mb3:sess:s-older-recent',
     ]);
 
-    // Drag `mb3:conv:bridge:team-room` before `mb3:alpha` using shared reorder helper!
-    const allKeys = buildUnifiedGlobalOrderKeys([], initial, 'mb3');
-    const reorderedKeys = reorderBotKeysWithinSubset({
+    // Drag a human session (`debian-dev:sess:s-newer-recent`) to the very top above Bots!
+    const allKeys = buildUnifiedGlobalOrderKeys(['offline-node:bot-z'], initial, 'mb3');
+    const rawReordered = reorderBotKeysWithinSubset({
       allOrderedKeys: allKeys,
-      visibleKeys: allKeys,
-      fromKey: 'mb3:conv:bridge:team-room',
+      visibleKeys: initial.map((e) => e.orderKey),
+      fromKey: 'debian-dev:sess:s-newer-recent',
       toKey: 'mb3:alpha',
       position: 'before',
     });
-    const afterDrag = mergeUnifiedConversationsRoster(bots, convs, reorderedKeys, 'mb3');
+    const pruned = pruneTrailingAutoSessionOrderKeys(
+      rawReordered,
+      ['offline-node:bot-z'],
+      'debian-dev:sess:s-newer-recent',
+      'mb3',
+    );
+    // Offline key preserved, dragged session kept at top, untouched trailing recent session NOT locked forever!
+    expect(pruned).toContain('offline-node:bot-z');
+    expect(pruned).toContain('debian-dev:sess:s-newer-recent');
+    expect(pruned).not.toContain('mb3:sess:s-older-recent');
+
+    const afterDrag = mergeUnifiedConversationsRoster(bots, convs, sessions, pruned, 'mb3');
     expect(afterDrag.map((e) => e.orderKey)).toEqual([
-      'mb3:conv:bridge:team-room',
+      'debian-dev:sess:s-newer-recent',
       'mb3:alpha',
       'mb3:beta',
       'mb3:conv:bridge:friend-bot',
+      'mb3:conv:bridge:team-room',
+      'mb3:sess:s-older-recent',
+    ]);
+  });
+
+  test('partitionImHumanSessions enforces promotion rules & 24h / maxRecentUnordered=8 anti-dilution cap', () => {
+    const nowMs = Date.parse('2026-12-28T12:00:00Z');
+    const sessions: ClusterSessionEntry[] = [
+      // Dormant old sessions (>24h) that MUST be promoted by Rules 1-3:
+      makeSessionEntry('mb3', 's-dragged-old', '2026-12-01T00:00:00Z'),
+      makeSessionEntry('debian-dev', 's-active-old', '2026-12-02T00:00:00Z'),
+      makeSessionEntry('mb3', 's-busy-old', '2026-12-03T00:00:00Z', { isBusy: true }),
+      makeSessionEntry('mb3', 's-approval-old', '2026-12-04T00:00:00Z', { hasApproval: true }),
+      makeSessionEntry('mb3', 's-elicitation-old', '2026-12-05T00:00:00Z', { hasElicitation: true }),
+      makeSessionEntry('mb3', 's-unread-old', '2026-12-06T00:00:00Z', { hasUnread: true }),
+      // Dormant idle/read sessions (>24h) -> MUST go into `older`
+      makeSessionEntry('mb3', 's-dormant-1', '2026-12-20T00:00:00Z'),
+      makeSessionEntry('mb3', 's-dormant-2', '2026-12-27T11:59:59Z'), // 24h + 1s old
+      // 11 idle/read recent sessions within 24h -> only newest 8 enter `primary`, oldest 3 spill to `older`
+      ...Array.from({ length: 11 }, (_, i) =>
+        makeSessionEntry(
+          'mb3',
+          `s-recent-${String(i + 1).padStart(2, '0')}`,
+          new Date(nowMs - (i + 1) * 3600 * 1000).toISOString(),
+        ),
+      ),
+    ];
+
+    const { primary, older } = partitionImHumanSessions({
+      sessions,
+      customOrder: ['local:sess:s-dragged-old'],
+      localGatewayId: 'mb3',
+      activeSession: { hostNodeId: 'debian-dev', sessionId: 's-active-old' },
+      nowMs,
+    });
+
+    const primaryIds = new Set(primary.map((e) => e.session.id));
+    const olderIds = older.map((e) => e.session.id);
+
+    // Rules 1-3 all promoted despite >24h old
+    expect(primaryIds.has('s-dragged-old')).toBe(true);
+    expect(primaryIds.has('s-active-old')).toBe(true);
+    expect(primaryIds.has('s-busy-old')).toBe(true);
+    expect(primaryIds.has('s-approval-old')).toBe(true);
+    expect(primaryIds.has('s-elicitation-old')).toBe(true);
+    expect(primaryIds.has('s-unread-old')).toBe(true);
+
+    // Newest 8 unordered recent sessions promoted; 9..11 + >24h dormant sessions stay in `older` sorted desc
+    for (let i = 1; i <= 8; i += 1) {
+      expect(primaryIds.has(`s-recent-${String(i).padStart(2, '0')}`)).toBe(true);
+    }
+    expect(primary.length).toBe(6 + 8);
+    expect(olderIds).toEqual([
+      's-recent-09',
+      's-recent-10',
+      's-recent-11',
+      's-dormant-2',
+      's-dormant-1',
     ]);
   });
 

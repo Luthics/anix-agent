@@ -147,14 +147,14 @@ export function findBotChildThreads(
 }
 
 /**
- * Filter cluster sessions down to strictly human-initiated temporary conversations for the
- * Pure IM sidebar's collapsible bottom section (`临时对话`):
+ * Filter cluster sessions down to strictly human-initiated conversations for the
+ * unified Pure IM list:
  * - Excludes all Bot underlying sessions (current & historical shifts);
  * - Excludes all delegated child threads / subagents (including transitive children of Bots);
  * - Excludes `muted_in_sidebar` and automated workflow sessions;
  * - Sorted by most recently active (`updated_at desc`).
  */
-export function filterHumanTempSessions(
+export function filterHumanConversations(
   allClusterSessions: readonly ClusterSessionEntry[],
   botSessionIds: ReadonlySet<string>,
 ): ClusterSessionEntry[] {
