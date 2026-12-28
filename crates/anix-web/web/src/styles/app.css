@@ -1719,6 +1719,25 @@ a:hover {
   gap: 4px;
 }
 
+.anix-user-bubble-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+  width: 100%;
+}
+
+.anix-user-sending-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--anix-alias-label-caption);
+  opacity: 0.72;
+  flex-shrink: 0;
+  animation: anix-fade-in 160ms ease both;
+}
+
 .anix-user-bubble {
   max-width: min(525px, 82%);
   padding: 10px 16px;

@@ -261,6 +261,12 @@ export type TimelineItem =
       steering?: boolean;
       media?: TimelineMedia[];
       sender?: MessageSenderDto | null;
+      /** Client-only optimistic flag while awaiting authoritative server confirmation. */
+      optimistic?: boolean;
+      /** Client-only `Date.now()` timestamp when the optimistic bubble appeared. */
+      optimistic_sent_at?: number;
+      /** Client-only highest authoritative server `seq` before this optimistic bubble was inserted. */
+      optimistic_after_seq?: number;
     })
   | (TimelineItemBase & {
       kind: 'reasoning';

@@ -11,7 +11,10 @@ export function isBotPureTimelineItem(item: TimelineItem): boolean {
   if (item.kind === 'notice' && item.severity === 'error') return true;
   if (item.kind === 'user_message') {
     const isHuman = !item.origin || item.origin.kind === 'human';
-    return isHuman && (item.text.trim().length > 0 || (item.media?.length ?? 0) > 0);
+    return (
+      isHuman &&
+      (item.text.trim().length > 0 || (item.media?.length ?? 0) > 0 || Boolean(item.optimistic))
+    );
   }
   return false;
 }

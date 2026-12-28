@@ -52,6 +52,7 @@ import { splitMessageSegments } from '../lib/liveUi';
 import { renderMarkdownHtml, resolveMarkdownImageSrc } from '../lib/markdown';
 import { AnixLiveUi } from './AnixLiveUi';
 import { formatQuotedSelection } from '../lib/messageActions';
+import { OPTIMISTIC_INDICATOR_DELAY_MS } from '../lib/optimisticTimeline';
 import { hydrateRichContent } from '../lib/richRender';
 import {
   extractToolImagePaths,
@@ -990,6 +991,30 @@ const PartyMessageRow = memo(function PartyMessageRow({
   );
 });
 
+function OptimisticSendingGlyph({ sentAtMs }: { sentAtMs: number }) {
+  const { t } = useI18n();
+  const [visible, setVisible] = useState(
+    () => Date.now() - sentAtMs >= OPTIMISTIC_INDICATOR_DELAY_MS,
+  );
+  useEffect(() => {
+    if (visible) return;
+    const remaining = Math.max(0, OPTIMISTIC_INDICATOR_DELAY_MS - (Date.now() - sentAtMs));
+    const timer = window.setTimeout(() => setVisible(true), remaining);
+    return () => window.clearTimeout(timer);
+  }, [sentAtMs, visible]);
+  if (!visible) return null;
+  return (
+    <span
+      className="anix-user-sending-indicator"
+      data-testid="optimistic-sending-indicator"
+      title={t('timeline.sending')}
+      aria-label={t('timeline.sending')}
+    >
+      <Loader2 size={12} className="anix-spin" />
+    </span>
+  );
+}
+
 const TimelineRow = memo(function TimelineRow({
   item,
   isLast,
@@ -1197,64 +1222,76 @@ const TimelineRow = memo(function TimelineRow({
           </div>
         );
       }
+      const isOptimistic = Boolean(item.optimistic);
       return (
-        <div className="anix-user-row">
-          <div className="anix-user-bubble">
-            {item.steering && <div className="anix-user-steer-tag">{t('timeline.steered')}</div>}
-            {item.media && item.media.length > 0 && (
-              <div className="anix-user-media-grid">
-                {item.media.map((m) => {
-                  const src = resolveMediaUrl(m.url, nodeId ?? null);
-                  return (
-                    <a
-                      key={m.id}
-                      href={src}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="anix-user-media-link"
-                      title={m.filename}
-                    >
-                      <img
-                        src={src}
-                        alt={m.filename}
-                        className="anix-user-media-img"
-                        loading="lazy"
-                      />
-                    </a>
-                  );
-                })}
-              </div>
+        <div
+          className={`anix-user-row${isOptimistic ? ' is-optimistic' : ''}`}
+          data-optimistic={isOptimistic ? 'true' : undefined}
+          data-message-id={item.id}
+        >
+          <div className="anix-user-bubble-wrap">
+            {isOptimistic && (
+              <OptimisticSendingGlyph sentAtMs={item.optimistic_sent_at ?? Date.now()} />
             )}
-            {item.text && <div>{item.text}</div>}
+            <div className="anix-user-bubble">
+              {item.steering && <div className="anix-user-steer-tag">{t('timeline.steered')}</div>}
+              {item.media && item.media.length > 0 && (
+                <div className="anix-user-media-grid">
+                  {item.media.map((m) => {
+                    const src = resolveMediaUrl(m.url, nodeId ?? null);
+                    return (
+                      <a
+                        key={m.id}
+                        href={src}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="anix-user-media-link"
+                        title={m.filename}
+                      >
+                        <img
+                          src={src}
+                          alt={m.filename}
+                          className="anix-user-media-img"
+                          loading="lazy"
+                        />
+                      </a>
+                    );
+                  })}
+                </div>
+              )}
+              {item.text && <div>{item.text}</div>}
+            </div>
           </div>
-          <div className="anix-msg-actions">
-            {canRewindMessage && onRewindMessage && (
-              <button
-                type="button"
-                className="anix-msg-action-btn"
-                title={t('timeline.rewind_and_edit')}
-                onClick={() => onRewindMessage(humanTurnIndex ?? null, item.text)}
-              >
-                <RotateCcw size={13} />
-              </button>
-            )}
-            {canForkMessage && onForkMessage && (
-              <button
-                type="button"
-                className="anix-msg-action-btn"
-                disabled={Boolean(forkingSession)}
-                title={t('timeline.fork_from_here')}
-                onClick={() => onForkMessage(humanTurnIndex ?? null, item.text)}
-              >
-                {forkingSession ? (
-                  <Loader2 size={13} className="anix-spin" />
-                ) : (
-                  <GitFork size={13} />
-                )}
-              </button>
-            )}
-            <CopyIconButton text={item.text} title={t('timeline.copy_message')} />
-          </div>
+          {!isOptimistic && (
+            <div className="anix-msg-actions">
+              {canRewindMessage && onRewindMessage && (
+                <button
+                  type="button"
+                  className="anix-msg-action-btn"
+                  title={t('timeline.rewind_and_edit')}
+                  onClick={() => onRewindMessage(humanTurnIndex ?? null, item.text)}
+                >
+                  <RotateCcw size={13} />
+                </button>
+              )}
+              {canForkMessage && onForkMessage && (
+                <button
+                  type="button"
+                  className="anix-msg-action-btn"
+                  disabled={Boolean(forkingSession)}
+                  title={t('timeline.fork_from_here')}
+                  onClick={() => onForkMessage(humanTurnIndex ?? null, item.text)}
+                >
+                  {forkingSession ? (
+                    <Loader2 size={13} className="anix-spin" />
+                  ) : (
+                    <GitFork size={13} />
+                  )}
+                </button>
+              )}
+              <CopyIconButton text={item.text} title={t('timeline.copy_message')} />
+            </div>
+          )}
         </div>
       );
     }
@@ -1865,6 +1902,30 @@ export function Timeline({
   }, [projectedRows, virtualizer]);
 
   const lastSeq = snapshot?.timeline.seq ?? 0;
+  const latestOptimisticId = useMemo(() => {
+    const items = snapshot?.timeline.items;
+    if (!items || items.length === 0) return null;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const it = items[i];
+      if (it.kind === 'user_message' && it.optimistic) return it.id;
+    }
+    return null;
+  }, [snapshot?.timeline.items]);
+  const lastScrolledOptimisticRef = useRef<string | null>(null);
+
+  // Immediately scroll to bottom when the user sends a new optimistic message (even if scrolled up).
+  useLayoutEffect(() => {
+    if (!latestOptimisticId || latestOptimisticId === lastScrolledOptimisticRef.current) return;
+    lastScrolledOptimisticRef.current = latestOptimisticId;
+    stickBottomRef.current = true;
+    onFollowingBottomChange?.(true);
+    setShowJump(false);
+    if (rowCount > 0) {
+      virtualizer.scrollToIndex(rowCount - 1, { align: 'end' });
+      pinScrollToBottom();
+    }
+  }, [latestOptimisticId, rowCount, virtualizer, pinScrollToBottom, onFollowingBottomChange]);
+
   // Keep viewport pinned to the exact bottom as dynamic rows measure (`totalSize`), streaming
   // tokens arrive (`lastSeq`), or a newly opened session finishes hydrating.
   useLayoutEffect(() => {

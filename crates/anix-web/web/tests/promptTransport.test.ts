@@ -1,7 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  decideForegroundWsAction,
   deliverPromptWithHotWsFallback,
+  FOREGROUND_STALE_HIDDEN_MS,
+  FOREGROUND_STALE_SILENCE_MS,
   PendingWsSendTracker,
+  WS_SEND_ACK_TIMEOUT_MS,
 } from '../src/lib/promptTransport';
 import type { TimelinePatch, WorkerSnapshot } from '../src/types';
 
@@ -265,5 +269,100 @@ describe('promptTransport: hot-WS first + zombie-WS idempotent HTTP fallback', (
     expect(res).toEqual({ ok: true, via: 'http' });
     expect(httpCalls).toBe(2);
     expect(reconnects).toBe(1);
+  });
+
+  test('tightens WS_SEND_ACK_TIMEOUT_MS to 1000ms, acks from snapshots, and heals stale foreground WS', async () => {
+    expect(WS_SEND_ACK_TIMEOUT_MS).toBe(1_000);
+
+    // Snapshot confirmation acks pending hot-WS send without triggering HTTP fallback.
+    const tracker = new PendingWsSendTracker();
+    let httpCalls = 0;
+    const res = await deliverPromptWithHotWsFallback({
+      sessionId: 's-snap-ack',
+      text: 'confirmed via snapshot',
+      mediaIds: [],
+      delivery: 'steer',
+      clientMessageId: 'cm_snap_01',
+      canUseHotWs: true,
+      sendWsJson: () => {
+        setTimeout(() => {
+          tracker.ackFromSnapshotItems('s-snap-ack', [
+            {
+              seq: 7,
+              id: 'u-7',
+              ts: '2026-12-28T12:00:00Z',
+              kind: 'user_message',
+              worker_id: 'main',
+              text: 'confirmed via snapshot',
+              origin: { kind: 'human' },
+              steering: true,
+              media: [],
+            },
+          ]);
+        }, 5);
+      },
+      tracker,
+      forceReconnectWs: () => {},
+      sendHttp: async () => {
+        httpCalls += 1;
+      },
+      isTransientHttpErr: () => false,
+      isAuthErr: () => false,
+      wsAckTimeoutMs: 200,
+    });
+    expect(res).toEqual({ ok: true, via: 'ws' });
+    expect(httpCalls).toBe(0);
+
+    // Foreground health policy:
+    // - Closed/closing WS -> reconnect immediately
+    expect(
+      decideForegroundWsAction({
+        wsOpen: false,
+        hasActiveSession: true,
+        hiddenForMs: 0,
+        silenceMs: 0,
+        isOnlineEvent: false,
+      }),
+    ).toBe('reconnect');
+    // - Backgrounded >= 15s & silent >= 15s -> proactive reconnect before user taps Send
+    expect(
+      decideForegroundWsAction({
+        wsOpen: true,
+        hasActiveSession: true,
+        hiddenForMs: FOREGROUND_STALE_HIDDEN_MS,
+        silenceMs: FOREGROUND_STALE_SILENCE_MS,
+        isOnlineEvent: false,
+      }),
+    ).toBe('reconnect');
+    // - Brief 5s background wake on open active socket -> lightweight subscribe probe + watchdog
+    expect(
+      decideForegroundWsAction({
+        wsOpen: true,
+        hasActiveSession: true,
+        hiddenForMs: 5_000,
+        silenceMs: 5_000,
+        isOnlineEvent: false,
+      }),
+    ).toBe('probe_subscribe');
+    // - Online event after long silence -> proactive reconnect
+    expect(
+      decideForegroundWsAction({
+        wsOpen: true,
+        hasActiveSession: true,
+        hiddenForMs: 0,
+        silenceMs: 20_000,
+        isOnlineEvent: true,
+      }),
+    ).toBe('reconnect');
+    // - Freshly active tab -> no churn
+    expect(
+      decideForegroundWsAction({
+        wsOpen: true,
+        hasActiveSession: true,
+        hiddenForMs: 500,
+        silenceMs: 1_000,
+        isOnlineEvent: false,
+      }),
+    ).toBe('none');
   });
 });

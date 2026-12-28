@@ -152,6 +152,7 @@
 
     "timeline.steered": "已引导",
     "timeline.copy_message": "复制消息",
+    "timeline.sending": "发送中…",
     "timeline.copy_agent_message": "复制 Agent 消息",
     "timeline.copy_subagent_event": "复制子 Agent 事件",
     "timeline.badge_agent": "Agent",

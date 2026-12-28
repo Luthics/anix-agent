@@ -1,15 +1,59 @@
-import type { PromptDelivery, TimelinePatch, WorkerSnapshot } from '../types';
+import type { PromptDelivery, TimelineItem, TimelinePatch, WorkerSnapshot } from '../types';
 
 /**
  * Maximum time to wait for a server confirmation frame (`timeline_patches` appending our
  * `user_message` or `workers_updated` enqueuing our `queued_prompts` entry) after transmitting
  * `send_prompt` over a hot WebSocket.
- * If no matching confirmation arrives in this window (e.g. half-open zombie socket after mobile
- * carrier NAT drop — even while a previous turn's assistant stream or draft echoes are still
- * arriving!), transport automatically falls back to idempotent HTTP POST using the exact same
- * `client_message_id`.
+ * Kept tight at 1,000ms: backend `client_message_id` deduplication guarantees 0 duplicates even
+ * if a slow WS frame arrives late, while cutting mobile half-open zombie-WS recovery in half.
  */
-export const WS_SEND_ACK_TIMEOUT_MS = 2_200;
+export const WS_SEND_ACK_TIMEOUT_MS = 1_000;
+
+/** Background duration threshold after which a silent open WS is treated as suspect on wake. */
+export const FOREGROUND_STALE_HIDDEN_MS = 15_000;
+/** Inactivity threshold without any inbound server WS frame before proactively healing on wake. */
+export const FOREGROUND_STALE_SILENCE_MS = 15_000;
+/** Short background duration threshold that triggers a lightweight subscribe re-sync probe. */
+export const FOREGROUND_PROBE_HIDDEN_MS = 3_000;
+
+export type ForegroundWsAction = 'none' | 'reconnect' | 'probe_subscribe';
+
+/**
+ * Decide how to heal or probe the WebSocket when a browser tab returns to foreground
+ * (`visibilitychange` -> `visible`) or the device regains connectivity (`online`).
+ *
+ * Mobile browsers frequently keep TCP sockets in `readyState === OPEN` after backgrounding or
+ * carrier NAT handoffs even though the pipe is dead. Proactively reconnecting when hidden >= 15s
+ * and silent >= 15s (or probing via subscribe + watchdog on shorter wakes) heals zombie sockets
+ * BEFORE the user taps Send.
+ */
+export function decideForegroundWsAction(params: {
+  wsOpen: boolean;
+  hasActiveSession: boolean;
+  hiddenForMs: number;
+  silenceMs: number;
+  isOnlineEvent: boolean;
+}): ForegroundWsAction {
+  if (!params.wsOpen) return 'reconnect';
+  if (params.isOnlineEvent) {
+    if (params.silenceMs >= FOREGROUND_STALE_SILENCE_MS) return 'reconnect';
+    return params.hasActiveSession ? 'probe_subscribe' : 'none';
+  }
+  if (
+    params.hiddenForMs >= FOREGROUND_STALE_HIDDEN_MS &&
+    params.silenceMs >= FOREGROUND_STALE_SILENCE_MS
+  ) {
+    return 'reconnect';
+  }
+  if (
+    params.hasActiveSession &&
+    (params.hiddenForMs > FOREGROUND_PROBE_HIDDEN_MS ||
+      params.silenceMs >= FOREGROUND_STALE_SILENCE_MS)
+  ) {
+    return 'probe_subscribe';
+  }
+  return 'none';
+}
 
 export type WsSendOutcome = 'acked' | 'timeout' | { error: string };
 
@@ -91,6 +135,40 @@ export class PendingWsSendTracker {
           break; // consume one matching user_message per pending send
         }
       }
+    }
+    return acked;
+  }
+
+  /**
+   * Acknowledge matching pending hot-WS sends when a fresh authoritative `snapshot` already
+   * includes the submitted `user_message` (e.g. after rapid subscribe resync).
+   */
+  ackFromSnapshotItems(sessionId: string, items: readonly TimelineItem[]): number {
+    if (this.pending.size === 0 || items.length === 0) return 0;
+    let acked = 0;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i];
+      if (item.kind !== 'user_message' || item.optimistic) continue;
+      if (item.origin && item.origin.kind !== 'human') continue;
+      const itemText = (item.text ?? '').trim();
+      const itemMediaIds = new Set((item.media ?? []).map((m) => m.id));
+      for (const [cid, entry] of this.pending.entries()) {
+        if (entry.sessionId !== sessionId) continue;
+        const idMatch = item.id === entry.clientMessageId;
+        const textMatch = entry.textTrimmed.length > 0 && itemText === entry.textTrimmed;
+        const mediaMatch =
+          entry.textTrimmed.length === 0 &&
+          entry.mediaIds.length > 0 &&
+          entry.mediaIds.some((mid) => itemMediaIds.has(mid));
+        if (idMatch || textMatch || mediaMatch) {
+          clearTimeout(entry.timer);
+          this.pending.delete(cid);
+          entry.resolve('acked');
+          acked += 1;
+          break;
+        }
+      }
+      if (this.pending.size === 0) break;
     }
     return acked;
   }

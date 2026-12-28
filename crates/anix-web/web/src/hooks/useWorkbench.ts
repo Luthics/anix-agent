@@ -24,6 +24,18 @@ import {
   normalizeDraftText,
 } from '../lib/draftSync';
 import {
+  appendOptimisticUserMessage,
+  applyTimelinePatchesWithOptimistic,
+  countAuthoritativeItems,
+  createOptimisticUserMessage,
+  latestAuthoritativeSeq,
+  reconcileSnapshotWithOptimistic,
+  removeOptimisticUserMessage,
+  shouldInsertOptimisticUserMessage,
+  stripOptimisticFromSnapshot,
+} from '../lib/optimisticTimeline';
+import {
+  decideForegroundWsAction,
   deliverPromptWithHotWsFallback,
   PendingWsSendTracker,
 } from '../lib/promptTransport';
@@ -491,6 +503,7 @@ export function useWorkbench(
   const sessionsRefreshPendingRef = useRef<{ includeHost: boolean } | null>(null);
   const lastSessionsRefreshAtRef = useRef<number>(0);
   const wsNodeRef = useRef<string | null | undefined>(undefined);
+  const lastWsFrameAtRef = useRef<number>(0);
   const wsSendTrackerRef = useRef<PendingWsSendTracker>(new PendingWsSendTracker());
   const inFlightSendsRef = useRef<number>(0);
   const sendChainsRef = useRef<Map<string, Promise<unknown>>>(new Map());
@@ -503,11 +516,12 @@ export function useWorkbench(
       seq: number,
       viewOverride?: TimelineView,
     ) => {
-      const view: TimelineView = viewOverride ?? snap.timeline.view ?? activeViewRef.current;
-      const key = snapshotCacheKey(nodeId, snap.session_id, view);
+      const cleanSnap = stripOptimisticFromSnapshot(snap);
+      const view: TimelineView = viewOverride ?? cleanSnap.timeline.view ?? activeViewRef.current;
+      const key = snapshotCacheKey(nodeId, cleanSnap.session_id, view);
       const map = snapshotCacheRef.current;
       map.delete(key);
-      map.set(key, { snapshot: snap, lastSeq: seq });
+      map.set(key, { snapshot: cleanSnap, lastSeq: seq });
       while (map.size > SNAPSHOT_LRU_MAX) {
         const oldest = map.keys().next().value;
         if (oldest === undefined) break;
@@ -772,11 +786,16 @@ export function useWorkbench(
         manualHistorySessionsRef.current.delete(sid);
         hydratedItemIdsRef.current.clear();
       }
-      const patched = applyTimelinePatches(prev.timeline.items, batch);
+      const patched = applyTimelinePatchesWithOptimistic(
+        prev.timeline.items,
+        batch,
+        applyTimelinePatches,
+      );
       const lastSeq = batch[batch.length - 1];
       const seq = 'seq' in lastSeq ? lastSeq.seq : lastSeq.item.seq;
-      const deltaLen = patched.length - prev.timeline.items.length;
-      const prevTotal = prev.timeline.total_items ?? prev.timeline.items.length;
+      const deltaLen =
+        countAuthoritativeItems(patched) - countAuthoritativeItems(prev.timeline.items);
+      const prevTotal = prev.timeline.total_items ?? countAuthoritativeItems(prev.timeline.items);
       const allowWindowTrim =
         !hadReset &&
         deltaLen > 0 &&
@@ -1014,6 +1033,72 @@ export function useWorkbench(
       const effectiveClientMessageId = clientMessageId?.trim() || createClientMessageId();
       const chainKey = `${targetNode ?? '__local__'}:${sessionId}`;
 
+      // 0ms optimistic bubble insertion (WeChat-grade instant feedback):
+      // Synchronously append a client-only `user_message` before chaining network delivery when
+      // the prompt targets the timeline directly (`!workerBusy || delivery === 'steer'`), without
+      // mutating `lastSeqRef`, server `timeline.seq`, or `snapshotCacheRef`.
+      let optimisticInserted = false;
+      const curSnap = snapshotRef.current;
+      if (curSnap && curSnap.session_id === sessionId) {
+        const effectiveWorkerId = workerId ?? curSnap.focused_worker ?? 'main';
+        const targetWorker =
+          curSnap.workers.find((w) => w.worker_id === effectiveWorkerId) ?? curSnap.workers[0];
+        const workerBusy = Boolean(targetWorker?.busy);
+        const supportsNativeSteer = Boolean(curSnap.capabilities.supports_native_steer);
+        if (
+          shouldInsertOptimisticUserMessage({
+            workerBusy,
+            delivery,
+            supportsNativeSteer,
+            text,
+            mediaIds,
+          })
+        ) {
+          optimisticInserted = true;
+          const optItem = createOptimisticUserMessage({
+            clientMessageId: effectiveClientMessageId,
+            workerId: effectiveWorkerId,
+            text,
+            steering: workerBusy && delivery === 'steer',
+            afterServerSeq: latestAuthoritativeSeq(
+              curSnap.timeline.items,
+              curSnap.timeline.seq,
+            ),
+          });
+          setSnapshot((prev) => {
+            if (!prev || prev.session_id !== sessionId) return prev;
+            const nextItems = appendOptimisticUserMessage(prev.timeline.items, optItem);
+            if (nextItems === prev.timeline.items) return prev;
+            return {
+              ...prev,
+              timeline: {
+                ...prev.timeline,
+                items: nextItems,
+              },
+            };
+          });
+        }
+      }
+
+      const rollbackOptimisticBubble = () => {
+        if (!optimisticInserted) return;
+        setSnapshot((prev) => {
+          if (!prev || prev.session_id !== sessionId) return prev;
+          const nextItems = removeOptimisticUserMessage(
+            prev.timeline.items,
+            effectiveClientMessageId,
+          );
+          if (nextItems === prev.timeline.items) return prev;
+          return {
+            ...prev,
+            timeline: {
+              ...prev.timeline,
+              items: nextItems,
+            },
+          };
+        });
+      };
+
       const clearLocalSessionDraft = () => {
         clearSessionDraftInCache(snapshotCacheRef.current, targetNode, sessionId);
         if (
@@ -1105,15 +1190,26 @@ export function useWorkbench(
           });
 
           if (result.authRequired) {
+            rollbackOptimisticBubble();
             setAuthRequired(true);
             return false;
           }
           if (!result.ok) {
+            rollbackOptimisticBubble();
             const msg = result.error || 'Network error';
             pushToast(`Send failed (${msg})`, 'error');
             return false;
           }
 
+          // If delivered over HTTP while WS wasn't open, nudge WS reconnect so authoritative
+          // snapshot/reply stream catches up promptly.
+          if (
+            result.via === 'http' &&
+            activeNodeIdRef.current === targetNode &&
+            wsRef.current?.readyState !== WebSocket.OPEN
+          ) {
+            forceReconnectRef.current?.();
+          }
           clearLocalSessionDraft();
           return true;
         } finally {
@@ -1487,6 +1583,7 @@ export function useWorkbench(
 
       ws.onopen = () => {
         if (closed || wsRef.current !== ws) return;
+        lastWsFrameAtRef.current = Date.now();
         const wasReconnect = hasOpenedOnce;
         hasOpenedOnce = true;
         attempt = 0;
@@ -1558,7 +1655,8 @@ export function useWorkbench(
                   ? snapshotRef.current.timeline.items
                   : getSnapshotCache(activeNodeId, incoming.session_id, resolvedView)?.snapshot
                       .timeline.items;
-              const mergedItems = preserveHydratedItems(prevSame, incoming.timeline.items);
+              const hydratedItems = preserveHydratedItems(prevSame, incoming.timeline.items);
+              const mergedItems = reconcileSnapshotWithOptimistic(prevSame, hydratedItems);
               const snap: SessionSnapshot =
                 mergedItems === incoming.timeline.items
                   ? incoming
@@ -1577,6 +1675,10 @@ export function useWorkbench(
               setSnapshot(snap);
               setSnapshotNodeId(activeNodeId);
               putSnapshotCache(activeNodeId, snap, lastSeqRef.current, resolvedView);
+              wsSendTrackerRef.current.ackFromSnapshotItems(
+                snap.session_id,
+                incoming.timeline.items,
+              );
               wsSendTrackerRef.current.ackFromWorkers(snap.session_id, snap.workers);
             }
             break;
@@ -1733,6 +1835,7 @@ export function useWorkbench(
 
       ws.onmessage = (ev) => {
         if (closed || wsRef.current !== ws) return;
+        lastWsFrameAtRef.current = Date.now();
         // Fast synchronous path ONLY when the async decode queue is completely empty.
         if (pendingQueuedFrames === 0 && typeof ev.data === 'string') {
           processServerJson(ev.data);
@@ -1783,39 +1886,57 @@ export function useWorkbench(
     };
     forceReconnectRef.current = forceReconnect;
 
-    const onOnlineOrWake = () => {
+    const handleForegroundHealth = (isOnlineEvent: boolean) => {
       if (closed) return;
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      if (
+        !isOnlineEvent &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
         hiddenAtRef.current = Date.now();
         return;
       }
+      const now = Date.now();
       const hiddenForMs =
-        hiddenAtRef.current !== null ? Date.now() - hiddenAtRef.current : 0;
+        hiddenAtRef.current !== null ? Math.max(0, now - hiddenAtRef.current) : 0;
       hiddenAtRef.current = null;
+      const silenceMs =
+        lastWsFrameAtRef.current > 0 ? Math.max(0, now - lastWsFrameAtRef.current) : 0;
       const cur = wsRef.current;
-      if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
+      const sid = activeSessionIdRef.current;
+      const action = decideForegroundWsAction({
+        wsOpen: Boolean(cur && cur.readyState === WebSocket.OPEN),
+        hasActiveSession: Boolean(sid),
+        hiddenForMs,
+        silenceMs,
+        isOnlineEvent,
+      });
+      if (action === 'reconnect') {
         forceReconnect();
         return;
       }
-      // On mobile/CDN wakes after >3s hidden, probe & re-sync the active session over the open WS
-      // (and arm the watchdog to auto-reconnect if the underlying TCP socket went half-open).
-      const sid = activeSessionIdRef.current;
-      if (sid && hiddenForMs > 3000 && cur.readyState === WebSocket.OPEN) {
+      if (action === 'probe_subscribe' && sid && cur && cur.readyState === WebSocket.OPEN) {
         lastSeqRef.current = 0;
         armRevalidateWatchdog(sid);
-        cur.send(JSON.stringify(buildSubscribePayload(sid, activeViewRef.current)));
+        try {
+          cur.send(JSON.stringify(buildSubscribePayload(sid, activeViewRef.current)));
+        } catch {
+          forceReconnect();
+        }
       }
     };
-    window.addEventListener('online', onOnlineOrWake);
-    document.addEventListener('visibilitychange', onOnlineOrWake);
+    const onOnline = () => handleForegroundHealth(true);
+    const onVisibilityChange = () => handleForegroundHealth(false);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     connect();
     return () => {
       closed = true;
       forceReconnectRef.current = null;
       clearRevalidateWatchdog();
-      window.removeEventListener('online', onOnlineOrWake);
-      document.removeEventListener('visibilitychange', onOnlineOrWake);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);

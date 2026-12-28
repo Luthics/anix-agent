@@ -163,6 +163,7 @@ export const EN_MESSAGES = {
   // Timeline
   'timeline.steered': 'Steered',
   'timeline.copy_message': 'Copy message',
+  'timeline.sending': 'Sending…',
   'timeline.copy_agent_message': 'Copy agent message',
   'timeline.copy_subagent_event': 'Copy subagent event',
   'timeline.badge_agent': 'Agent',
