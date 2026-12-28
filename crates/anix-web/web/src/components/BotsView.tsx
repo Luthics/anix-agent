@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import {
   ArrowLeft,
   Bot,
@@ -13,6 +21,7 @@ import {
   ExternalLink,
   FileText,
   Folder,
+  GripVertical,
   HelpCircle,
   KeyRound,
   Layers,
@@ -60,6 +69,12 @@ import {
 } from '../hooks/useClusterBots';
 import { isBotPureTimelineItem } from '../lib/botChatProjection';
 import {
+  botOrdersEqual,
+  buildGlobalBotOrderKeys,
+  canonicalBotOrderKey,
+  reorderBotKeysWithinSubset,
+} from '../lib/botOrder';
+import {
   evictCachedBotDetail,
   getCachedBotDetail,
   setCachedBotDetail,
@@ -102,6 +117,10 @@ interface BotsViewProps {
   /** Cluster-aggregated live bots list synced from App (shared with PrimaryRail & Cmd+K). */
   bots: ClusterBotEntry[];
   botsLoading?: boolean;
+  /** Persisted canonical `<nodeId>:<botId>` custom order from PeerStore (`ui_prefs/bot_order`). */
+  customOrder?: readonly string[];
+  /** Persist manual drag-to-reorder changes to PeerStore + localStorage. */
+  onReorderBots?: (nextOrder: string[]) => void;
   onRefreshBots: (targetHostNodeId?: string | null | 'all') => Promise<void>;
   /** Mark a bot's proactive messages as read (persisted on its host node). */
   onMarkBotRead: (
@@ -192,6 +211,8 @@ export function BotsView({
   onSelectBot,
   bots: clusterBots,
   botsLoading = false,
+  customOrder = [],
+  onReorderBots,
   onRefreshBots,
   onMarkBotRead,
   pinnedNavIds,
@@ -1018,6 +1039,182 @@ export function BotsView({
       }));
   const showMobileRosterSheet = isMobile && !showMobileFullRoster;
   const mobileBackBadge = formatMobileBackBadge(otherBotsUnreadCount);
+
+  // Tactile drag-to-reorder for Bot roster (desktop hover grip / row drag; mobile dedicated grip
+  // with `touch-action: none` so normal vertical scrolling on the list body is never intercepted).
+  const canReorderRoster = Boolean(
+    onReorderBots && visibleBots.length > 1 && (!isMobile || showMobileFullRoster),
+  );
+  const rosterRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const suppressRowClickRef = useRef(false);
+  const [rosterDrag, setRosterDrag] = useState<{
+    fromKey: string;
+    targetKey: string;
+    position: 'before' | 'after';
+    pointerId: number;
+    startY: number;
+    thresholdPx: number;
+    active: boolean;
+  } | null>(null);
+  const rosterDragRef = useRef(rosterDrag);
+  rosterDragRef.current = rosterDrag;
+  const visibleBotsRef = useRef(visibleBots);
+  visibleBotsRef.current = visibleBots;
+  const clusterBotsRef = useRef(clusterBots);
+  clusterBotsRef.current = clusterBots;
+  const customOrderRef = useRef(customOrder);
+  customOrderRef.current = customOrder;
+  const onReorderBotsRef = useRef(onReorderBots);
+  onReorderBotsRef.current = onReorderBots;
+  const localGatewayIdRef = useRef(localGatewayId);
+  localGatewayIdRef.current = localGatewayId;
+
+  const startRosterDrag = useCallback(
+    (
+      e: ReactPointerEvent,
+      orderKey: string,
+      opts: { fromHandle: boolean },
+    ) => {
+      if (!canReorderRoster) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      // On mobile, drag ONLY initiates from the dedicated grip handle so list scrolling stays native.
+      if (isMobile && !opts.fromHandle) return;
+      if (opts.fromHandle) {
+        e.stopPropagation();
+        e.preventDefault();
+        try {
+          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+        } catch {
+          // ignore if synthetic pointer event has no active capture target
+        }
+      }
+      setRosterDrag({
+        fromKey: orderKey,
+        targetKey: orderKey,
+        position: 'before',
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        thresholdPx: opts.fromHandle ? 3 : 6,
+        active: false,
+      });
+    },
+    [canReorderRoster, isMobile],
+  );
+
+  const isRosterDragTracking = rosterDrag !== null;
+  useEffect(() => {
+    if (!isRosterDragTracking) return;
+
+    const hitTestTarget = (clientY: number): { targetKey: string; position: 'before' | 'after' } | null => {
+      const list = visibleBotsRef.current;
+      if (list.length === 0) return null;
+      const measured: Array<{ key: string; rect: DOMRect }> = [];
+      for (const entry of list) {
+        const key = canonicalBotOrderKey(entry);
+        const el = rosterRowRefs.current.get(key);
+        if (!el) continue;
+        measured.push({ key, rect: el.getBoundingClientRect() });
+      }
+      if (measured.length === 0) return null;
+      if (clientY <= measured[0].rect.top) {
+        return { targetKey: measured[0].key, position: 'before' };
+      }
+      const last = measured[measured.length - 1];
+      if (clientY >= last.rect.bottom) {
+        return { targetKey: last.key, position: 'after' };
+      }
+      let best = measured[0];
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const item of measured) {
+        if (clientY >= item.rect.top && clientY <= item.rect.bottom) {
+          const mid = item.rect.top + item.rect.height / 2;
+          return {
+            targetKey: item.key,
+            position: clientY < mid ? 'before' : 'after',
+          };
+        }
+        const mid = item.rect.top + item.rect.height / 2;
+        const dist = Math.abs(clientY - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = item;
+        }
+      }
+      const bestMid = best.rect.top + best.rect.height / 2;
+      return {
+        targetKey: best.key,
+        position: clientY < bestMid ? 'before' : 'after',
+      };
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const cur = rosterDragRef.current;
+      if (!cur || e.pointerId !== cur.pointerId) return;
+      const dy = e.clientY - cur.startY;
+      if (!cur.active && Math.abs(dy) < cur.thresholdPx) return;
+      if (e.cancelable) e.preventDefault();
+      const hit = hitTestTarget(e.clientY);
+      setRosterDrag((prev) => {
+        if (!prev || prev.pointerId !== e.pointerId) return prev;
+        return {
+          ...prev,
+          active: true,
+          targetKey: hit ? hit.targetKey : prev.targetKey,
+          position: hit ? hit.position : prev.position,
+        };
+      });
+    };
+
+    const finishDrag = (e: PointerEvent, commit: boolean) => {
+      const cur = rosterDragRef.current;
+      if (!cur || e.pointerId !== cur.pointerId) return;
+      setRosterDrag(null);
+      if (!cur.active) return;
+      suppressRowClickRef.current = true;
+      window.setTimeout(() => {
+        suppressRowClickRef.current = false;
+      }, 120);
+      if (!commit || cur.targetKey === cur.fromKey) return;
+      const reorder = onReorderBotsRef.current;
+      if (!reorder) return;
+      const allOrderedKeys = buildGlobalBotOrderKeys(
+        customOrderRef.current,
+        clusterBotsRef.current,
+        localGatewayIdRef.current,
+      );
+      const visibleKeys = visibleBotsRef.current.map(canonicalBotOrderKey);
+      const nextOrder = reorderBotKeysWithinSubset({
+        allOrderedKeys,
+        visibleKeys,
+        fromKey: cur.fromKey,
+        toKey: cur.targetKey,
+        position: cur.position,
+      });
+      if (!botOrdersEqual(allOrderedKeys, nextOrder)) {
+        reorder(nextOrder);
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => finishDrag(e, true);
+    const onPointerCancel = (e: PointerEvent) => finishDrag(e, false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setRosterDrag(null);
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: false });
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isRosterDragTracking]);
+
   const handleMobileBack = () => {
     setDrawerOpen(false);
     setGoalsOpen(false);
@@ -1128,7 +1325,7 @@ export function BotsView({
           </div>
         )}
 
-        <div className="anix-bots-list-scroll">
+        <div className={`anix-bots-list-scroll${rosterDrag?.active ? ' is-reordering' : ''}`}>
           {botsLoading ? (
             <div className="anix-bots-empty" style={{ border: 'none', padding: '24px 12px' }}>
               {t('common.loading')}
@@ -1159,14 +1356,43 @@ export function BotsView({
               const pendingReqs = item.pending_requests ?? 0;
               const lastTime = item.last_message_at ? fmtRelativeTime(item.last_message_at) : '';
               const previewText = item.last_message_preview?.trim() || '';
+              const orderKey = canonicalBotOrderKey(entry);
+              const isDraggingRow = Boolean(rosterDrag?.active && rosterDrag.fromKey === orderKey);
+              const showDropBefore = Boolean(
+                rosterDrag?.active &&
+                  rosterDrag.fromKey !== orderKey &&
+                  rosterDrag.targetKey === orderKey &&
+                  rosterDrag.position === 'before',
+              );
+              const showDropAfter = Boolean(
+                rosterDrag?.active &&
+                  rosterDrag.fromKey !== orderKey &&
+                  rosterDrag.targetKey === orderKey &&
+                  rosterDrag.position === 'after',
+              );
               return (
                 <div
                   key={botEntryKey(entry.hostNodeId, item.bot.id)}
-                  className="anix-bots-roster-wrap"
+                  ref={(el) => {
+                    if (el) {
+                      rosterRowRefs.current.set(orderKey, el);
+                    } else {
+                      rosterRowRefs.current.delete(orderKey);
+                    }
+                  }}
+                  data-bot-id={item.bot.id}
+                  data-bot-order-key={orderKey}
+                  className={`anix-bots-roster-wrap${canReorderRoster ? ' can-reorder' : ''}${isDraggingRow ? ' is-dragging' : ''}${showDropBefore ? ' drop-before' : ''}${showDropAfter ? ' drop-after' : ''}`}
                 >
                   <button
                     type="button"
+                    onPointerDown={(e) => {
+                      if (!isMobile && canReorderRoster) {
+                        startRosterDrag(e, orderKey, { fromHandle: false });
+                      }
+                    }}
                     onClick={() => {
+                      if (suppressRowClickRef.current) return;
                       onSelectBot(item.bot.id, entry.hostNodeId);
                       if (isMobile) setMobileRosterOpen(false);
                     }}
@@ -1215,10 +1441,26 @@ export function BotsView({
                       </span>
                     </span>
                   </button>
+                  {canReorderRoster && (
+                    <span
+                      role="button"
+                      tabIndex={-1}
+                      aria-label={t('bots.drag_reorder_handle')}
+                      title={t('bots.drag_reorder_handle')}
+                      data-testid={`bot-drag-handle-${item.bot.id}`}
+                      className="anix-bots-roster-grip"
+                      style={{ touchAction: 'none' }}
+                      onPointerDown={(e) => startRosterDrag(e, orderKey, { fromHandle: true })}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <GripVertical size={isMobile ? 15 : 13} strokeWidth={1.8} />
+                    </span>
+                  )}
                   <button
                     type="button"
                     className={`anix-bots-roster-pin${isPinned ? ' is-pinned' : ''}`}
                     title={isPinned ? t('sidebar.nav_unpin') : t('sidebar.nav_pin')}
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
                       onTogglePinBot(item.bot.id, entry.hostNodeId);

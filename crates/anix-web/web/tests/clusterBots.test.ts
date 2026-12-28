@@ -7,6 +7,13 @@ import {
   type ClusterBotEntry,
 } from '../src/hooks/useClusterBots';
 import {
+  buildGlobalBotOrderKeys,
+  canonicalBotOrderKey,
+  normalizeBotOrderKey,
+  parseBotOrderValue,
+  reorderBotKeysWithinSubset,
+} from '../src/lib/botOrder';
+import {
   botNavId,
   buildSidebarNavRegistry,
   resolveSidebarNav,
@@ -250,5 +257,125 @@ describe('Cluster-wide Bot aggregation helpers', () => {
     const peerHits = buildClusterBotMentionCandidates(bots, '', 'luthics-yii', 'debian-dev::main');
     expect(peerHits.map((c) => c.id)).not.toContain('mention:bot:debian-dev::main');
     expect(peerHits).toHaveLength(2);
+  });
+
+  test('custom manual Bot order uses canonical <nodeId>:<botId> keys, appends new bots statically, and survives state/unread changes', () => {
+    const a = mkEntry('debian-dev', 'anix-agent', {
+      createdAt: '2026-12-20T00:00:00Z',
+      state: 'sleeping',
+    });
+    const b = mkEntry('debian-dev', 'eidren', {
+      createdAt: '2026-12-21T00:00:00Z',
+      state: 'running',
+      unreadCount: 7,
+    });
+    const c = mkEntry('cdn-01', 'monitor', {
+      createdAt: '2026-12-19T00:00:00Z',
+      state: 'sleeping',
+    });
+    const brandNew = mkEntry('debian-dev', 'fresh-bot', {
+      createdAt: '2026-12-28T00:00:00Z',
+      state: 'running',
+      unreadCount: 99,
+      pendingRequests: 3,
+    });
+
+    // Canonical key is identical whether viewed directly on debian-dev (isLocal=true) or proxied via cdn-01 (isLocal=false).
+    const directA = mkEntry('debian-dev', 'anix-agent', { isLocal: true });
+    expect(canonicalBotOrderKey(directA)).toBe('debian-dev:anix-agent');
+    expect(canonicalBotOrderKey(a)).toBe('debian-dev:anix-agent');
+    expect(normalizeBotOrderKey('local:anix-agent', 'debian-dev')).toBe('debian-dev:anix-agent');
+    expect(normalizeBotOrderKey('__local__:anix-agent', 'debian-dev')).toBe(
+      'debian-dev:anix-agent',
+    );
+    expect(
+      parseBotOrderValue(
+        {
+          version: 1,
+          order: ['local:eidren', 'cdn-01:monitor', 'debian-dev:eidren', 'invalid'],
+          updated_at: '2026-12-28T12:00:00Z',
+        },
+        'debian-dev',
+      ),
+    ).toEqual(['debian-dev:eidren', 'cdn-01:monitor']);
+
+    const customOrder = ['debian-dev:eidren', 'cdn-01:monitor', 'debian-dev:anix-agent'];
+    const sorted = sortClusterBots([a, brandNew, c, b], customOrder);
+    expect(sorted.map(canonicalBotOrderKey)).toEqual([
+      'debian-dev:eidren',
+      'cdn-01:monitor',
+      'debian-dev:anix-agent',
+      'debian-dev:fresh-bot',
+    ]);
+
+    // Changing runtime state / unread_count on `anix-agent` or `fresh-bot` never disturbs custom order.
+    const aBusy = mkEntry('debian-dev', 'anix-agent', {
+      createdAt: '2026-12-20T00:00:00Z',
+      state: 'running',
+      unreadCount: 15,
+      pendingRequests: 2,
+    });
+    expect(sortClusterBots([aBusy, brandNew, c, b], customOrder).map(canonicalBotOrderKey)).toEqual(
+      sorted.map(canonicalBotOrderKey),
+    );
+  });
+
+  test('reordering inside a single-node filter preserves hidden nodes and offline nodes losslessly', () => {
+    const entries = [
+      mkEntry('cdn-01', 'edge-1', { createdAt: '2026-12-20T00:00:00Z' }),
+      mkEntry('debian-dev', 'bot-a', { createdAt: '2026-12-21T00:00:00Z' }),
+      mkEntry('cdn-01', 'edge-2', { createdAt: '2026-12-22T00:00:00Z' }),
+      mkEntry('debian-dev', 'bot-b', { createdAt: '2026-12-23T00:00:00Z' }),
+      mkEntry('debian-dev', 'bot-c', { createdAt: '2026-12-24T00:00:00Z' }),
+    ];
+    // Include an offline laptop node's persisted bot key in the saved global order.
+    const persisted = [
+      'cdn-01:edge-1',
+      'debian-dev:bot-a',
+      'laptop-84nkie3v:offline-helper',
+      'cdn-01:edge-2',
+      'debian-dev:bot-b',
+      'debian-dev:bot-c',
+    ];
+    const sorted = sortClusterBots(entries, persisted);
+    const allOrderedKeys = buildGlobalBotOrderKeys(persisted, sorted, 'luthicszhao-mb3');
+
+    // Filter to debian-dev only and drag `bot-c` above `bot-a`.
+    const visibleDebian = filterClusterBots(sorted, 'debian-dev').map(canonicalBotOrderKey);
+    expect(visibleDebian).toEqual(['debian-dev:bot-a', 'debian-dev:bot-b', 'debian-dev:bot-c']);
+
+    const afterDragUp = reorderBotKeysWithinSubset({
+      allOrderedKeys,
+      visibleKeys: visibleDebian,
+      fromKey: 'debian-dev:bot-c',
+      toKey: 'debian-dev:bot-a',
+      position: 'before',
+    });
+    // Hidden `cdn-01` and offline `laptop-84nkie3v` stay in their EXACT original slots (0, 2, 3)!
+    expect(afterDragUp).toEqual([
+      'cdn-01:edge-1',
+      'debian-dev:bot-c',
+      'laptop-84nkie3v:offline-helper',
+      'cdn-01:edge-2',
+      'debian-dev:bot-a',
+      'debian-dev:bot-b',
+    ]);
+
+    // Drag `bot-c` below `bot-b` (position: 'after').
+    const afterDragDown = reorderBotKeysWithinSubset({
+      allOrderedKeys: afterDragUp,
+      visibleKeys: ['debian-dev:bot-c', 'debian-dev:bot-a', 'debian-dev:bot-b'],
+      fromKey: 'debian-dev:bot-c',
+      toKey: 'debian-dev:bot-b',
+      position: 'after',
+    });
+    expect(afterDragDown).toEqual([
+      'cdn-01:edge-1',
+      'debian-dev:bot-a',
+      'laptop-84nkie3v:offline-helper',
+      'cdn-01:edge-2',
+      'debian-dev:bot-b',
+      'debian-dev:bot-c',
+    ]);
   });
 });

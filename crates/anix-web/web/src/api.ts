@@ -38,6 +38,8 @@ import type {
   SessionListItem,
   SessionSnapshot,
   SessionTasksResponseDto,
+  StoreMutateResponseDto,
+  StoreRecordsResponseDto,
   ThemesListResponseDto,
   TimelineHistoryPage,
   TimelineItem,
@@ -2147,6 +2149,42 @@ export function deleteTrigger(
   return requestJson(
     `${nodePrefix(nodeId)}/api/triggers/${encodeURIComponent(name)}`,
     { method: 'DELETE', timeoutMs: 8_000 },
+  );
+}
+
+export function fetchStoreRecords(
+  ns: string,
+  opts: { prefix?: string; includeDeleted?: boolean } = {},
+  nodeId: string | null = null,
+): Promise<StoreRecordsResponseDto> {
+  const params = new URLSearchParams();
+  if (opts.prefix) params.set('prefix', opts.prefix);
+  if (opts.includeDeleted) params.set('include_deleted', '1');
+  const qs = params.toString();
+  return requestJson<StoreRecordsResponseDto>(
+    `${nodePrefix(nodeId)}/api/store/ns/${encodeURIComponent(ns)}${qs ? `?${qs}` : ''}`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function putStoreRecord(
+  ns: string,
+  key: string,
+  value: unknown,
+  nodeId: string | null = null,
+): Promise<StoreMutateResponseDto> {
+  const encodedKey = key
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return requestJson<StoreMutateResponseDto>(
+    `${nodePrefix(nodeId)}/api/store/ns/${encodeURIComponent(ns)}/${encodedKey}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value }),
+      timeoutMs: 8_000,
+    },
   );
 }
 

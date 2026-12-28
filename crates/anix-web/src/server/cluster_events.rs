@@ -289,6 +289,23 @@ impl ClusterEventHub {
         self.notify_node_bots_changed(&local_id, bots_gen);
     }
 
+    /// Broadcast a lightweight `store_changed` SSE frame whenever a PeerStore namespace/key is
+    /// mutated locally or merged from a Hive peer (e.g. `ui_prefs/bot_order`), so every connected
+    /// browser refreshes cross-device preferences in real time.
+    pub fn notify_store_changed(&self, ns: &str, keys: &[String]) {
+        if self.subscribers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let payload = serde_json::json!({
+            "type": "store_changed",
+            "ns": ns,
+            "key": keys.first().map(String::as_str),
+            "keys": keys,
+        })
+        .to_string();
+        let _ = self.broadcast_tx.send(payload);
+    }
+
     /// Remove an offline remote node from the cache and emit `node_offline`.
     fn remove_node_sessions(&self, node_id: &str) {
         let removed = {
@@ -1140,5 +1157,25 @@ mod tests {
 
         let ignored = parse_events_ws_text(r#"{"type":"host_changed"}"#);
         assert!(matches!(ignored, Ok(None)));
+    }
+
+    #[test]
+    fn notify_store_changed_broadcasts_sse_frame_only_when_subscribers_present() {
+        let hub = ClusterEventHub::new();
+        let mut rx = hub.broadcast_tx.subscribe();
+
+        // Zero subscribers: suppressed without queuing traffic.
+        hub.notify_store_changed("ui_prefs", &["bot_order".to_owned()]);
+        assert!(rx.try_recv().is_err());
+
+        // Active subscriber: emits lightweight `store_changed` frame with `ns`, `key`, and `keys`.
+        hub.subscribers.store(1, Ordering::Release);
+        hub.notify_store_changed("ui_prefs", &["bot_order".to_owned()]);
+        let raw = rx.try_recv().expect("store_changed SSE payload");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["type"], "store_changed");
+        assert_eq!(parsed["ns"], "ui_prefs");
+        assert_eq!(parsed["key"], "bot_order");
+        assert_eq!(parsed["keys"], serde_json::json!(["bot_order"]));
     }
 }

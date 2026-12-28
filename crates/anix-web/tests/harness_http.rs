@@ -1808,7 +1808,7 @@ async fn peer_store_http_api_roundtrip_and_peer_spoofing_guard() {
     let harness = IsolatedHarness::new();
     let app = build_router(harness.state(false, true));
 
-    // 1. Default policy starts empty (explicit opt-in per namespace).
+    // 1. Default policy includes built-in `ui_prefs` while custom namespaces stay opt-in.
     let ns_resp = app
         .clone()
         .oneshot(
@@ -1823,7 +1823,7 @@ async fn peer_store_http_api_roundtrip_and_peer_spoofing_guard() {
     assert_eq!(ns_resp.status(), StatusCode::OK);
     let ns_json: serde_json::Value =
         serde_json::from_slice(&ns_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(ns_json["sync_namespaces"], serde_json::json!([]));
+    assert_eq!(ns_json["sync_namespaces"], serde_json::json!(["ui_prefs"]));
 
     // 2. Multi-segment `{*key}` PUT + prefix GET roundtrip.
     let put_resp = app
@@ -1885,7 +1885,7 @@ async fn peer_store_http_api_roundtrip_and_peer_spoofing_guard() {
         serde_json::from_slice(&pol_on.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
         pol_on_json["sync_namespaces"],
-        serde_json::json!(["tech_tree"])
+        serde_json::json!(["tech_tree", "ui_prefs"])
     );
 
     let pol_resp = app
@@ -1905,7 +1905,32 @@ async fn peer_store_http_api_roundtrip_and_peer_spoofing_guard() {
     assert_eq!(pol_resp.status(), StatusCode::OK);
     let pol_json: serde_json::Value =
         serde_json::from_slice(&pol_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(pol_json["sync_namespaces"], serde_json::json!([]));
+    assert_eq!(pol_json["sync_namespaces"], serde_json::json!(["ui_prefs"]));
+
+    // 3b. Built-in `ui_prefs` writes report `sync_enabled: true` immediately without manual opt-in.
+    let prefs_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/store/ns/ui_prefs/bot_order")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "value": { "version": 1, "order": ["debian-dev:anix-agent", "debian-dev:eidren"] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prefs_put.status(), StatusCode::OK);
+    let prefs_put_json: serde_json::Value =
+        serde_json::from_slice(&prefs_put.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(prefs_put_json["sync_enabled"], true);
+    assert_eq!(prefs_put_json["record"]["ns"], "ui_prefs");
+    assert_eq!(prefs_put_json["record"]["key"], "bot_order");
 
     // 4. DELETE creates tombstone hidden from default listing, visible with include_deleted=1.
     let del_resp = app

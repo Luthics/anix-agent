@@ -212,6 +212,9 @@ pub(super) async fn sync_peer_store_with_peers(
                                 report.merged_from_peers += outcome.applied;
                                 merged_checksum = outcome.checksum;
                                 if !applied_records.is_empty() {
+                                    let keys: Vec<String> =
+                                        applied_records.iter().map(|r| r.key.clone()).collect();
+                                    state.cluster_events.notify_store_changed(&ns, &keys);
                                     tokio::task::spawn_blocking(move || {
                                         super::triggers::trigger_store_events_for_records(
                                             &applied_records,
@@ -339,10 +342,7 @@ pub(super) async fn api_store_update_policy(
     let saved = tokio::task::spawn_blocking(move || {
         let mut pol = store.load_policy();
         if let Some(list) = req.sync_namespaces {
-            pol = PeerStorePolicy {
-                sync_namespaces: list,
-            };
-            pol.normalize();
+            pol = PeerStorePolicy::from_explicit_list(list);
         }
         if let (Some(ns), Some(enabled)) = (req.ns.as_deref(), req.enabled) {
             pol.set_synced(ns, enabled)?;
@@ -428,6 +428,9 @@ pub(super) async fn api_store_put_record(
 
     match res {
         Ok(Ok((rec, sync_enabled))) => {
+            state
+                .cluster_events
+                .notify_store_changed(&rec.ns, std::slice::from_ref(&rec.key));
             if sync_enabled {
                 let st = state.clone();
                 let ns_c = rec.ns.clone();
@@ -477,6 +480,9 @@ pub(super) async fn api_store_delete_record(
 
     match res {
         Ok(Ok((rec, sync_enabled))) => {
+            state
+                .cluster_events
+                .notify_store_changed(&rec.ns, std::slice::from_ref(&rec.key));
             if sync_enabled {
                 let st = state.clone();
                 let ns_c = rec.ns.clone();
@@ -601,6 +607,10 @@ pub(super) async fn api_store_peer_merge(
     {
         Ok(Ok((outcome, applied_records))) => {
             if !applied_records.is_empty() {
+                let keys: Vec<String> = applied_records.iter().map(|r| r.key.clone()).collect();
+                state
+                    .cluster_events
+                    .notify_store_changed(&outcome.ns, &keys);
                 tokio::task::spawn_blocking(move || {
                     super::triggers::trigger_store_events_for_records(
                         &applied_records,

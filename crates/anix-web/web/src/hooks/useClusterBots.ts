@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchBots } from '../api';
+import { canonicalBotOrderKey } from '../lib/botOrder';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import type { BotListItemDto, GlobalMeshNode } from '../types';
 
@@ -34,12 +35,33 @@ function createdAtOrderKey(createdAt?: string | null): number {
 /**
  * Deterministic, strictly static cluster-wide ordering (never jumps on runtime state,
  * unread messages, or pending requests):
- * 1. Local host first, then alphabetical by nodeId
- * 2. Creation timestamp ascending (oldest first; missing timestamps last)
- * 3. Display name, then stable bot ID tie-breaker
+ * 1. Explicit user-defined custom order (`<canonicalHostNodeId>:<botId>`) first
+ * 2. Unlisted/newly created bots appended in deterministic static order:
+ *    local host first -> alphabetical nodeId -> creation timestamp ascending -> name -> id
  */
-export function sortClusterBots(entries: readonly ClusterBotEntry[]): ClusterBotEntry[] {
+export function sortClusterBots(
+  entries: readonly ClusterBotEntry[],
+  customOrder?: readonly string[] | null,
+): ClusterBotEntry[] {
+  const rank = new Map<string, number>();
+  if (customOrder && customOrder.length > 0) {
+    for (let i = 0; i < customOrder.length; i += 1) {
+      const k = customOrder[i];
+      if (k && !rank.has(k)) {
+        rank.set(k, i);
+      }
+    }
+  }
   return [...entries].sort((a, b) => {
+    if (rank.size > 0) {
+      const aRank = rank.get(canonicalBotOrderKey(a));
+      const bRank = rank.get(canonicalBotOrderKey(b));
+      if (aRank !== undefined && bRank !== undefined) {
+        return aRank - bRank;
+      }
+      if (aRank !== undefined) return -1;
+      if (bRank !== undefined) return 1;
+    }
     if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
     const nodeDiff = a.nodeId.localeCompare(b.nodeId);
     if (nodeDiff !== 0) return nodeDiff;
@@ -89,6 +111,8 @@ export interface UseClusterBotsOptions {
   localGatewayId: string | null;
   localNodeIdFallback?: string | null;
   refreshTick?: number;
+  /** Optional user-defined canonical `<nodeId>:<botId>` order synced via PeerStore. */
+  customOrder?: readonly string[] | null;
 }
 
 export interface UseClusterBotsResult {
@@ -110,6 +134,7 @@ export function useClusterBots({
   localGatewayId,
   localNodeIdFallback = null,
   refreshTick = 0,
+  customOrder = null,
 }: UseClusterBotsOptions): UseClusterBotsResult {
   const [byNode, setByNode] = useState<Record<string, BotListItemDto[]>>({});
   const [hasLoadedLocal, setHasLoadedLocal] = useState(false);
@@ -276,8 +301,8 @@ export function useClusterBots({
         });
       }
     }
-    return sortClusterBots(out);
-  }, [byNode, onlineTargets]);
+    return sortClusterBots(out, customOrder);
+  }, [byNode, onlineTargets, customOrder]);
 
   const markBotReadOptimistic = useCallback((botId: string, hostNodeId: string | null) => {
     const localId = effectiveLocalIdRef.current;

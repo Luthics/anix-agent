@@ -43,11 +43,13 @@ import {
   fetchHiveNotifications,
   fetchInstalledPlugins,
   fetchSessionQuestions,
+  fetchStoreRecords,
   fetchWalTree,
   logoutSession,
   markBotRead,
   markSessionRead,
   markSessionUnread,
+  putStoreRecord,
   respondSessionQuestion,
   testNodeProviders,
   type AuthStatusDto,
@@ -65,6 +67,15 @@ import {
   formatPluginAttentionId,
   type PluginDynamicAttention,
 } from './lib/attentionTargets';
+import {
+  BOT_ORDER_STORE_KEY,
+  BOT_ORDER_STORE_NS,
+  botOrdersEqual,
+  buildBotOrderPayload,
+  parseBotOrderValue,
+  readLocalBotOrder,
+  writeLocalBotOrder,
+} from './lib/botOrder';
 import { isBotSessionBound } from './lib/botViewState';
 import {
   computeBotBadgeTotals,
@@ -377,6 +388,81 @@ export function App() {
     clusterEvents.sessionsByNode,
     clusterEvents.streamLive,
   );
+  // Cross-device manual Bot roster order: 0ms first-paint from localStorage, synced via PeerStore `ui_prefs/bot_order`.
+  const [botOrder, setBotOrder] = useState<string[]>(() => readLocalBotOrder());
+  const botOrderWriteGenRef = useRef(0);
+
+  // Normalize any unresolved `local:` prefix once `localGatewayId` resolves.
+  useEffect(() => {
+    if (!localGatewayId || localGatewayId === 'local') return;
+    setBotOrder((prev) => {
+      if (prev.length === 0) return prev;
+      const normalized = parseBotOrderValue(prev, localGatewayId);
+      if (botOrdersEqual(prev, normalized)) return prev;
+      writeLocalBotOrder(normalized);
+      return normalized;
+    });
+  }, [localGatewayId]);
+
+  const loadRemoteBotOrder = useCallback(async () => {
+    const startGen = botOrderWriteGenRef.current;
+    try {
+      const res = await fetchStoreRecords(
+        BOT_ORDER_STORE_NS,
+        { prefix: BOT_ORDER_STORE_KEY },
+        null,
+      );
+      if (botOrderWriteGenRef.current !== startGen) return;
+      const rec = (res.records ?? []).find(
+        (r) => r.key === BOT_ORDER_STORE_KEY && !r.deleted,
+      );
+      if (!rec) return;
+      const parsed = parseBotOrderValue(rec.value, localGatewayId);
+      setBotOrder((prev) => (botOrdersEqual(prev, parsed) ? prev : parsed));
+      writeLocalBotOrder(parsed);
+    } catch {
+      // PeerStore temporarily unreachable; keep localStorage cache seamlessly.
+    }
+  }, [localGatewayId]);
+
+  useEffect(() => {
+    if (authRequired) return;
+    void loadRemoteBotOrder();
+  }, [authRequired, loadRemoteBotOrder]);
+
+  const lastStoreChangedSeqRef = useRef(0);
+  useEffect(() => {
+    const evt = clusterEvents.lastStoreChanged;
+    if (authRequired || !evt || evt.seq === lastStoreChangedSeqRef.current) return;
+    lastStoreChangedSeqRef.current = evt.seq;
+    if (
+      evt.ns === BOT_ORDER_STORE_NS &&
+      (!evt.key ||
+        evt.key === BOT_ORDER_STORE_KEY ||
+        evt.keys.includes(BOT_ORDER_STORE_KEY))
+    ) {
+      void loadRemoteBotOrder();
+    }
+  }, [authRequired, clusterEvents.lastStoreChanged, loadRemoteBotOrder]);
+
+  const handleReorderBots = useCallback(
+    (nextOrder: string[]) => {
+      const normalized = parseBotOrderValue(nextOrder, localGatewayId);
+      botOrderWriteGenRef.current += 1;
+      setBotOrder(normalized);
+      writeLocalBotOrder(normalized);
+      void putStoreRecord(
+        BOT_ORDER_STORE_NS,
+        BOT_ORDER_STORE_KEY,
+        buildBotOrderPayload(normalized),
+        null,
+      ).catch(() => {
+        // Optimistic localStorage order remains active even while offline.
+      });
+    },
+    [localGatewayId],
+  );
+
   const {
     bots: botsList,
     loading: botsLoading,
@@ -388,6 +474,7 @@ export function App() {
     localGatewayId,
     localNodeIdFallback: clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? host?.hostname ?? null,
     refreshTick: botRefreshTick,
+    customOrder: botOrder,
   });
 
   // Real-time cross-node Bot unread / activity sync pushed over `/api/cluster/events`.
@@ -2730,6 +2817,8 @@ export function App() {
             }}
             bots={botsList}
             botsLoading={botsLoading}
+            customOrder={botOrder}
+            onReorderBots={handleReorderBots}
             onRefreshBots={(target) => refreshBotsList(target)}
             onMarkBotRead={handleMarkBotRead}
             pinnedNavIds={pinnedRailIdSet}
@@ -3220,6 +3309,8 @@ export function App() {
             }}
             bots={botsList}
             botsLoading={botsLoading}
+            customOrder={botOrder}
+            onReorderBots={handleReorderBots}
             onRefreshBots={(target) => refreshBotsList(target)}
             onMarkBotRead={handleMarkBotRead}
             pinnedNavIds={pinnedRailIdSet}

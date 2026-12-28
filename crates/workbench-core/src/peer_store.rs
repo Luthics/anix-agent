@@ -21,8 +21,9 @@ use workbench_proto::{ensure_dir_0700, write_file_atomic_0600, xdg_data_root};
 /// Maximum records accepted in a single namespace file (guards memory & wire budgets).
 pub const MAX_RECORDS_PER_NAMESPACE: usize = 10_000;
 
-/// Default namespace list enabled for peer-equal Hive sync on new nodes (explicit opt-in).
-pub const DEFAULT_SYNC_NAMESPACES: &[&str] = &[];
+/// Default built-in namespaces enabled for peer-equal Hive sync across all nodes
+/// (auto-enabled on both new and upgraded nodes unless explicitly opted out).
+pub const DEFAULT_SYNC_NAMESPACES: &[&str] = &["ui_prefs"];
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -53,27 +54,71 @@ impl StoreRecord {
 pub struct PeerStorePolicy {
     /// Namespaces opted into peer-equal Hive anti-entropy synchronization.
     pub sync_namespaces: Vec<String>,
+    /// Built-in default namespaces explicitly opted out by the user on this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_default_sync_namespaces: Vec<String>,
 }
 
 impl Default for PeerStorePolicy {
     fn default() -> Self {
-        Self {
+        let mut pol = Self {
             sync_namespaces: DEFAULT_SYNC_NAMESPACES
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
-        }
+            disabled_default_sync_namespaces: Vec::new(),
+        };
+        pol.normalize();
+        pol
     }
 }
 
 impl PeerStorePolicy {
+    fn is_default_sync_namespace(ns: &str) -> bool {
+        DEFAULT_SYNC_NAMESPACES.contains(&ns)
+    }
+
+    /// Build a policy from an explicit full replacement list (e.g. `PUT /api/store/policy` with
+    /// `sync_namespaces`), recording any omitted built-in defaults as explicitly disabled.
+    pub fn from_explicit_list(sync_namespaces: Vec<String>) -> Self {
+        let normalized_input: BTreeSet<String> = sync_namespaces
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| validate_namespace(s).is_ok())
+            .collect();
+        let disabled_default_sync_namespaces = DEFAULT_SYNC_NAMESPACES
+            .iter()
+            .filter(|ns| !normalized_input.contains(**ns))
+            .map(|ns| (*ns).to_owned())
+            .collect();
+        let mut pol = Self {
+            sync_namespaces: normalized_input.into_iter().collect(),
+            disabled_default_sync_namespaces,
+        };
+        pol.normalize();
+        pol
+    }
+
     pub fn normalize(&mut self) {
-        let valid: BTreeSet<String> = self
+        let disabled: BTreeSet<String> = self
+            .disabled_default_sync_namespaces
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| Self::is_default_sync_namespace(s))
+            .collect();
+        self.disabled_default_sync_namespaces = disabled.iter().cloned().collect();
+
+        let mut valid: BTreeSet<String> = self
             .sync_namespaces
             .iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| validate_namespace(s).is_ok())
             .collect();
+        for &default_ns in DEFAULT_SYNC_NAMESPACES {
+            if !disabled.contains(default_ns) {
+                valid.insert(default_ns.to_owned());
+            }
+        }
         self.sync_namespaces = valid.into_iter().collect();
     }
 
@@ -84,15 +129,24 @@ impl PeerStorePolicy {
 
     pub fn set_synced(&mut self, ns: &str, enabled: bool) -> Result<(), String> {
         let clean = validate_namespace(ns)?;
-        self.normalize();
         if enabled {
+            self.disabled_default_sync_namespaces
+                .retain(|x| x != &clean);
             if !self.sync_namespaces.iter().any(|x| x == &clean) {
                 self.sync_namespaces.push(clean);
-                self.normalize();
             }
         } else {
             self.sync_namespaces.retain(|x| x != &clean);
+            if Self::is_default_sync_namespace(&clean)
+                && !self
+                    .disabled_default_sync_namespaces
+                    .iter()
+                    .any(|x| x == &clean)
+            {
+                self.disabled_default_sync_namespaces.push(clean);
+            }
         }
+        self.normalize();
         Ok(())
     }
 }
@@ -619,16 +673,36 @@ mod tests {
         let stale = store.merge_records("tech_tree", &[b]).unwrap();
         assert_eq!(stale.applied, 0);
 
-        // Policy defaults to empty opt-in list and persists per-namespace toggles.
+        // Built-in `ui_prefs` syncs by default; custom namespaces remain explicit opt-in.
         let mut pol = store.load_policy();
+        assert!(pol.is_synced("ui_prefs"));
         assert!(!pol.is_synced("tech_tree"));
         pol.set_synced("tech_tree", true).unwrap();
         pol.set_synced("memory", true).unwrap();
         pol.set_synced("tech_tree", false).unwrap();
         store.save_policy(&pol).unwrap();
         let reloaded = store.load_policy();
+        assert!(reloaded.is_synced("ui_prefs"));
         assert!(!reloaded.is_synced("tech_tree"));
         assert!(reloaded.is_synced("memory"));
+
+        // Explicit opt-out of built-in `ui_prefs` persists cleanly across reload.
+        let mut opted_out = reloaded.clone();
+        opted_out.set_synced("ui_prefs", false).unwrap();
+        store.save_policy(&opted_out).unwrap();
+        assert!(!store.load_policy().is_synced("ui_prefs"));
+
+        // Legacy `policy.json` from older versions (without `disabled_default_sync_namespaces`)
+        // automatically enables `ui_prefs` on load while keeping existing opt-ins.
+        write_file_atomic_0600(
+            &store.policy_path(),
+            br#"{"sync_namespaces":["board"]}"#,
+        )
+        .unwrap();
+        let migrated = store.load_policy();
+        assert!(migrated.is_synced("board"));
+        assert!(migrated.is_synced("ui_prefs"));
+        assert!(store.sync_digests().iter().any(|d| d.ns == "ui_prefs"));
 
         // Invalid namespaces/keys rejected.
         assert!(validate_namespace("../evil").is_err());

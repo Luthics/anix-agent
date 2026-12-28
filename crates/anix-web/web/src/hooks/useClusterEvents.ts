@@ -49,6 +49,13 @@ interface NodeBotsChangedEvent {
   bots_gen: number;
 }
 
+interface StoreChangedEvent {
+  type: 'store_changed';
+  ns: string;
+  key?: string | null;
+  keys?: string[];
+}
+
 type ClusterEventFrame =
   | ClusterInitEvent
   | NodeSessionsEvent
@@ -56,7 +63,8 @@ type ClusterEventFrame =
   | NotificationsEvent
   | PluginsChangedEvent
   | PluginEventFrame
-  | NodeBotsChangedEvent;
+  | NodeBotsChangedEvent
+  | StoreChangedEvent;
 
 /**
  * Persistent SSE subscription to local `GET /api/cluster/events`.
@@ -89,9 +97,16 @@ export function useClusterEvents(enabled = true) {
     seq: number;
     nodeId: string;
   } | null>(null);
+  const [lastStoreChanged, setLastStoreChanged] = useState<{
+    seq: number;
+    ns: string;
+    key: string | null;
+    keys: string[];
+  } | null>(null);
   const notifySeqRef = useRef(0);
   const botsChangedSeqRef = useRef(0);
   const nodeSessionsSeqRef = useRef(0);
+  const storeChangedSeqRef = useRef(0);
   const hasEverOpenedRef = useRef(false);
 
   useEffect(() => {
@@ -171,6 +186,23 @@ export function useClusterEvents(enabled = true) {
                 seq: botsChangedSeqRef.current,
                 nodeId: parsed.node_id,
                 botsGen: parsed.bots_gen,
+              });
+            }
+            break;
+          }
+          case 'store_changed': {
+            if (parsed.ns && typeof parsed.ns === 'string') {
+              const keys = Array.isArray(parsed.keys)
+                ? parsed.keys.filter((k): k is string => typeof k === 'string')
+                : typeof parsed.key === 'string' && parsed.key
+                  ? [parsed.key]
+                  : [];
+              storeChangedSeqRef.current += 1;
+              setLastStoreChanged({
+                seq: storeChangedSeqRef.current,
+                ns: parsed.ns,
+                key: typeof parsed.key === 'string' ? parsed.key : (keys[0] ?? null),
+                keys,
               });
             }
             break;
@@ -270,5 +302,6 @@ export function useClusterEvents(enabled = true) {
     lastPluginNotify,
     lastBotsChanged,
     lastNodeSessionsUpdated,
+    lastStoreChanged,
   };
 }

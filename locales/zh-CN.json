@@ -1052,6 +1052,7 @@
     "bots.goal_deleted_toast": "已删除目标",
     "bots.roster_goals": "{count} 个目标",
     "bots.roster_unread": "{count} 条未读消息",
+    "bots.drag_reorder_handle": "拖动排序",
     "bots.notify_new_message": "{name} 发来新消息",
     "bots.hidden_bg_hint": "已静默隐藏 {count} 次后台唤醒",
     "bots.back_to_bot": "返回 Bot 对话",
