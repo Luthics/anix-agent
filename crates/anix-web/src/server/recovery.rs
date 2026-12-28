@@ -1,7 +1,10 @@
 //! Daemon restart auto-resume recovery (Bot + regular sessions with 3 safety guardrails)
 //! and `--drain` graceful upgrade control API.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path as StdPath, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anix_hive::notifications::NotifyPayload;
 use axum::Json;
@@ -31,6 +34,8 @@ use super::{AppState, TokenQuery, json_err};
 pub struct InflightRecoveryReport {
     pub resumed_bots: usize,
     pub resumed_sessions: usize,
+    #[serde(default)]
+    pub resumed_inbox_sessions: usize,
     pub skipped_user_cancelled: usize,
     pub skipped_disabled: usize,
     pub skipped_already_queued: usize,
@@ -46,6 +51,7 @@ impl InflightRecoveryReport {
     pub fn total_actions(&self) -> usize {
         self.resumed_bots
             + self.resumed_sessions
+            + self.resumed_inbox_sessions
             + self.skipped_user_cancelled
             + self.skipped_disabled
             + self.skipped_already_queued
@@ -150,41 +156,138 @@ pub(super) fn extract_resume_carry_from_envelope(env: &BotEnvelope) -> Option<In
     })
 }
 
-/// Scan all persisted session directories for unclosed `inflight.json` checkpoints and apply the
-/// 3 safety guardrails for both Always-On Bot sessions and regular non-Bot sessions.
+/// Scan all persisted session directories for unclosed `inflight.json` checkpoints AND unread
+/// `sessions/<sid>/inbox/new/` prompt envelopes (for regular non-Bot sessions) and apply the
+/// 3 safety guardrails.
 pub(super) fn recover_inflight_turns_once(
     state: &AppState,
     bot_store: &BotStore,
     policy: &InflightRecoveryPolicy,
     now_unix: i64,
 ) -> InflightRecoveryReport {
+    let sessions_root = state.engine.sessions_dir();
     let scanned = state.engine.scan_inflight_turns();
-    recover_inflight_turns_from_entries(state, bot_store, policy, now_unix, scanned)
+    recover_inflight_turns_from_entries(
+        state,
+        bot_store,
+        &sessions_root,
+        policy,
+        now_unix,
+        scanned,
+    )
 }
 
 #[cfg(test)]
 pub(super) fn recover_inflight_turns_in_root(
     state: &AppState,
     bot_store: &BotStore,
-    scan_root: &std::path::Path,
+    scan_root: &StdPath,
     policy: &InflightRecoveryPolicy,
     now_unix: i64,
 ) -> InflightRecoveryReport {
     let scanned = workbench_core::inflight::scan_inflight_turns(scan_root);
-    recover_inflight_turns_from_entries(state, bot_store, policy, now_unix, scanned)
+    recover_inflight_turns_from_entries(state, bot_store, scan_root, policy, now_unix, scanned)
+}
+
+/// Count fresh unread prompt envelopes inside `<session_dir>/inbox/new/` (ignoring control-only
+/// files like `Anix-Control: set_config` / `steer_queued` and files older than `stale_after_secs`).
+fn count_fresh_pending_inbox_prompts(
+    session_dir: &StdPath,
+    now_unix: i64,
+    stale_after_secs: i64,
+) -> usize {
+    let new_dir = session_dir.join("inbox").join("new");
+    let Ok(entries) = fs::read_dir(&new_dir) else {
+        return 0;
+    };
+    let mut fresh = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mtime_unix = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if stale_after_secs > 0 && now_unix.saturating_sub(mtime_unix) > stale_after_secs {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let is_control_only = raw.lines().take_while(|l| !l.trim().is_empty()).any(|l| {
+            let lower = l.to_ascii_lowercase();
+            if let Some(val) = lower.strip_prefix("anix-control:") {
+                matches!(val.trim(), "set_config" | "steer_queued")
+            } else {
+                false
+            }
+        });
+        if !is_control_only {
+            fresh += 1;
+        }
+    }
+    fresh
+}
+
+/// Discover persisted session directories under `sessions_root` (supporting both flat
+/// `<root>/<sid>/` and multi-project `<root>/<project_slug>/<sid>/` layouts) that contain fresh
+/// unconsumed prompt envelopes in `inbox/new/`.
+fn scan_sessions_with_pending_inbox(
+    sessions_root: &StdPath,
+    now_unix: i64,
+    stale_after_secs: i64,
+) -> Vec<(PathBuf, workbench_core::session::SessionMeta, usize)> {
+    let Ok(entries) = fs::read_dir(sessions_root) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    let mut inspect_session_dir = |sdir: PathBuf| {
+        let pending = count_fresh_pending_inbox_prompts(&sdir, now_unix, stale_after_secs);
+        if pending == 0 {
+            return;
+        }
+        if let Ok(raw) = fs::read_to_string(sdir.join("meta.json"))
+            && let Ok(meta) = serde_json::from_str::<workbench_core::session::SessionMeta>(&raw)
+        {
+            candidates.push((sdir, meta, pending));
+        }
+    };
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if dir.join("meta.json").is_file() {
+            inspect_session_dir(dir);
+            continue;
+        }
+        if let Ok(children) = fs::read_dir(&dir) {
+            for child in children.flatten() {
+                let sdir = child.path();
+                if sdir.is_dir() && sdir.join("meta.json").is_file() {
+                    inspect_session_dir(sdir);
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.1.updated_at.cmp(&b.1.updated_at));
+    candidates
 }
 
 fn recover_inflight_turns_from_entries(
     state: &AppState,
     bot_store: &BotStore,
+    sessions_root: &StdPath,
     policy: &InflightRecoveryPolicy,
     now_unix: i64,
-    scanned: Vec<(std::path::PathBuf, InflightTurnRecord)>,
+    scanned: Vec<(PathBuf, InflightTurnRecord)>,
 ) -> InflightRecoveryReport {
     let mut report = InflightRecoveryReport::default();
-    if scanned.is_empty() {
-        return report;
-    }
 
     let bots = bot_store.list();
     let mut bots_by_id: HashMap<String, BotSpec> = HashMap::new();
@@ -198,10 +301,15 @@ fn recover_inflight_turns_from_entries(
         bots_by_id.insert(b.id.clone(), b);
     }
 
+    // Sessions already handled by `inflight.json` recovery (resumed, user-cancelled, disabled,
+    // circuit-broken, or stale) must NOT be double-woken by the `inbox/new/` sweep below.
+    let mut inflight_skip_inbox_sids: HashSet<String> = HashSet::new();
+
     for (session_dir, mut rec) in scanned {
         // Skip sessions that are already live & busy (e.g. if a user manually sent a new prompt
         // during the startup settle window before recovery ran).
         if state.engine.session_live_state(&rec.session_id).1 {
+            inflight_skip_inbox_sids.insert(rec.session_id.clone());
             continue;
         }
 
@@ -230,6 +338,7 @@ fn recover_inflight_turns_from_entries(
             && bot_store.has_pending_event_id(&bot.id, pending_eid)
         {
             report.skipped_already_queued += 1;
+            inflight_skip_inbox_sids.insert(rec.session_id.clone());
             bot_supervisor_notify().notify_one();
             continue;
         }
@@ -246,6 +355,8 @@ fn recover_inflight_turns_from_entries(
             report.skipped_already_delivered += 1;
             continue;
         }
+
+        inflight_skip_inbox_sids.insert(rec.session_id.clone());
 
         match evaluate_inflight_recovery(&rec, is_bot, per_target_auto_resume, policy, now_unix) {
             InflightRecoveryDecision::SkipUserCancelled => {
@@ -432,6 +543,51 @@ fn recover_inflight_turns_from_entries(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Secondary startup pass: sweep persisted regular (non-Bot) sessions for unread prompt
+    // envelopes sitting in `sessions/<sid>/inbox/new/` that were queued before a daemon restart
+    // and are NOT already covered by `inflight.json` recovery above.
+    let pending_inbox_sessions = scan_sessions_with_pending_inbox(
+        sessions_root,
+        now_unix,
+        policy.stale_after_secs as i64,
+    );
+    for (_sdir, meta, _pending_count) in pending_inbox_sessions {
+        if inflight_skip_inbox_sids.contains(&meta.id) {
+            continue;
+        }
+        let is_bot_session = bots_by_session.contains_key(&meta.id)
+            || meta
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("bot:"))
+            || meta
+                .workflow_run_id
+                .as_deref()
+                .is_some_and(|s| s.starts_with("bot:"));
+        if is_bot_session {
+            continue;
+        }
+        let allowed = meta.auto_resume.unwrap_or(policy.auto_resume_sessions);
+        if !allowed {
+            continue;
+        }
+        if state.engine.session_live_state(&meta.id).1 {
+            continue;
+        }
+        match state.engine.wake_session_for_pending_inbox(&meta.id) {
+            Ok(true) => {
+                report.resumed_inbox_sessions += 1;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                report.errors.push(format!(
+                    "session {}: failed waking pending inbox: {err}",
+                    meta.id
+                ));
             }
         }
     }

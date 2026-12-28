@@ -1807,6 +1807,7 @@ mod light_node_tests {
                 hop: 0,
                 intent: Some(AgentMessageIntent::Notice),
                 message_id: None,
+                dedup_key: None,
                 in_reply_to: None,
                 delivery: None,
                 wait_s: None,
@@ -1841,6 +1842,7 @@ mod light_node_tests {
                 hop: 0,
                 intent: Some(AgentMessageIntent::Notice),
                 message_id: None,
+                dedup_key: None,
                 in_reply_to: None,
                 delivery: None,
                 wait_s: None,
@@ -1865,6 +1867,7 @@ mod light_node_tests {
                 hop: 0,
                 intent: Some(AgentMessageIntent::Notice),
                 message_id: None,
+                dedup_key: None,
                 in_reply_to: None,
                 delivery: None,
                 wait_s: None,
@@ -1892,6 +1895,7 @@ mod light_node_tests {
                 hop: 0,
                 intent: Some(AgentMessageIntent::Request),
                 message_id: None,
+                dedup_key: None,
                 in_reply_to: None,
                 delivery: Some(PromptDelivery::Steer),
                 wait_s: None,
@@ -1968,6 +1972,7 @@ mod light_node_tests {
                 hop: 0,
                 intent: Some(AgentMessageIntent::Request),
                 message_id: None,
+                dedup_key: None,
                 in_reply_to: None,
                 delivery: None,
                 wait_s: None,
@@ -2007,6 +2012,7 @@ mod light_node_tests {
                 hop: 0,
                 intent: Some(AgentMessageIntent::Reply),
                 message_id: None,
+                dedup_key: None,
                 in_reply_to: Some("pm_orig_1".into()),
                 delivery: Some(PromptDelivery::Queue),
                 wait_s: None,
@@ -2037,6 +2043,7 @@ mod light_node_tests {
                 hop: 0,
                 intent: Some(AgentMessageIntent::Reply),
                 message_id: None,
+                dedup_key: None,
                 in_reply_to: Some("pm_orig_1".into()),
                 delivery: Some(PromptDelivery::Queue),
                 wait_s: None,
@@ -2526,6 +2533,194 @@ mod light_node_tests {
         let body2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
         assert_eq!(body2["ok"], true);
         assert_eq!(body2["retried"], false);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_wakes_regular_session_pending_inbox_without_duplicating_inflight_and_bot_send_dedups()
+    {
+        use workbench_core::bots::BotSpec;
+        use workbench_core::inflight::{
+            InflightRecoveryPolicy, InflightTurnRecord, save_inflight_turn,
+        };
+        use workbench_host::EngineConfig;
+        use workbench_proto::{ApprovalPolicy, CreateSessionRequest};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ax-inbox-rec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_anix = tmp.join("fake-anix.sh");
+        std::fs::write(&fake_anix, "#!/bin/sh\nsleep 0.4\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+
+        let bot_store = workbench_core::bots::BotStore::open(tmp.join("bots"));
+
+        // Helper to create a persisted regular session on disk (with no running worker yet).
+        let make_cold_regular = |title: &str| -> (String, std::path::PathBuf) {
+            let snap = engine
+                .create_session(CreateSessionRequest {
+                    title: Some(title.into()),
+                    cwd: Some(tmp.display().to_string()),
+                    ..Default::default()
+                })
+                .expect("create session");
+            let sid = snap.session_id;
+            let (dir, mut meta) = engine
+                .session_meta_on_disk_or_open(&sid)
+                .expect("session dir");
+            meta.updated_at = workbench_core::session::now_rfc3339();
+            std::fs::create_dir_all(dir.join("inbox").join("new")).unwrap();
+            workbench_core::session::save_session_meta(&dir, &meta).unwrap();
+            (sid, dir)
+        };
+
+        let now_unix = workbench_proto::now_unix_secs();
+
+        // 1. Regular session with fresh unread prompt in `inbox/new/` (NO `inflight.json`) -> MUST wake!
+        let (sid_inbox_only, dir_inbox_only) = make_cold_regular("Queued Regular Session");
+        std::fs::write(
+            dir_inbox_only.join("inbox/new/0001_msg.eml"),
+            "Anix-Message-Id: pm_queued_1\nAnix-From: peer\n\nPlease run post-restart check",
+        )
+        .unwrap();
+
+        // 2. Regular session with ONLY a `set_config` control file -> must NOT wake.
+        let (_sid_ctrl, dir_ctrl) = make_cold_regular("Control Only Session");
+        std::fs::write(
+            dir_ctrl.join("inbox/new/0001_ctrl.eml"),
+            "Anix-Control: set_config\n\n{}",
+        )
+        .unwrap();
+
+        // 3. Regular session ALREADY covered by `inflight.json` (user-cancelled) + unread `inbox/new/`
+        //    -> must NOT double-wake!
+        let (sid_cancel, dir_cancel) = make_cold_regular("Cancelled With Inbox");
+        std::fs::write(
+            dir_cancel.join("inbox/new/0001_msg.eml"),
+            "Anix-Message-Id: pm_cancel_1\n\nShould stay skipped",
+        )
+        .unwrap();
+        let mut rec_cancel = InflightTurnRecord::start(
+            "turn_cancel_inbox",
+            sid_cancel.clone(),
+            None,
+            "main",
+            "cancelled",
+            "human",
+            now_unix - 10,
+            None,
+        );
+        rec_cancel.interrupted_by_user = true;
+        save_inflight_turn(&dir_cancel, &rec_cancel).unwrap();
+
+        let project_root = dir_inbox_only.parent().unwrap().to_path_buf();
+        let policy = InflightRecoveryPolicy {
+            auto_resume_bots: true,
+            auto_resume_sessions: true,
+            max_resume_attempts: 2,
+            stale_after_secs: 1800,
+            startup_delay_secs: 0,
+        };
+        let report = super::recovery::recover_inflight_turns_in_root(
+            &state,
+            &bot_store,
+            &project_root,
+            &policy,
+            now_unix,
+        );
+        assert_eq!(report.skipped_user_cancelled, 1, "report={report:?}");
+        assert_eq!(
+            report.resumed_inbox_sessions, 1,
+            "only the fresh non-cancelled inbox session should wake: report={report:?}"
+        );
+        assert!(report.errors.is_empty(), "errors={:?}", report.errors);
+
+        // Verify worker was actually spawned for `sid_inbox_only`!
+        let (is_open, _) = engine.session_live_state(&sid_inbox_only);
+        assert!(is_open, "recovered inbox session must be loaded");
+
+        // 4. Verify `deliver_bot_send_in_store` deduplicates replayed `message_id` / `dedup_key`
+        //    idempotently (protects against outbox retry duplicate execution).
+        let bot_spec = BotSpec::new("idem-bot", "Idempotent Bot").unwrap();
+        bot_store.save(&bot_spec).unwrap();
+        let mk_req = || -> super::bots::BotSendRequest {
+            serde_json::from_value(serde_json::json!({
+                "text": "deliver once across retries",
+                "message_id": "pm_outbox_idem_42",
+                "dedup_key": "bot-send:pm_outbox_idem_42",
+                "intent": "notice"
+            }))
+            .unwrap()
+        };
+        let r1 = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            bot_store.clone(),
+            HeaderMap::new(),
+            hive_auth::Principal::LocalOwner,
+            "idem-bot".into(),
+            mk_req(),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r2 = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            bot_store.clone(),
+            HeaderMap::new(),
+            hive_auth::Principal::LocalOwner,
+            "idem-bot".into(),
+            mk_req(),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["ok"], true);
+        assert_eq!(j2["deduplicated"], true);
+        assert_eq!(j2["idempotent_replay"], true);
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

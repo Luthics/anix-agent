@@ -54,11 +54,149 @@ pub(super) async fn api_node_http_proxy(
         .then(|| WaiterGuard::enter(&state.active_waiters, &format!("{node_id}:{sid}")))
     });
 
-    let resp = api_node_http_proxy_inner(&state, hive, &node_id, &rest, req).await;
+    let is_remote_session_send = matches!(
+        lifecycle_op.as_ref().map(|(_, op)| op),
+        Some(RemoteSessionLifecycleOp::Send)
+    );
+    let is_remote_bot_send = req.method() == hyper::Method::POST && {
+        let mut segs = clean_rest_peek.split('/');
+        matches!(
+            (segs.next(), segs.next(), segs.next(), segs.next()),
+            (Some("api"), Some("bots"), Some(bid), Some("send")) if !bid.is_empty()
+        )
+    };
+
+    let resp = if is_remote_session_send || is_remote_bot_send {
+        proxy_remote_send_with_outbox(&state, hive, &node_id, &rest, is_remote_bot_send, req).await
+    } else {
+        api_node_http_proxy_inner(&state, hive, &node_id, &rest, req).await
+    };
     if let Some((child_sid, op)) = lifecycle_op {
         apply_remote_session_lifecycle_after_response(&state, &node_id, &child_sid, op, resp).await
     } else {
         resp
+    }
+}
+
+async fn proxy_remote_send_with_outbox(
+    state: &AppState,
+    hive: &HiveWebState,
+    node_id: &str,
+    rest: &str,
+    is_bot_send: bool,
+    req: Request,
+) -> Response {
+    let query_wants_stream = req.uri().query().is_some_and(|q| {
+        q.split('&')
+            .any(|p| p == "stream=1" || p == "stream=true")
+    });
+    let accepts_sse = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+    if query_wants_stream || accepts_sse {
+        return api_node_http_proxy_inner(state, hive, node_id, rest, req).await;
+    }
+
+    let (parts, body) = req.into_parts();
+    let raw_bytes = match axum::body::to_bytes(body, 4 * 1024 * 1024).await {
+        Ok(b) => b.to_vec(),
+        Err(err) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body too large: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let Some((message_id, idempotent_body)) =
+        ensure_payload_idempotency_key(&raw_bytes, is_bot_send)
+    else {
+        // Synchronous (`wait_s > 0`) or streaming send: pass straight through unchanged.
+        let rebuilt = Request::from_parts(parts, Body::from(raw_bytes));
+        return api_node_http_proxy_inner(state, hive, node_id, rest, rebuilt).await;
+    };
+
+    let human_ingress = is_trusted_human_ingress(state, &parts.headers);
+    let raw_rest = parts
+        .uri
+        .path()
+        .strip_prefix("/api/nodes/")
+        .and_then(|after_nodes| after_nodes.split_once('/').map(|(_, tail)| tail))
+        .unwrap_or(rest)
+        .trim_start_matches('/');
+    let api_path = match parts.uri.query() {
+        Some(q) if !q.is_empty() => format!("{raw_rest}?{q}"),
+        _ => raw_rest.to_owned(),
+    };
+    let safe_hdrs = extract_safe_forward_headers(&parts.headers);
+    let hdr_map = build_header_map(&safe_hdrs);
+
+    match call_remote_node_http(
+        hive,
+        node_id,
+        "POST",
+        &api_path,
+        &hdr_map,
+        &idempotent_body,
+        human_ingress,
+        Duration::from_secs(30),
+        4 * 1024 * 1024,
+    )
+    .await
+    {
+        Ok((status, resp_hdrs, resp_body)) => {
+            if classify_remote_send_status(status, &resp_body)
+                == RemoteSendOutcome::TransientFailure
+            {
+                let err_reason = format!("HTTP {}", status.as_u16());
+                return enqueue_remote_send_outbox(
+                    state,
+                    node_id,
+                    &api_path,
+                    &message_id,
+                    idempotent_body,
+                    safe_hdrs,
+                    human_ingress,
+                    err_reason,
+                    None,
+                );
+            }
+            let mut builder = Response::builder().status(status);
+            if let Some(hdrs) = builder.headers_mut() {
+                for (k, v) in resp_hdrs {
+                    if let Some(name) = k
+                        && !is_hop_by_hop_hdr(&name)
+                    {
+                        hdrs.append(name, v);
+                    }
+                }
+            }
+            builder.body(Body::from(resp_body)).unwrap_or_else(|_| {
+                (StatusCode::BAD_GATEWAY, "proxy response build failed").into_response()
+            })
+        }
+        Err(err) if is_transient_remote_send_error(&err) => enqueue_remote_send_outbox(
+            state,
+            node_id,
+            &api_path,
+            &message_id,
+            idempotent_body,
+            safe_hdrs,
+            human_ingress,
+            err,
+            None,
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("remote node `{node_id}` request failed: {err}")
+            })),
+        )
+            .into_response(),
     }
 }
 

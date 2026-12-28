@@ -1163,11 +1163,37 @@ impl WorkbenchEngine {
 
     /// Scan all persisted session directories for unclosed `inflight.json` turn checkpoints.
     pub fn scan_inflight_turns(&self) -> Vec<(PathBuf, InflightTurnRecord)> {
-        let sessions_dir = {
-            let guard = self.lock_inner();
-            guard.host.store.sessions_dir.clone()
-        };
+        let sessions_dir = self.sessions_dir();
         scan_inflight_turns(&sessions_dir)
+    }
+
+    /// Root persisted sessions directory (`<XDG_DATA_HOME>/anix/sessions`).
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.lock_inner().host.store.sessions_dir.clone()
+    }
+
+    /// Persistent host data directory (`<XDG_DATA_HOME>/anix-agent`).
+    pub fn data_dir(&self) -> PathBuf {
+        self.lock_inner().host.store.data_dir.clone()
+    }
+
+    /// Wake a persisted session's `main` worker so unread Maildir envelopes sitting in
+    /// `sessions/<sid>/inbox/new/` after a daemon restart are consumed in FIFO order without
+    /// duplicating any prompt files. Returns `Ok(true)` if a worker was spawned, or `Ok(false)`
+    /// if the `main` worker is already alive.
+    pub fn wake_session_for_pending_inbox(&self, session_id: &str) -> Result<bool, String> {
+        let canonical = self.ensure_session_loaded(session_id)?;
+        let mut guard = self.lock_inner();
+        let already_alive = guard
+            .host
+            .session(&canonical)
+            .and_then(|s| s.workers.get("main"))
+            .is_some_and(|w| w.handle.alive);
+        if already_alive {
+            return Ok(false);
+        }
+        spawn_main_worker_locked(&mut guard, &canonical).map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// Derive the active [`InflightRecoveryPolicy`] from persistent [`AgentConfig`].

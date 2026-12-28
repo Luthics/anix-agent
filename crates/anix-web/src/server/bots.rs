@@ -368,9 +368,11 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
             && report.total_actions() > 0
         {
             eprintln!(
-                "◈ inflight restart recovery: bots={} sessions={} circuit_broken={} stale={} user_cancelled={} disabled={}",
+                "◈ inflight restart recovery: bots={} sessions={} inbox_sessions={} already_delivered={} circuit_broken={} stale={} user_cancelled={} disabled={}",
                 report.resumed_bots,
                 report.resumed_sessions,
+                report.resumed_inbox_sessions,
+                report.skipped_already_delivered,
                 report.circuit_broken,
                 report.stale_expired,
                 report.skipped_user_cancelled,
@@ -783,6 +785,8 @@ pub(super) struct BotSendRequest {
     #[serde(default)]
     pub(super) message_id: Option<String>,
     #[serde(default)]
+    pub(super) dedup_key: Option<String>,
+    #[serde(default)]
     pub(super) in_reply_to: Option<String>,
     #[serde(default)]
     pub(super) delivery: Option<PromptDelivery>,
@@ -979,6 +983,41 @@ pub(super) async fn deliver_bot_send_in_store(
 
     let mut reply_to_display: Option<String> = None;
     let guard_target_key = format!("bot:{}", bot.id);
+    let explicit_dedup = req
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            req.message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|m| format!("bot-send:{m}"))
+        });
+
+    // Idempotent replay short-circuit BEFORE `PeerMessageGuard` so an immediate outbox retry
+    // carrying the same `message_id`/`dedup_key` within 15s returns 200 `idempotent_replay`
+    // cleanly instead of being misclassified as a 429 duplicate-text loop.
+    if let Some(ref key) = explicit_dedup
+        && store.has_dedup_key(&bot.id, key)
+    {
+        return Json(serde_json::json!({
+            "ok": true,
+            "id": format_bot_send_id(None, &bot.id),
+            "bot_id": bot.id,
+            "host_node": host_label,
+            "session_id": bot.session_id,
+            "message_id": issued_message_id,
+            "mode": "bot_send",
+            "status": "idempotent_replay",
+            "deduplicated": true,
+            "idempotent_replay": true,
+        }))
+        .into_response();
+    }
+
     if let PromptOrigin::Agent {
         ref node_id,
         ref session_id,
@@ -1097,6 +1136,7 @@ pub(super) async fn deliver_bot_send_in_store(
         .unwrap_or_else(|| principal.canonical_id());
 
     let mut env = BotEnvelope::new(bot.id.clone(), env_kind, env_trust, env_source, text);
+    env.dedup_key = explicit_dedup;
     env.in_reply_to = clean_in_reply_to.clone();
     env.reply_session_id = reply_to_display.clone();
     env.payload = Some(serde_json::json!({
@@ -1121,8 +1161,24 @@ pub(super) async fn deliver_bot_send_in_store(
     // During `--drain` shutdown, persist cleanly into Maildir `inbox/new/` so the next daemon
     // resumes and delivers the peer message without loss.
     if state.engine.is_draining() {
-        if let Err(err) = store.enqueue_event(&env) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+        match store.enqueue_event(&env) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Json(serde_json::json!({
+                    "ok": true,
+                    "id": format_bot_send_id(None, &bot.id),
+                    "bot_id": bot.id,
+                    "host_node": host_label,
+                    "session_id": bot.session_id,
+                    "message_id": issued_message_id,
+                    "mode": "bot_send",
+                    "status": "idempotent_replay",
+                    "deduplicated": true,
+                    "idempotent_replay": true,
+                }))
+                .into_response();
+            }
+            Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
         }
         return (
             StatusCode::ACCEPTED,
@@ -1144,9 +1200,25 @@ pub(super) async fn deliver_bot_send_in_store(
             .into_response();
     }
 
-    // 1. Crash-safe Maildir persistence into `inbox/cur/` before touching runtime session.
+    // 1. Crash-safe Maildir persistence into `inbox/cur/` before touching runtime session
+    //    (deduplicated via durable `inbox/dedup.json` when `dedup_key` / `message_id` is supplied).
     let cur_path = match store.enqueue_and_claim_event(&env) {
-        Ok(p) => p,
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return Json(serde_json::json!({
+                "ok": true,
+                "id": format_bot_send_id(None, &bot.id),
+                "bot_id": bot.id,
+                "host_node": host_label,
+                "session_id": bot.session_id,
+                "message_id": issued_message_id,
+                "mode": "bot_send",
+                "status": "idempotent_replay",
+                "deduplicated": true,
+                "idempotent_replay": true,
+            }))
+            .into_response();
+        }
         Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
@@ -1545,12 +1617,32 @@ pub(super) async fn api_send_bot_cluster(
     );
     req.from_session = qualified_from;
 
+    let is_async_send = req.wait_s.unwrap_or(0) == 0;
+    let stable_message_id = req
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let raw = uuid::Uuid::new_v4().simple().to_string();
+            format!("pm_{}", &raw[..12])
+        });
+    let stable_dedup_key = req
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("bot-send:{stable_message_id}"));
+
     let forward_payload = serde_json::json!({
         "text": req.text,
         "from_session": req.from_session,
         "hop": req.hop,
         "intent": req.intent.map(|i| i.as_str()),
-        "message_id": req.message_id,
+        "message_id": stable_message_id,
+        "dedup_key": stable_dedup_key,
         "in_reply_to": req.in_reply_to,
         "delivery": req.delivery.map(|d| match d {
             PromptDelivery::Steer => "steer",
@@ -1568,6 +1660,19 @@ pub(super) async fn api_send_bot_cluster(
     let timeout = Duration::from_secs(req.wait_s.unwrap_or(0).clamp(0, 1800).saturating_add(35));
     let remote_path = format!("api/bots/{bot_id}/send");
 
+    let build_outbox_extra = || {
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "id".to_owned(),
+            serde_json::json!(format_bot_send_id(Some(&remote_node_id), &bot_id)),
+        );
+        extra.insert("bot_id".to_owned(), serde_json::json!(bot_id));
+        extra.insert("node".to_owned(), serde_json::json!(remote_node_id));
+        extra.insert("host_node".to_owned(), serde_json::json!(remote_node_id));
+        extra.insert("mode".to_owned(), serde_json::json!("bot_send"));
+        extra
+    };
+
     match super::call_remote_node_http(
         hive,
         &remote_node_id,
@@ -1582,6 +1687,22 @@ pub(super) async fn api_send_bot_cluster(
     .await
     {
         Ok((status, _, resp_body)) => {
+            if is_async_send
+                && super::classify_remote_send_status(status, &resp_body)
+                    == super::RemoteSendOutcome::TransientFailure
+            {
+                return super::enqueue_remote_send_outbox(
+                    &state,
+                    &remote_node_id,
+                    &remote_path,
+                    &stable_message_id,
+                    body_bytes,
+                    vec![("content-type".to_owned(), "application/json".to_owned())],
+                    true,
+                    format!("HTTP {}", status.as_u16()),
+                    Some(build_outbox_extra()),
+                );
+            }
             if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&resp_body) {
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("node".to_owned(), serde_json::json!(remote_node_id));
@@ -1602,6 +1723,19 @@ pub(super) async fn api_send_bot_cluster(
                 resp_body,
             )
                 .into_response()
+        }
+        Err(err) if is_async_send && super::is_transient_remote_send_error(&err) => {
+            super::enqueue_remote_send_outbox(
+                &state,
+                &remote_node_id,
+                &remote_path,
+                &stable_message_id,
+                body_bytes,
+                vec![("content-type".to_owned(), "application/json".to_owned())],
+                true,
+                err,
+                Some(build_outbox_extra()),
+            )
         }
         Err(err) => json_err(
             StatusCode::BAD_GATEWAY,

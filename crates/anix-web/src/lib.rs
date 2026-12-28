@@ -1189,6 +1189,11 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 tokio::spawn(async move {
                     crate::server::run_remote_subagent_pull_loop(pull_state, pull_stop).await;
                 });
+                let outbox_state = internal_state.clone();
+                let outbox_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_send_outbox_loop(outbox_state, outbox_stop).await;
+                });
             }
             let internal_app = build_router(internal_state);
             let _ = serve_with_bounded_shutdown(

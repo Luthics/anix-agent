@@ -1007,6 +1007,23 @@ impl BotStore {
             .map_err(|e| format!("failed writing MEMORY.md for `{clean}`: {e}"))
     }
 
+    /// Non-mutating check for whether `dedup_key` was already accepted into `inbox/dedup.json`.
+    pub fn has_dedup_key(&self, bot_id: &str, dedup_key: &str) -> bool {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return false;
+        };
+        let key = dedup_key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let path = self.inbox_dir(&clean).join("dedup.json");
+        let ring: DedupRing = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        ring.keys.iter().any(|k| k == key)
+    }
+
     fn check_and_record_dedup(&self, bot_id: &str, dedup_key: &str) -> bool {
         let path = self.inbox_dir(bot_id).join("dedup.json");
         let mut ring: DedupRing = fs::read_to_string(&path)
@@ -1068,10 +1085,19 @@ impl BotStore {
     /// `bot send` / MCP routing gains full crash-safe Maildir durability (recovered back into
     /// `inbox/new/` by `requeue_stale_cur` on process crash) without racing the background
     /// supervisor loop.
-    pub fn enqueue_and_claim_event(&self, env: &BotEnvelope) -> Result<PathBuf, String> {
+    ///
+    /// Returns `Ok(None)` when suppressed by `env.dedup_key` (idempotent replay protection across
+    /// outbox retries and daemon restarts).
+    pub fn enqueue_and_claim_event(&self, env: &BotEnvelope) -> Result<Option<PathBuf>, String> {
         let clean = validate_bot_id(&env.bot_id)?;
         let _ = self.load(&clean)?;
         self.ensure_bot_layout(&clean)?;
+        if let Some(ref key) = env.dedup_key
+            && !key.trim().is_empty()
+            && !self.check_and_record_dedup(&clean, key.trim())
+        {
+            return Ok(None);
+        }
         let inbox = self.inbox_dir(&clean);
         let file_name = format!("{:020}_{}.json", env.created_at_unix.max(0), env.id);
         let tmp_path = inbox.join("tmp").join(&file_name);
@@ -1084,7 +1110,7 @@ impl BotStore {
             let _ = fs::remove_file(&tmp_path);
             format!("failed claiming bot envelope: {e}")
         })?;
-        Ok(cur_path)
+        Ok(Some(cur_path))
     }
 
     /// Schedule a one-shot future wakeup timer inside `bots/<id>/inbox/scheduled/`.
@@ -2584,10 +2610,32 @@ mod tests {
             "check cluster status",
         );
         env.reply_session_id = Some("luthicszhao-mb3:s-boss".into());
-        let cur_path = store.enqueue_and_claim_event(&env).unwrap();
+        let cur_path = store
+            .enqueue_and_claim_event(&env)
+            .unwrap()
+            .expect("first claim succeeds");
         assert!(cur_path.is_file());
         // Directly in `inbox/cur/`, so background supervisor does not double-claim from `inbox/new/`.
         assert_eq!(store.pending_inbox_count("ops"), 0);
+
+        // Dedup key on `enqueue_and_claim_event` suppresses duplicate replays cleanly.
+        let mut dedup_env = BotEnvelope::new(
+            "ops",
+            BotEventKind::Peer,
+            BotEventTrust::Owner,
+            "peer:mb3",
+            "idempotent payload",
+        );
+        dedup_env.dedup_key = Some("bot-send:pm_dedup_1".into());
+        let first_claim = store
+            .enqueue_and_claim_event(&dedup_env)
+            .unwrap()
+            .expect("first dedup claim succeeds");
+        store.archive_event("ops", &first_claim);
+        assert!(
+            store.enqueue_and_claim_event(&dedup_env).unwrap().is_none(),
+            "replaying same dedup_key must be suppressed cleanly"
+        );
 
         // If the daemon crashes before archiving, startup `requeue_stale_cur` moves it back to `inbox/new/`.
         let requeued = store.requeue_stale_cur("ops");
