@@ -153,6 +153,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         injected_contexts: std::collections::BTreeMap::new(),
         auto_resume: None,
         prev_session_id: None,
+        bot_messages_backfilled: false,
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
         approval_policy: ApprovalPolicy::Auto,
@@ -1904,7 +1905,25 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     }
     assert!(saw_bot_say_broadcast, "expected live BotSay TimelinePatches broadcast");
 
-    // 2. Rollover to shift 2 (`s2`) linked to `s1` via `push_bot_rollover`!
+    // 2. Backfill `s1` once (simulating viewing shift 1 before rollover, or automatic backfill
+    //    when walking `prev_session_id`). Verify `s1` persists `botmsg-bm_legacy_s1` into
+    //    `timeline.jsonl`, stamps `bot_messages_backfilled = true`, and re-running is idempotent!
+    let backfilled_n = engine
+        .backfill_legacy_bot_messages_if_needed_with_store(&s1_id, &bot_store)
+        .expect("backfill s1");
+    assert_eq!(backfilled_n, 2, "expected 1 legacy ArchiveUser + 1 legacy Proactive backfilled");
+    assert_eq!(
+        engine
+            .backfill_legacy_bot_messages_if_needed_with_store(&s1_id, &bot_store)
+            .expect("second backfill is O(1) no-op"),
+        0
+    );
+    assert!(
+        engine.session_meta(&s1_id).unwrap().bot_messages_backfilled,
+        "meta.bot_messages_backfilled must be persisted true"
+    );
+
+    // Rollover to shift 2 (`s2`) linked to `s1` via `push_bot_rollover`!
     let s2 = engine
         .create_session(CreateSessionRequest {
             cwd: Some(tmp.display().to_string()),
@@ -1917,6 +1936,10 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     engine
         .push_bot_rollover(&s2_id, &s1_id, Some("Shift 2 handoff".into()))
         .expect("push rollover");
+    assert!(
+        engine.session_meta(&s2_id).unwrap().bot_messages_backfilled,
+        "freshly rolled-over session starts with bot_messages_backfilled = true"
+    );
 
     {
         let mut guard = engine.lock_inner();
@@ -1935,19 +1958,13 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     bot_store.append_message(&s2_say).unwrap();
     assert!(engine.push_bot_say(&s2_id, &s2_say).unwrap());
 
-    // Also add an `ArchiveUser` for `s1` in messages.jsonl (like `api_rollover_bot_session` does)
-    // and confirm it is NOT duplicated because `s1` is already walked via `prev_session_id`!
-    let mut dup_s1_archive = BotMessage::new(
-        "curator",
-        BotMessageKind::ArchiveUser,
-        "steered question in shift 1",
-    );
-    dup_s1_archive.id = "bm_dup_s1".into();
-    dup_s1_archive.session_id = Some(s1_id.clone());
-    bot_store.append_message(&dup_s1_archive).unwrap();
+    // Delete `messages.jsonl` completely to PROVE hot-path `BotPure` reads purely from
+    // `timeline.jsonl` + `prev_session_id` chain with ZERO `messages.jsonl` dependency!
+    let _ = std::fs::remove_file(tmp.join("bots/curator/messages.jsonl"));
 
     // 3. Query `BotPure` snapshot on `s2` with `limit_items = 3`:
-    // Total merged across [s0 archive (1)] + [s1 (steer + native_s1 + legacy_s1 = 3)] + [s2 (rollover + hello + native_s2 = 3)] = 7!
+    // Total across [s1 (backfilled s0 archive + steer + native_s1 + backfilled legacy_s1 = 4)]
+    // + [s2 (rollover + hello + native_s2 = 3)] = 7!
     let snap = engine
         .build_bot_pure_snapshot_with_store(
             &s2_id,

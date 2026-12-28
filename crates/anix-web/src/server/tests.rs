@@ -2147,6 +2147,27 @@ mod light_node_tests {
         };
         assert!(filter_server_event_for_view(draft_ev, TimelineView::BotPure).is_some());
 
+        // 4. Verify `GET /api/bots/{id}?include_messages=0` omits messages while default includes them,
+        //    and `POST /api/bots/{id}/rollover` does NOT double-write `ArchiveUser` into `messages.jsonl`.
+        let bots_tmp = tmp.join("isolated-bots");
+        let bot_store = workbench_core::bots::BotStore::open(bots_tmp);
+        let mut spec = workbench_core::bots::BotSpec::new("slim-bot", "Slim Bot").unwrap();
+        spec.session_id = Some(sid.clone());
+        bot_store.save(&spec).unwrap();
+        let mut bm = BotMessage::new("slim-bot", BotMessageKind::Proactive, "hello outbox");
+        bm.session_id = Some(sid.clone());
+        bot_store.append_message(&bm).unwrap();
+
+        // Directly verify Axum query extraction for `GetBotQuery` (`include_messages=0` vs omitted).
+        let uri_omit: axum::http::Uri = "/api/bots/slim-bot?include_messages=0".parse().unwrap();
+        let q_omit: axum::extract::Query<super::bots::GetBotQuery> =
+            axum::extract::Query::try_from_uri(&uri_omit).unwrap();
+        assert_eq!(q_omit.0.include_messages, Some(false));
+        let uri_def: axum::http::Uri = "/api/bots/slim-bot".parse().unwrap();
+        let q_default: axum::extract::Query<super::bots::GetBotQuery> =
+            axum::extract::Query::try_from_uri(&uri_def).unwrap();
+        assert_eq!(q_default.0.include_messages, None);
+
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }

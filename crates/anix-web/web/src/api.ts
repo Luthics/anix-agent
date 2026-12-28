@@ -1726,9 +1726,11 @@ export function fetchBots(nodeId: string | null = null): Promise<{ bots: BotList
 export function fetchBotDetail(
   id: string,
   nodeId: string | null = null,
+  opts?: { includeMessages?: boolean },
 ): Promise<BotDetailDto> {
+  const qs = opts?.includeMessages ? '' : '?include_messages=0';
   return requestJson<BotDetailDto>(
-    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}`,
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}${qs}`,
     { timeoutMs: 10_000 },
   );
 }

@@ -43,7 +43,6 @@ import {
   deleteTrigger,
   ensureBotSession,
   fetchBotDetail,
-  fetchBotMessages,
   respondBotRequest,
   rolloverBotSession,
   toggleTrigger,
@@ -59,7 +58,7 @@ import {
   filterClusterBots,
   type ClusterBotEntry,
 } from '../hooks/useClusterBots';
-import { projectBotChat } from '../lib/botChatProjection';
+import { isBotPureTimelineItem } from '../lib/botChatProjection';
 import {
   evictCachedBotDetail,
   getCachedBotDetail,
@@ -437,11 +436,8 @@ export function BotsView({
   }, [refreshDetail, selectedBotId, effectiveNodeId, refreshTick]);
 
   // Gently refresh Bot goals/metadata when underlying session finishes a turn.
-  // On upgraded nodes (`timeline.view === 'bot_pure'`), live `bot say` replies arrive
-  // instantaneously via WS `TimelinePatches`, so HTTP `fetchBotMessages(200)` polling is disabled!
+  // Live `bot say` replies arrive instantaneously via WS `TimelinePatches` on `view=bot_pure`.
   const activeBusy = Boolean(activeSnapshot?.workers.some((w) => w.busy));
-  const isNativeBotPure = Boolean(liveChatBound && activeSnapshot?.timeline.view === 'bot_pure');
-  const activeTimelineSeq = activeSnapshot?.timeline.seq ?? 0;
   const prevBusyRef = useRef(activeBusy);
   useEffect(() => {
     if (prevBusyRef.current && !activeBusy && selectedBotId) {
@@ -449,44 +445,6 @@ export function BotsView({
     }
     prevBusyRef.current = activeBusy;
   }, [activeBusy, selectedBotId, refreshDetail]);
-
-  const refreshMessagesOnly = useCallback(
-    async (botId: string, targetNode: string | null) => {
-      const expectedKey = botEntryKey(targetNode, botId);
-      try {
-        const res = await fetchBotMessages(botId, 200, targetNode);
-        const msgs = res.messages ?? [];
-        updateCachedBotDetail(targetNode, botId, (prev) => ({ ...prev, messages: msgs }));
-        setRawDetail((prev) =>
-          prev && prev.bot.id === botId && rawDetailKeyRef.current === expectedKey
-            ? { ...prev, messages: msgs }
-            : prev,
-        );
-      } catch {
-        // Ignore transient poll errors while turn is running.
-      }
-    },
-    [],
-  );
-
-  // Legacy-node fallback only (older Hive nodes without `view=bot_pure`):
-  // Instant mid-turn refresh whenever a tool call advances timeline.seq.
-  useEffect(() => {
-    if (!selectedBotId || !activeBusy || isNativeBotPure) return;
-    const timer = window.setTimeout(() => {
-      void refreshMessagesOnly(selectedBotId, effectiveNodeId);
-    }, 220);
-    return () => window.clearTimeout(timer);
-  }, [selectedBotId, effectiveNodeId, activeBusy, isNativeBotPure, activeTimelineSeq, refreshMessagesOnly]);
-
-  // Legacy-node fallback cadence while busy (disabled when native WS `bot_pure` is active).
-  useEffect(() => {
-    if (!selectedBotId || !activeBusy || isNativeBotPure) return;
-    const iv = window.setInterval(() => {
-      void refreshMessagesOnly(selectedBotId, effectiveNodeId);
-    }, 2500);
-    return () => window.clearInterval(iv);
-  }, [selectedBotId, effectiveNodeId, activeBusy, isNativeBotPure, refreshMessagesOnly]);
 
   // Bind the active Bot's underlying persistent session to App's live WebSocket chat!
   // Uses `selectedEntry`'s `session_id` immediately while `fetchBotDetail` is in flight so
@@ -517,10 +475,8 @@ export function BotsView({
     () => botGoals.filter((g) => g.status === 'done' || g.status === 'abandoned'),
     [botGoals],
   );
-  const botMessages = useMemo(() => detail?.messages ?? [], [detail?.messages]);
   const latestProactiveMessageId = useMemo(() => {
-    // On upgraded `bot_pure` timelines, real-time `bot_say` items arrive directly over WS.
-    if (isNativeBotPure && activeSnapshot) {
+    if (liveChatBound && activeSnapshot) {
       const items = activeSnapshot.timeline.items;
       for (let i = items.length - 1; i >= 0; i -= 1) {
         const it = items[i];
@@ -529,16 +485,10 @@ export function BotsView({
         }
       }
     }
-    for (let i = botMessages.length - 1; i >= 0; i -= 1) {
-      if (botMessages[i]?.kind === 'proactive') {
-        return botMessages[i]!.id;
-      }
-    }
     return selectedEntry?.item.last_message_id ?? detail?.last_message_id ?? null;
   }, [
-    isNativeBotPure,
+    liveChatBound,
     activeSnapshot,
-    botMessages,
     detail?.last_message_id,
     selectedEntry?.item.last_message_id,
   ]);
@@ -620,12 +570,11 @@ export function BotsView({
     }
   };
 
-  const pureProjection = useMemo(
-    () => projectBotChat(botMessages, liveChatBound ? activeSnapshot : null),
-    [botMessages, liveChatBound, activeSnapshot],
-  );
-  const hasVisiblePureChat =
-    pureProjection.entries.length > 0 || pureProjection.showWorkingIndicator;
+  const hasVisiblePureChat = useMemo(() => {
+    if (!liveChatBound || !activeSnapshot) return false;
+    if (activeBusy) return true;
+    return activeSnapshot.timeline.items.some(isBotPureTimelineItem);
+  }, [liveChatBound, activeSnapshot, activeBusy]);
 
   const agentCardText = useMemo(
     () => (detail?.agent_card ? JSON.stringify(detail.agent_card, null, 2) : ''),
@@ -1680,9 +1629,7 @@ export function BotsView({
                     botView={{
                       botId: activeBotId || '',
                       botName: activeBotName,
-                      botMessages,
                       goals: botGoals,
-                      projection: pureProjection,
                       onInspectSession: (sid) => {
                         const target = sid || resolvedBotSessionId;
                         if (target) onOpenUnderlyingSession(effectiveNodeId, target);
@@ -1770,23 +1717,6 @@ export function BotsView({
                         </span>
                       ))}
                     </div>
-
-                    {pureProjection.hiddenBackgroundTurns > 0 && resolvedBotSessionId && (
-                      <button
-                        type="button"
-                        className="anix-bot-hidden-bg-hint"
-                        onClick={() =>
-                          onOpenUnderlyingSession(effectiveNodeId, resolvedBotSessionId)
-                        }
-                      >
-                        <span>
-                          {t('bots.hidden_bg_hint', {
-                            count: pureProjection.hiddenBackgroundTurns,
-                          })}
-                        </span>
-                        <ExternalLink size={11} />
-                      </button>
-                    )}
 
                     {liveOverlaysSlot}
                     <AsyncQuestionsBanner

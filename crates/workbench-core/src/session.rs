@@ -181,6 +181,10 @@ pub struct SessionMeta {
     /// pagination across roll-overs in `TimelineView::BotPure`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_session_id: Option<String>,
+    /// True once legacy `bots/<id>/messages.jsonl` entries for this Bot session have been
+    /// idempotently backfilled into `timeline.jsonl` so `BotPure` runs purely off `timeline.jsonl`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bot_messages_backfilled: bool,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -910,6 +914,7 @@ impl SessionStore {
             injected_contexts: std::collections::BTreeMap::new(),
             auto_resume: None,
             prev_session_id: None,
+            bot_messages_backfilled: false,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -2311,6 +2316,7 @@ mod tests {
             injected_contexts: std::collections::BTreeMap::new(),
             auto_resume: None,
             prev_session_id: None,
+            bot_messages_backfilled: false,
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

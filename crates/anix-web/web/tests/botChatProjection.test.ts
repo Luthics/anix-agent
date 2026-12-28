@@ -1,12 +1,9 @@
 import { describe, expect, it } from 'bun:test';
-import {
-  projectBotChat,
-  projectBotNativeTimeline,
-  projectBotPureChat,
-} from '../src/lib/botChatProjection';
-import type { BotMessageDto, SessionSnapshot } from '../src/types';
+import { fetchBotDetail } from '../src/api';
+import { computeBotWorkingState, isBotPureTimelineItem } from '../src/lib/botChatProjection';
+import type { SessionSnapshot, TimelineItem } from '../src/types';
 
-function makeSnapshot(items: SessionSnapshot['timeline']['items'], busy = false): SessionSnapshot {
+function makeSnapshot(items: TimelineItem[], busy = false): SessionSnapshot {
   return {
     session_id: 's-live',
     title: '[bot] Helper',
@@ -23,6 +20,7 @@ function makeSnapshot(items: SessionSnapshot['timeline']['items'], busy = false)
       supports_worktree_isolation: false,
       available_models: [],
     },
+    acp_replay_pending: false,
     workers: [
       {
         worker_id: 'main',
@@ -46,266 +44,137 @@ function makeSnapshot(items: SessionSnapshot['timeline']['items'], busy = false)
       seq: items.length,
       items,
       truncated: false,
+      view: 'bot_pure',
     },
   };
 }
 
-describe('projectBotPureChat', () => {
-  it('stays silent by default (hiding raw assistant_message) and interleaves multiple mid-turn bot say messages chronologically', () => {
-    const snap = makeSnapshot([
+describe('single-track Bot timeline helpers', () => {
+  it('filters strictly to direct human messages (incl. steering), bot_say, and bot_rollover', () => {
+    const items: TimelineItem[] = [
       {
         seq: 1,
-        id: 'bg-u1',
-        ts: '2026-12-27T01:00:00Z',
+        id: 'wf-1',
+        ts: '2026-12-28T10:00:00Z',
         kind: 'user_message',
         worker_id: 'main',
-        text: '[Bot Wakeup Event]\nCheck inbox',
+        text: '[Bot Wakeup Event]',
         origin: { kind: 'workflow', run_id: 'bot:curator', step: 'ev_1' },
       },
       {
         seq: 2,
-        id: 'bg-t1',
-        ts: '2026-12-27T01:00:01Z',
+        id: 'tc-1',
+        ts: '2026-12-28T10:00:01Z',
         kind: 'tool_call',
         worker_id: 'main',
         tool_call_id: 'tc1',
         name: 'shell',
-        cmd: 'ls /shared',
+        cmd: 'ls',
       },
       {
         seq: 3,
-        id: 'bg-a1',
-        ts: '2026-12-27T01:00:02Z',
+        id: 'as-1',
+        ts: '2026-12-28T10:00:02Z',
         kind: 'assistant_message',
         worker_id: 'main',
-        text: 'Nothing in /shared, staying silent.',
+        text: 'internal hidden output',
       },
       {
         seq: 4,
-        id: 'hu-1',
-        ts: '2026-12-27T02:00:00Z',
-        kind: 'user_message',
-        worker_id: 'main',
-        text: 'hi, any updates?',
-        origin: { kind: 'human' },
-      },
-      {
-        seq: 5,
-        id: 'hu-r1',
-        ts: '2026-12-27T02:00:01Z',
-        kind: 'reasoning',
-        worker_id: 'main',
-        text: 'Let me check quickly...',
-      },
-      {
-        seq: 6,
-        id: 'hu-t1',
-        ts: '2026-12-27T02:00:03Z',
-        kind: 'tool_call',
-        worker_id: 'main',
-        tool_call_id: 'tc2',
-        name: 'shell',
-        cmd: 'anix-agent bot say curator "Got it, checking logs now..."',
-      },
-      {
-        seq: 7,
-        id: 'hu-a2',
-        ts: '2026-12-27T02:00:10Z',
-        kind: 'assistant_message',
-        worker_id: 'main',
-        text: 'Internal summary that must NEVER leak into clean Bot chat.',
-      },
-    ]);
-
-    const botMessages: BotMessageDto[] = [
-      {
-        id: 'bm_ack',
-        bot_id: 'curator',
-        kind: 'proactive',
-        text: 'Got it, checking logs now...',
-        level: 'ambient',
-        created_at_unix: 1798336803,
-        ts: '2026-12-27T02:00:03Z',
-      },
-      {
-        id: 'bm_1',
-        bot_id: 'curator',
-        kind: 'proactive',
-        title: 'Weekly digest ready',
-        text: 'Found 3 new meeting recordings and drafted the summary.',
-        level: 'ambient',
-        goal_id: 'g_123',
-        created_at_unix: 1798338000,
-        ts: '2026-12-27T03:00:00Z',
-      },
-    ];
-
-    const res = projectBotPureChat(botMessages, snap);
-    expect(res.hiddenBackgroundTurns).toBe(1);
-    // Raw assistant_message is suppressed; only human prompt + explicit bot say messages appear!
-    expect(res.entries.map((e) => e.kind)).toEqual(['user', 'proactive', 'proactive']);
-    expect(res.entries[0].text).toBe('hi, any updates?');
-    expect(res.entries[1].text).toBe('Got it, checking logs now...');
-    expect(res.entries[2].text).toBe('Found 3 new meeting recordings and drafted the summary.');
-  });
-
-  it('keeps silent direct turns completely clean without leaking raw output', () => {
-    const snap = makeSnapshot(
-      [
-        {
-          seq: 1,
-          id: 'hu-1',
-          ts: '2026-12-27T02:00:00Z',
-          kind: 'user_message',
-          worker_id: 'main',
-          text: 'ping',
-          origin: { kind: 'human' },
-        },
-        {
-          seq: 2,
-          id: 'hu-a1',
-          ts: '2026-12-27T02:00:02Z',
-          kind: 'assistant_message',
-          worker_id: 'main',
-          text: 'Internal thought without bot say.',
-        },
-      ],
-      false,
-    );
-
-    const res = projectBotPureChat([], snap);
-    expect(res.entries.map((e) => e.kind)).toEqual(['user']);
-    expect(res.showWorkingIndicator).toBe(false);
-  });
-
-  it('preserves archived pre-rollover conversation seamlessly before live session messages', () => {
-    const botMessages: BotMessageDto[] = [
-      {
-        id: 'bm_u1',
-        bot_id: 'main',
-        kind: 'archive_user',
-        text: 'Old question',
-        created_at_unix: 100,
-        ts: '2026-12-26T10:00:00Z',
-      },
-      {
-        id: 'bm_a1',
-        bot_id: 'main',
-        kind: 'archive_assistant',
-        text: 'Old final answer',
-        created_at_unix: 101,
-        ts: '2026-12-26T10:00:10Z',
-      },
-      {
-        id: 'bm_roll',
-        bot_id: 'main',
-        kind: 'rollover',
-        text: 'Started fresh working session',
-        previous_session_id: 's-old',
-        session_id: 's-live',
-        created_at_unix: 102,
-        ts: '2026-12-26T11:00:00Z',
-      },
-    ];
-
-    const snap = makeSnapshot([
-      {
-        seq: 1,
-        id: 'u-new',
-        ts: '2026-12-27T01:00:00Z',
-        kind: 'user_message',
-        worker_id: 'main',
-        text: 'Continue our work',
-        origin: { kind: 'human' },
-      },
-    ], true);
-
-    const res = projectBotPureChat(botMessages, snap);
-    expect(res.entries.map((e) => e.kind)).toEqual(['user', 'assistant', 'rollover', 'user']);
-    expect(res.showWorkingIndicator).toBe(true);
-    expect(res.workingInBackground).toBe(false);
-  });
-
-  it('preserves human steering messages injected into active background workflow turns (legacy fallback)', () => {
-    const snap = makeSnapshot([
-      {
-        seq: 1,
-        id: 'bg-wf-1',
-        ts: '2026-12-28T10:00:00Z',
-        kind: 'user_message',
-        worker_id: 'main',
-        text: '[Bot Wakeup Event]\nscheduled check',
-        origin: { kind: 'workflow', run_id: 'bot:hm-opt', step: 'ev_1' },
-      },
-      {
-        seq: 2,
-        id: 'msg-83',
-        ts: '2026-12-28T10:00:05Z',
-        kind: 'user_message',
-        worker_id: 'main',
-        text: 'stop optimizing and report metrics now',
-        origin: { kind: 'human' },
-        steering: true,
-      },
-      {
-        seq: 3,
-        id: 'bg-a1',
-        ts: '2026-12-28T10:00:09Z',
-        kind: 'assistant_message',
-        worker_id: 'main',
-        text: 'internal only',
-      },
-    ]);
-
-    const res = projectBotPureChat([], snap);
-    expect(res.hiddenBackgroundTurns).toBe(1);
-    expect(res.entries.map((e) => e.kind)).toEqual(['user']);
-    expect(res.entries[0]?.text).toBe('stop optimizing and report metrics now');
-  });
-
-  it('projects native server-filtered view=bot_pure snapshots in a single pass preserving exact item IDs', () => {
-    const snap = makeSnapshot([
-      {
-        seq: 1,
         id: 'rollover-1',
-        ts: '2026-12-28T10:00:00Z',
+        ts: '2026-12-28T10:01:00Z',
         kind: 'bot_rollover',
         from_session_id: 's-prev',
         note: 'Fresh shift',
       },
       {
-        seq: 2,
+        seq: 5,
         id: 'msg-83',
-        ts: '2026-12-28T10:01:00Z',
+        ts: '2026-12-28T10:02:00Z',
         kind: 'user_message',
         worker_id: 'main',
-        text: 'steered prompt',
+        text: 'steered mid-workflow',
         origin: { kind: 'human' },
         steering: true,
       },
       {
-        seq: 3,
-        id: 'botsay-bm_99',
-        ts: '2026-12-28T10:01:04Z',
+        seq: 6,
+        id: 'botmsg-bm_1',
+        ts: '2026-12-28T10:02:05Z',
         kind: 'bot_say',
-        message_id: 'bm_99',
-        text: 'Got it, metrics attached.',
-        title: 'Metrics',
-        level: 'interrupt',
-        goal_id: 'g_42',
+        message_id: 'bm_1',
+        text: 'Copy that!',
+        level: 'ambient',
       },
-    ]);
-    snap.timeline.view = 'bot_pure';
+    ];
 
-    const res = projectBotChat([], snap);
-    expect(res).toEqual(projectBotNativeTimeline(snap));
-    expect(res.entries.map((e) => [e.kind, e.id])).toEqual([
-      ['rollover', 'rollover-1'],
-      ['user', 'msg-83'],
-      ['proactive', 'botsay-bm_99'],
+    const pure = items.filter(isBotPureTimelineItem);
+    expect(pure.map((it) => [it.kind, it.id])).toEqual([
+      ['bot_rollover', 'rollover-1'],
+      ['user_message', 'msg-83'],
+      ['bot_say', 'botmsg-bm_1'],
     ]);
-    const proactive = res.entries[2];
-    expect(proactive?.kind === 'proactive' ? proactive.goalId : null).toBe('g_42');
-    expect(proactive?.kind === 'proactive' ? proactive.title : null).toBe('Metrics');
+  });
+
+  it('derives direct vs background working indicator state cleanly', () => {
+    const idle = computeBotWorkingState(makeSnapshot([], false));
+    expect(idle).toEqual({ showWorkingIndicator: false, workingInBackground: false });
+
+    const directBusy = computeBotWorkingState(
+      makeSnapshot(
+        [
+          {
+            seq: 1,
+            id: 'u1',
+            ts: '2026-12-28T10:00:00Z',
+            kind: 'user_message',
+            worker_id: 'main',
+            text: 'check status',
+            origin: { kind: 'human' },
+          },
+        ],
+        true,
+      ),
+    );
+    expect(directBusy).toEqual({ showWorkingIndicator: true, workingInBackground: false });
+
+    const bgBusy = computeBotWorkingState(
+      makeSnapshot(
+        [
+          {
+            seq: 1,
+            id: 'botmsg-bm_1',
+            ts: '2026-12-28T10:00:00Z',
+            kind: 'bot_say',
+            message_id: 'bm_1',
+            text: 'previous update',
+          },
+        ],
+        true,
+      ),
+    );
+    expect(bgBusy).toEqual({ showWorkingIndicator: true, workingInBackground: true });
+  });
+
+  it('fetchBotDetail passes include_messages=0 by default to drop redundant message payloads', async () => {
+    const origFetch = globalThis.fetch;
+    let seenUrl = '';
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      seenUrl = String(input);
+      return new Response(JSON.stringify({ bot: { id: 'demo' }, messages: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      await fetchBotDetail('demo', null);
+      expect(seenUrl).toBe('/api/bots/demo?include_messages=0');
+
+      await fetchBotDetail('demo', 'debian-dev', { includeMessages: true });
+      expect(seenUrl).toBe('/api/nodes/debian-dev/api/bots/demo');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

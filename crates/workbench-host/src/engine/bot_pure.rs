@@ -1,52 +1,25 @@
 //! Unified `TimelineView::BotPure` projection, native `BotSay` / `BotRollover` emission,
-//! legacy `messages.jsonl` automatic compatibility merge, and cross-rollover chained history.
+//! one-time idempotent backfill of legacy `messages.jsonl` into `timeline.jsonl`, and
+//! pure `timeline` + `prev_session_id` rollover chain pagination.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::path::Path;
 
 use workbench_core::bots::{BotMessage, BotMessageKind, BotStore};
-use workbench_core::session::{SessionMeta, now_rfc3339};
+use workbench_core::session::{SessionMeta, now_rfc3339, save_session_meta};
 use workbench_core::wal_view::{ReplayEntry, load_recent_replay};
 use workbench_core::workbench::TimelineProjection;
 use workbench_core::workbench::timeline::TIMELINE_JOURNAL_FILE;
 use workbench_proto::{
     DEFAULT_BOT_PURE_LIMIT_ITEMS, PromptOrigin, ServerEvent, SnapshotOptions, TimelineHistoryPage,
     TimelineItem, TimelineItemKind, TimelineSnapshot, TimelineView, is_bot_pure_item,
-    parse_rfc3339_unix, unix_secs_to_rfc3339,
+    unix_secs_to_rfc3339,
 };
 
 use super::WorkbenchEngine;
 
 /// Maximum number of rolled-over predecessor sessions walked when assembling `BotPure` history.
 const MAX_ROLLOVER_CHAIN_DEPTH: usize = 16;
-
-/// Parse an RFC 3339 timestamp into Unix milliseconds (preserving `.SSS` fractional precision when
-/// present), falling back to `fallback_unix * 1000`.
-pub(super) fn parse_rfc3339_millis(ts: &str, fallback_unix: i64) -> i64 {
-    let Some(secs) = parse_rfc3339_unix(ts) else {
-        return fallback_unix.saturating_mul(1000);
-    };
-    let mut frac_ms: i64 = 0;
-    let s = ts.trim();
-    if s.len() > 19
-        && let Some(after_dot) = s[19..].strip_prefix('.')
-    {
-        let digits: String = after_dot
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .take(3)
-            .collect();
-        if !digits.is_empty()
-            && let Ok(val) = digits.parse::<i64>()
-        {
-            frac_ms = match digits.len() {
-                1 => val * 100,
-                2 => val * 10,
-                _ => val,
-            };
-        }
-    }
-    secs.saturating_mul(1000).saturating_add(frac_ms)
-}
 
 fn bot_id_from_meta(meta: &SessionMeta) -> Option<&str> {
     meta.source
@@ -76,61 +49,17 @@ fn resolve_bot_id_for_session(meta: &SessionMeta, store: &BotStore) -> Option<St
     None
 }
 
-struct ChainSegment {
-    session_id: String,
-    items: Vec<TimelineItem>,
-}
-
-fn load_cold_session_pure_items(dir: &std::path::Path, meta: &SessionMeta) -> Vec<TimelineItem> {
-    let mut tl = TimelineProjection::new();
-    let journal_path = dir.join(TIMELINE_JOURNAL_FILE);
-    let hydrated = tl.hydrate_from_journal(&journal_path);
-    if hydrated {
-        return tl
-            .items()
-            .iter()
-            .filter(|it| is_bot_pure_item(it))
-            .cloned()
-            .collect();
-    }
-    // Fallback for retired native sessions that only wrote `main.wal.jsonl` without `timeline.jsonl`.
-    if meta.active_wal.exists() {
-        let replay = load_recent_replay(&meta.active_wal, meta.active_leaf, 200);
-        let mut out = Vec::new();
-        for (idx, entry) in replay.into_iter().enumerate() {
-            if let ReplayEntry::User { text, origin } = entry {
-                let item = TimelineItem {
-                    seq: 0,
-                    id: format!("wal-u-{idx}"),
-                    ts: meta.updated_at.clone(),
-                    kind: TimelineItemKind::UserMessage {
-                        worker_id: "main".to_owned(),
-                        text,
-                        origin,
-                        steering: false,
-                        media: Vec::new(),
-                    },
-                };
-                if is_bot_pure_item(&item) {
-                    out.push(item);
-                }
-            }
-        }
-        return out;
-    }
-    Vec::new()
-}
-
-fn bot_message_to_synthetic_item(m: &BotMessage) -> TimelineItem {
+fn bot_message_to_backfill_item(m: &BotMessage) -> TimelineItem {
     let ts = if m.ts.trim().is_empty() {
         unix_secs_to_rfc3339(m.created_at_unix)
     } else {
         m.ts.clone()
     };
+    let id = format!("botmsg-{}", m.id);
     match m.kind {
         BotMessageKind::Proactive => TimelineItem {
             seq: 0,
-            id: format!("botsay-{}", m.id),
+            id,
             ts,
             kind: TimelineItemKind::BotSay {
                 message_id: m.id.clone(),
@@ -142,7 +71,7 @@ fn bot_message_to_synthetic_item(m: &BotMessage) -> TimelineItem {
         },
         BotMessageKind::Rollover => TimelineItem {
             seq: 0,
-            id: format!("rollover-{}", m.id),
+            id,
             ts,
             kind: TimelineItemKind::BotRollover {
                 from_session_id: m.previous_session_id.clone().unwrap_or_default(),
@@ -151,7 +80,7 @@ fn bot_message_to_synthetic_item(m: &BotMessage) -> TimelineItem {
         },
         BotMessageKind::ArchiveUser => TimelineItem {
             seq: 0,
-            id: format!("archive-{}", m.id),
+            id,
             ts,
             kind: TimelineItemKind::UserMessage {
                 worker_id: "main".to_owned(),
@@ -163,7 +92,7 @@ fn bot_message_to_synthetic_item(m: &BotMessage) -> TimelineItem {
         },
         BotMessageKind::ArchiveAssistant => TimelineItem {
             seq: 0,
-            id: format!("archive-{}", m.id),
+            id,
             ts,
             kind: TimelineItemKind::BotSay {
                 message_id: m.id.clone(),
@@ -176,44 +105,80 @@ fn bot_message_to_synthetic_item(m: &BotMessage) -> TimelineItem {
     }
 }
 
-/// Stable chronological two-pointer merge of native timeline items (already in exact sequence
-/// order) with un-migrated legacy `messages.jsonl` entries for the same shift. On equal-millisecond
-/// timestamps, favors native items (e.g., a human prompt precedes the bot's reply in the same second).
-fn merge_native_and_legacy_shift(
-    native: Vec<TimelineItem>,
-    legacy: Vec<(i64, TimelineItem)>,
-) -> Vec<TimelineItem> {
-    if legacy.is_empty() {
-        return native;
-    }
-    if native.is_empty() {
-        return legacy.into_iter().map(|(_, it)| it).collect();
-    }
-    let mut out = Vec::with_capacity(native.len() + legacy.len());
-    let mut i = 0usize;
-    let mut j = 0usize;
-    let native_ts: Vec<i64> = native
+/// Partition legacy `messages.jsonl` entries belonging to `session_id` (plus pre-rollover archive
+/// entries when `include_pre_chain` is true, i.e. `prev_session_id.is_none()`).
+fn partition_legacy_messages_for_session(
+    bot_messages: &[BotMessage],
+    session_id: &str,
+    include_pre_chain: bool,
+) -> (Vec<TimelineItem>, Vec<TimelineItem>) {
+    let last_rollover_idx = bot_messages
         .iter()
-        .map(|it| parse_rfc3339_millis(&it.ts, 0))
-        .collect();
-    while i < native.len() && j < legacy.len() {
-        if native_ts[i] <= legacy[j].0 {
-            out.push(native[i].clone());
-            i += 1;
-        } else {
-            out.push(legacy[j].1.clone());
-            j += 1;
+        .rposition(|m| m.kind == BotMessageKind::Rollover);
+
+    let mut pre_shift = Vec::new();
+    let mut in_shift = Vec::new();
+    for (idx, m) in bot_messages.iter().enumerate() {
+        match m.kind {
+            BotMessageKind::Proactive => {
+                if m.session_id.as_deref() == Some(session_id) {
+                    in_shift.push(bot_message_to_backfill_item(m));
+                } else if m.session_id.is_none() && last_rollover_idx.is_none_or(|r| idx > r) {
+                    in_shift.push(bot_message_to_backfill_item(m));
+                } else if include_pre_chain {
+                    pre_shift.push(bot_message_to_backfill_item(m));
+                }
+            }
+            BotMessageKind::Rollover
+            | BotMessageKind::ArchiveUser
+            | BotMessageKind::ArchiveAssistant => {
+                if include_pre_chain {
+                    pre_shift.push(bot_message_to_backfill_item(m));
+                }
+            }
         }
     }
-    while i < native.len() {
-        out.push(native[i].clone());
-        i += 1;
+    (pre_shift, in_shift)
+}
+
+fn load_cold_session_pure_items(
+    dir: &Path,
+    meta: &mut SessionMeta,
+    bot_store: &BotStore,
+) -> Vec<TimelineItem> {
+    let mut tl = TimelineProjection::new();
+    let journal_path = dir.join(TIMELINE_JOURNAL_FILE);
+    let hydrated = tl.hydrate_from_journal(&journal_path);
+    if !hydrated && meta.active_wal.exists() {
+        let replay = load_recent_replay(&meta.active_wal, meta.active_leaf, 200);
+        for entry in replay {
+            if let ReplayEntry::User { text, origin } = entry {
+                tl.push_user_message_with_origin("main", text, origin, false, Vec::new());
+            }
+        }
     }
-    while j < legacy.len() {
-        out.push(legacy[j].1.clone());
-        j += 1;
+
+    // One-time backfill for a cold retired predecessor session if it predated the single-source timeline.
+    if !meta.bot_messages_backfilled
+        && let Some(bot_id) = resolve_bot_id_for_session(meta, bot_store)
+    {
+        let bot_messages = bot_store.list_messages(&bot_id, 0);
+        let (pre, in_s) = partition_legacy_messages_for_session(
+            &bot_messages,
+            &meta.id,
+            meta.prev_session_id.is_none(),
+        );
+        if tl.backfill_bot_pure_items(pre, in_s) > 0 || !meta.bot_messages_backfilled {
+            meta.bot_messages_backfilled = true;
+            let _ = save_session_meta(dir, meta);
+        }
     }
-    out
+
+    tl.items()
+        .iter()
+        .filter(|it| is_bot_pure_item(it))
+        .cloned()
+        .collect()
 }
 
 impl WorkbenchEngine {
@@ -274,6 +239,7 @@ impl WorkbenchEngine {
                 return Err(format!("session `{new_session_id}` not found"));
             };
             sess.meta.prev_session_id = Some(from_session_id.to_owned());
+            sess.meta.bot_messages_backfilled = true;
             sess.meta.updated_at = now_rfc3339();
             let patch = sess
                 .timeline
@@ -288,19 +254,71 @@ impl WorkbenchEngine {
         Ok(())
     }
 
-    /// Assemble the complete chronological `BotPure` item stream for `session_id`, combining:
-    /// 1. Native `is_bot_pure_item` items from `session_id` and its `prev_session_id` rollover chain
-    ///    (namespacing ancestor IDs as `<ancestor_sid>::<item_id>` to avoid collisions).
-    /// 2. Legacy `bots/<id>/messages.jsonl` entries (`Proactive`, `Rollover`, `ArchiveUser`,
-    ///    `ArchiveAssistant`) not yet natively present in the chain, guaranteeing 100% zero-loss
-    ///    compatibility for pre-upgrade Bots.
+    /// One-time idempotent backfill of legacy `bots/<id>/messages.jsonl` records into an open
+    /// Bot session's `timeline.jsonl`. After the first pass stamps `meta.bot_messages_backfilled = true`,
+    /// every subsequent call is an O(1) memory flag check with ZERO `messages.jsonl` disk reads!
+    pub fn backfill_legacy_bot_messages_if_needed_with_store(
+        &self,
+        session_id: &str,
+        bot_store: &BotStore,
+    ) -> Result<usize, String> {
+        let meta = {
+            let guard = self.lock_inner();
+            let Some(sess) = guard.host.session(session_id) else {
+                return Err(format!("session `{session_id}` not found"));
+            };
+            if sess.meta.bot_messages_backfilled {
+                return Ok(0);
+            }
+            sess.meta.clone()
+        };
+
+        let Some(bot_id) = resolve_bot_id_for_session(&meta, bot_store) else {
+            return Ok(0);
+        };
+
+        // Read `messages.jsonl` lock-free.
+        let bot_messages = bot_store.list_messages(&bot_id, 0);
+        let (pre_shift, in_shift) = partition_legacy_messages_for_session(
+            &bot_messages,
+            &meta.id,
+            meta.prev_session_id.is_none(),
+        );
+
+        let (inserted, persist_target) = {
+            let mut guard = self.lock_inner();
+            let Some(sess) = guard.host.session_mut(session_id) else {
+                return Ok(0);
+            };
+            if sess.meta.bot_messages_backfilled {
+                return Ok(0);
+            }
+            let count = sess.timeline.backfill_bot_pure_items(pre_shift, in_shift);
+            sess.meta.bot_messages_backfilled = true;
+            let target = sess
+                .persisted
+                .then(|| (sess.session_dir.clone(), sess.meta.clone()));
+            (count, target)
+        };
+
+        if let Some((dir, updated_meta)) = persist_target {
+            self.persist_meta_sync(&dir, &updated_meta);
+        }
+        Ok(inserted)
+    }
+
+    /// Assemble the chronological `BotPure` stream purely from `sess.timeline` + the
+    /// `prev_session_id` rollover chain (triggering one-time legacy backfill only when
+    /// `meta.bot_messages_backfilled` is still `false`).
     pub(super) fn collect_bot_pure_timeline_with_store(
         &self,
         session_id: &str,
         bot_store: &BotStore,
     ) -> Result<(String, u64, Vec<TimelineItem>), String> {
         let canonical = self.ensure_session_loaded(session_id)?;
-        let (head_seq, head_meta, head_items) = {
+        let _ = self.backfill_legacy_bot_messages_if_needed_with_store(&canonical, bot_store)?;
+
+        let (head_seq, mut next_prev, head_items) = {
             let guard = self.lock_inner();
             let Some(sess) = guard.host.session(&canonical) else {
                 return Err(format!("session `{session_id}` not found"));
@@ -312,19 +330,22 @@ impl WorkbenchEngine {
                 .filter(|it| is_bot_pure_item(it))
                 .cloned()
                 .collect();
-            (sess.timeline.seq(), sess.meta.clone(), pure)
+            (
+                sess.timeline.seq(),
+                sess.meta.prev_session_id.clone(),
+                pure,
+            )
         };
+
+        // Fast path: single-shift session with no rollover predecessor (zero allocations for chain).
+        if next_prev.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Ok((canonical, head_seq, head_items));
+        }
 
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert(canonical.clone());
+        let mut reverse_segments: Vec<Vec<TimelineItem>> = vec![head_items];
 
-        let mut reverse_segments: Vec<ChainSegment> = vec![ChainSegment {
-            session_id: canonical.clone(),
-            items: head_items,
-        }];
-
-        // Walk `prev_session_id` chain backwards (oldest loaded last, then reversed).
-        let mut next_prev = head_meta.prev_session_id.clone();
         while let Some(prev_sid) = next_prev {
             if reverse_segments.len() >= MAX_ROLLOVER_CHAIN_DEPTH {
                 break;
@@ -332,11 +353,17 @@ impl WorkbenchEngine {
             if prev_sid.trim().is_empty() || !visited.insert(prev_sid.clone()) {
                 break;
             }
-            // Fast path: check in-memory open sessions first.
-            let mem_hit: Option<(String, Option<String>, Vec<TimelineItem>)> = {
+            // Fast path: predecessor already loaded in memory.
+            let mem_is_loaded = {
                 let guard = self.lock_inner();
-                guard.host.session(&prev_sid).map(|sess| {
+                guard.host.session(&prev_sid).is_some()
+            };
+            if mem_is_loaded {
+                let _ = self.backfill_legacy_bot_messages_if_needed_with_store(&prev_sid, bot_store);
+                let guard = self.lock_inner();
+                if let Some(sess) = guard.host.session(&prev_sid) {
                     let sid = sess.meta.id.clone();
+                    visited.insert(sid.clone());
                     let items: Vec<TimelineItem> = sess
                         .timeline
                         .items()
@@ -348,132 +375,40 @@ impl WorkbenchEngine {
                             it
                         })
                         .collect();
-                    (sid, sess.meta.prev_session_id.clone(), items)
-                })
-            };
-
-            if let Some((sid, parent_prev, items)) = mem_hit {
-                visited.insert(sid.clone());
-                reverse_segments.push(ChainSegment {
-                    session_id: sid,
-                    items,
-                });
-                next_prev = parent_prev;
-                continue;
+                    reverse_segments.push(items);
+                    next_prev = sess.meta.prev_session_id.clone();
+                    continue;
+                }
             }
 
-            // Cold path: look up session directory under lock, then read disk lock-free.
+            // Cold path: resolve directory under lock, read `timeline.jsonl` lock-free.
             let disk_lookup = {
                 let guard = self.lock_inner();
                 guard.host.store.find_session(&prev_sid)
             };
-            let Some((dir, meta)) = disk_lookup else {
+            let Some((dir, mut meta)) = disk_lookup else {
                 break;
             };
             let sid = meta.id.clone();
             visited.insert(sid.clone());
-            let mut items = load_cold_session_pure_items(&dir, &meta);
+            let mut items = load_cold_session_pure_items(&dir, &mut meta, bot_store);
             for it in &mut items {
                 it.id = format!("{sid}::{}", it.id);
             }
-            reverse_segments.push(ChainSegment {
-                session_id: sid,
-                items,
-            });
+            reverse_segments.push(items);
             next_prev = meta.prev_session_id;
         }
 
-        // Chronological shift order: oldest ancestor -> ... -> current head session.
         reverse_segments.reverse();
-        let segments = reverse_segments;
-
-        let mut segment_idx_by_sid: HashMap<String, usize> = HashMap::new();
-        let mut seen_bot_say_ids: HashSet<String> = HashSet::new();
-        let mut seen_rollover_from: HashSet<String> = HashSet::new();
-        for (idx, seg) in segments.iter().enumerate() {
-            segment_idx_by_sid.insert(seg.session_id.clone(), idx);
-            for it in &seg.items {
-                match &it.kind {
-                    TimelineItemKind::BotSay { message_id, .. } => {
-                        seen_bot_say_ids.insert(message_id.clone());
-                    }
-                    TimelineItemKind::BotRollover {
-                        from_session_id, ..
-                    } if !from_session_id.is_empty() => {
-                        seen_rollover_from.insert(from_session_id.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut pre_chain_archive: Vec<TimelineItem> = Vec::new();
-        let mut per_segment_legacy: Vec<Vec<(i64, TimelineItem)>> =
-            (0..segments.len()).map(|_| Vec::new()).collect();
-
-        if let Some(bot_id) = resolve_bot_id_for_session(&head_meta, bot_store) {
-            let bot_messages = bot_store.list_messages(&bot_id, 0);
-            let last_rollover_idx = bot_messages
-                .iter()
-                .rposition(|m| m.kind == BotMessageKind::Rollover);
-            let head_seg_idx = segments.len().saturating_sub(1);
-
-            for (msg_idx, m) in bot_messages.iter().enumerate() {
-                match m.kind {
-                    BotMessageKind::Proactive => {
-                        if seen_bot_say_ids.contains(&m.id) {
-                            continue;
-                        }
-                        let item = bot_message_to_synthetic_item(m);
-                        let ts_ms = parse_rfc3339_millis(&item.ts, m.created_at_unix);
-                        if let Some(ref msid) = m.session_id {
-                            if let Some(&seg_idx) = segment_idx_by_sid.get(msid) {
-                                per_segment_legacy[seg_idx].push((ts_ms, item));
-                            } else {
-                                pre_chain_archive.push(item);
-                            }
-                        } else if last_rollover_idx.is_none_or(|r| msg_idx > r) {
-                            per_segment_legacy[head_seg_idx].push((ts_ms, item));
-                        } else {
-                            pre_chain_archive.push(item);
-                        }
-                    }
-                    BotMessageKind::Rollover => {
-                        if let Some(ref prev_sid) = m.previous_session_id
-                            && seen_rollover_from.contains(prev_sid)
-                        {
-                            continue;
-                        }
-                        pre_chain_archive.push(bot_message_to_synthetic_item(m));
-                    }
-                    BotMessageKind::ArchiveUser | BotMessageKind::ArchiveAssistant => {
-                        if let Some(ref msid) = m.session_id
-                            && segment_idx_by_sid.contains_key(msid)
-                        {
-                            // Native timeline for `msid` is already in `segments`; avoid duplicating.
-                            continue;
-                        }
-                        pre_chain_archive.push(bot_message_to_synthetic_item(m));
-                    }
-                }
-            }
-        }
-
-        let mut merged: Vec<TimelineItem> = Vec::new();
-        let mut seen_item_ids: HashSet<String> = HashSet::new();
-        for item in pre_chain_archive {
-            if seen_item_ids.insert(item.id.clone()) {
-                merged.push(item);
-            }
-        }
-        for (seg, legacy) in segments.into_iter().zip(per_segment_legacy.into_iter()) {
-            for item in merge_native_and_legacy_shift(seg.items, legacy) {
-                if seen_item_ids.insert(item.id.clone()) {
+        let mut merged = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for seg in reverse_segments {
+            for item in seg {
+                if seen_ids.insert(item.id.clone()) {
                     merged.push(item);
                 }
             }
         }
-
         Ok((canonical, head_seq, merged))
     }
 

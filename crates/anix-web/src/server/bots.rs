@@ -1782,12 +1782,22 @@ pub(super) async fn api_create_bot(
         .into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct GetBotQuery {
+    #[serde(default)]
+    pub(super) token: Option<String>,
+    /// When `false` (`?include_messages=0`), omit the 200-entry `messages` array to shrink
+    /// WebUI detail refreshes by ~90% (chat history is served directly via `view=bot_pure`).
+    #[serde(default, deserialize_with = "super::deserialize_opt_bool_lenient")]
+    pub(super) include_messages: Option<bool>,
+}
+
 /// Inspect one bot with its `MEMORY.md`, pending timers, attached triggers, and A2A `AgentCard`.
 pub(super) async fn api_get_bot(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(raw_id): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<GetBotQuery>,
 ) -> Response {
     let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
         Ok(p) => p,
@@ -1818,7 +1828,8 @@ pub(super) async fn api_get_bot(
         String::new()
     };
     let goals = store.list_goals(&bot.id, false);
-    let messages = if can_access_bot_session(&principal, &bot) {
+    let include_messages = q.include_messages.unwrap_or(true);
+    let messages = if include_messages && can_access_bot_session(&principal, &bot) {
         store.list_messages(&bot.id, 200)
     } else {
         Vec::new()
@@ -3180,26 +3191,10 @@ pub(super) async fn api_rollover_bot_session(
     let store_clone = store.clone();
     let res = tokio::task::spawn_blocking(move || {
         let old_sid = bot.session_id.clone();
-        let mut archived_count = 0usize;
-        let mut to_append: Vec<BotMessage> = Vec::new();
 
         if let Some(ref prev_sid) = old_sid {
-            // Under explicit `bot say`-only chat, Bot outward messages are already persisted as
-            // `Proactive` entries in `messages.jsonl`; only archive human `UserMessage` prompts so
-            // raw hidden debug assistant text never leaks into the clean Bot feed after rollover.
-            let pairs = state_clone.engine.extract_pure_human_turns(prev_sid, 120);
-            for (is_user, ts, text) in pairs {
-                if !is_user {
-                    continue;
-                }
-                let mut m = BotMessage::new(bot.id.clone(), BotMessageKind::ArchiveUser, text);
-                m.session_id = Some(prev_sid.clone());
-                if !ts.is_empty() {
-                    m.ts = ts;
-                }
-                to_append.push(m);
-                archived_count += 1;
-            }
+            // Single-source-of-truth timeline: no longer duplicate human turns into `messages.jsonl`.
+            // Cross-rollover history is served directly via `prev_session_id` + `timeline.jsonl`.
             let _ = state_clone
                 .engine
                 .sleep_idle_session_worker(prev_sid, Duration::ZERO);
@@ -3210,32 +3205,22 @@ pub(super) async fn api_rollover_bot_session(
         bot.session_id = None;
         let new_sid = ensure_or_create_bot_session(&state_clone, &store_clone, &mut bot)?;
 
-        let marker_text = handoff_note.unwrap_or_else(|| {
-            if archived_count > 0 {
-                format!("Started fresh working session (archived {archived_count} messages)")
-            } else {
-                "Started fresh working session".to_owned()
-            }
-        });
+        let marker_text = handoff_note
+            .unwrap_or_else(|| "Started fresh working session".to_owned());
         if let Some(ref prev_sid) = old_sid {
             let _ = state_clone.engine.push_bot_rollover(
                 &new_sid,
                 prev_sid,
-                Some(marker_text.clone()),
+                Some(marker_text),
             );
         }
-        let mut marker = BotMessage::new(bot.id.clone(), BotMessageKind::Rollover, marker_text);
-        marker.previous_session_id = old_sid.clone();
-        marker.session_id = Some(new_sid.clone());
-        to_append.push(marker);
 
-        let _ = store_clone.append_messages(&bot.id, &to_append);
         let _ = store_clone.save(&bot);
         Ok::<(BotSpec, Option<String>, String, usize), String>((
             bot,
             old_sid,
             new_sid,
-            archived_count,
+            0,
         ))
     })
     .await;

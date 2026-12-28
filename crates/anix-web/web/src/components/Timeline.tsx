@@ -31,11 +31,7 @@ import {
 } from 'lucide-react';
 import { resolveMediaUrl } from '../api';
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
-import {
-  projectBotChat,
-  type BotFeedEntry,
-  type BotPureChatProjection,
-} from '../lib/botChatProjection';
+import { computeBotWorkingState, isBotPureTimelineItem } from '../lib/botChatProjection';
 import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../lib/clipboard';
 import {
   fmtBytes,
@@ -63,9 +59,10 @@ import {
   toolCategoryOf,
   type ProcessCategory,
   type ProjectedProcessGroupRow,
+  type ProjectedTimelineRow,
   type ProjectedTurnSummaryRow,
 } from '../lib/transcriptProjection';
-import type { BotGoalDto, BotMessageDto, SessionSnapshot, TimelineItem } from '../types';
+import type { BotGoalDto, SessionSnapshot, TimelineItem } from '../types';
 import { FilePreviewModal, type FilePreviewTarget } from './FilePreviewModal';
 import { PlanChecklist } from './PlanChecklist';
 import { RunningTasksDrawer } from './RunningTasksDrawer';
@@ -73,10 +70,7 @@ import { RunningTasksDrawer } from './RunningTasksDrawer';
 export interface BotTimelineViewConfig {
   botId: string;
   botName: string;
-  botMessages: BotMessageDto[];
   goals: BotGoalDto[];
-  /** Optional pre-computed projection from `BotsView` to avoid running projection twice per render. */
-  projection?: BotPureChatProjection;
   onInspectSession: (sessionId?: string) => void;
 }
 
@@ -598,175 +592,6 @@ const AssistantRow = memo(function AssistantRow({
   );
 });
 
-const BotFeedRow = memo(function BotFeedRow({
-  entry,
-  isLast,
-  goalTitles,
-  nodeId,
-  sessionId,
-  onInspectSession,
-  onPrefillReply,
-}: {
-  entry: BotFeedEntry;
-  isLast: boolean;
-  goalTitles: Map<string, string>;
-  nodeId?: string | null;
-  sessionId?: string | null;
-  onInspectSession: (sessionId?: string) => void;
-  onPrefillReply?: (text: string) => void;
-}) {
-  const { t } = useI18n();
-  if (entry.kind === 'rollover') {
-    return (
-      <div className="anix-bot-rollover-divider" role="separator">
-        <span className="anix-bot-rollover-line" />
-        <span className="anix-bot-rollover-pill">
-          <Layers size={11.5} />
-          <span>{entry.text || t('bots.rollover_btn')}</span>
-          {entry.previousSessionId && (
-            <button
-              type="button"
-              className="anix-bot-rollover-link"
-              onClick={() => onInspectSession(entry.previousSessionId ?? undefined)}
-              title={entry.previousSessionId}
-            >
-              <span>{t('bots.rollover_inspect_prev')}</span>
-              <ExternalLink size={10.5} />
-            </button>
-          )}
-        </span>
-        <span className="anix-bot-rollover-line" />
-      </div>
-    );
-  }
-
-  if (entry.kind === 'user') {
-    return (
-      <div className="anix-user-row">
-        <div className="anix-user-bubble">
-          {entry.media && entry.media.length > 0 && (
-            <div className="anix-user-media-grid">
-              {entry.media.map((m) => {
-                const src = resolveMediaUrl(m.url, nodeId ?? null);
-                return (
-                  <a
-                    key={m.id}
-                    href={src}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="anix-user-media-link"
-                    title={m.filename}
-                  >
-                    <img
-                      src={src}
-                      alt={m.filename}
-                      className="anix-user-media-img"
-                      loading="lazy"
-                    />
-                  </a>
-                );
-              })}
-            </div>
-          )}
-          {entry.text && <div>{entry.text}</div>}
-        </div>
-        <div className="anix-msg-actions">
-          <CopyIconButton text={entry.text} title={t('timeline.copy_message')} />
-        </div>
-      </div>
-    );
-  }
-
-  if (entry.kind === 'assistant') {
-    return (
-      <AssistantRow
-        text={entry.text}
-        streaming={Boolean(entry.streaming)}
-        isLast={isLast}
-        compactMetrics
-        nodeId={nodeId}
-        sessionId={sessionId}
-        onPrefillReply={onPrefillReply}
-      />
-    );
-  }
-
-  const level = entry.level || 'ambient';
-  const goalTitle = entry.goalId ? goalTitles.get(entry.goalId) : undefined;
-  // Plain everyday `bot say` replies (default ambient level without title/goal) render as sleek
-  // conversational prose, while titled, goal-tagged, digest, or urgent messages render as cards.
-  if (level === 'ambient' && !entry.title && !goalTitle) {
-    return (
-      <AssistantRow
-        text={entry.text}
-        streaming={false}
-        isLast={isLast}
-        compactMetrics
-        nodeId={nodeId}
-        sessionId={sessionId}
-        onPrefillReply={onPrefillReply}
-      />
-    );
-  }
-  return (
-    <article className={`anix-bot-proactive is-${level}`}>
-      <div className="anix-bot-proactive-meta">
-        <span className="anix-bot-proactive-kind">
-          {level === 'interrupt' ? (
-            <BellRing size={11.5} className="anix-bot-proactive-ico" />
-          ) : (
-            <span className="anix-bot-proactive-dot" aria-hidden="true" />
-          )}
-          <span>
-            {level === 'interrupt'
-              ? t('bots.proactive_interrupt')
-              : level === 'digest'
-                ? t('bots.proactive_digest')
-                : t('bots.proactive_badge')}
-          </span>
-        </span>
-        {goalTitle && (
-          <>
-            <span className="anix-bot-proactive-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="anix-bot-proactive-goal" title={goalTitle}>
-              <Target size={11} />
-              <span>{goalTitle}</span>
-            </span>
-          </>
-        )}
-        {entry.ts && (
-          <>
-            <span className="anix-bot-proactive-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="anix-bot-proactive-ts">{fmtRelativeTime(entry.ts)}</span>
-          </>
-        )}
-      </div>
-      {entry.title && <h3 className="anix-bot-proactive-title">{entry.title}</h3>}
-      <div className="anix-bot-proactive-body">
-        <RichMessageContent
-          text={entry.text}
-          streaming={false}
-          nodeId={nodeId}
-          sessionId={sessionId}
-          onPrefillReply={onPrefillReply}
-        />
-      </div>
-      {entry.text.trim().length > 0 && (
-        <div
-          className={`anix-msg-actions${isLast ? ' visible' : ''}`}
-          style={{ marginTop: 8, marginLeft: -5 }}
-        >
-          <CopyIconButton text={entry.text} title={t('timeline.copy_message')} />
-        </div>
-      )}
-    </article>
-  );
-});
-
 const ToolCallRow = memo(function ToolCallRow({
   item,
   nodeId,
@@ -1060,6 +885,7 @@ const TimelineRow = memo(function TimelineRow({
   onRewindMessage,
   onForkMessage,
   onPrefillReply,
+  botContext,
 }: {
   item: TimelineItem;
   isLast: boolean;
@@ -1077,6 +903,10 @@ const TimelineRow = memo(function TimelineRow({
   onRewindMessage?: (humanIndex: number | null, messageText: string) => void;
   onForkMessage?: (humanIndex: number | null, messageText: string) => void;
   onPrefillReply?: (text: string) => void;
+  botContext?: {
+    goalTitles: Map<string, string>;
+    onInspectSession: (sessionId?: string) => void;
+  } | null;
 }) {
   const { t } = useI18n();
   switch (item.kind) {
@@ -1374,7 +1204,83 @@ const TimelineRow = memo(function TimelineRow({
           Folded turns {item.from_turn}–{item.to_turn}: {item.summary}
         </div>
       );
-    case 'bot_say':
+    case 'bot_say': {
+      if (botContext) {
+        const level = item.level || 'ambient';
+        const goalTitle = item.goal_id ? botContext.goalTitles.get(item.goal_id) : undefined;
+        // Plain everyday `bot say` replies (default ambient without title/goal) render as sleek
+        // conversational prose; titled, goal-tagged, digest, or interrupt messages render as cards.
+        if (level === 'ambient' && !item.title && !goalTitle) {
+          return (
+            <AssistantRow
+              text={item.text}
+              streaming={false}
+              isLast={isLast}
+              compactMetrics
+              nodeId={nodeId}
+              sessionId={sessionId}
+              onPrefillReply={onPrefillReply}
+            />
+          );
+        }
+        return (
+          <article className={`anix-bot-proactive is-${level}`}>
+            <div className="anix-bot-proactive-meta">
+              <span className="anix-bot-proactive-kind">
+                {level === 'interrupt' ? (
+                  <BellRing size={11.5} className="anix-bot-proactive-ico" />
+                ) : (
+                  <span className="anix-bot-proactive-dot" aria-hidden="true" />
+                )}
+                <span>
+                  {level === 'interrupt'
+                    ? t('bots.proactive_interrupt')
+                    : level === 'digest'
+                      ? t('bots.proactive_digest')
+                      : t('bots.proactive_badge')}
+                </span>
+              </span>
+              {goalTitle && (
+                <>
+                  <span className="anix-bot-proactive-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="anix-bot-proactive-goal" title={goalTitle}>
+                    <Target size={11} />
+                    <span>{goalTitle}</span>
+                  </span>
+                </>
+              )}
+              {item.ts && (
+                <>
+                  <span className="anix-bot-proactive-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="anix-bot-proactive-ts">{fmtRelativeTime(item.ts)}</span>
+                </>
+              )}
+            </div>
+            {item.title && <h3 className="anix-bot-proactive-title">{item.title}</h3>}
+            <div className="anix-bot-proactive-body">
+              <RichMessageContent
+                text={item.text}
+                streaming={false}
+                nodeId={nodeId}
+                sessionId={sessionId}
+                onPrefillReply={onPrefillReply}
+              />
+            </div>
+            {item.text.trim().length > 0 && (
+              <div
+                className={`anix-msg-actions${isLast ? ' visible' : ''}`}
+                style={{ marginTop: 8, marginLeft: -5 }}
+              >
+                <CopyIconButton text={item.text} title={t('timeline.copy_message')} />
+              </div>
+            )}
+          </article>
+        );
+      }
       return (
         <div className="anix-origin-row">
           <div className="anix-origin-card agent">
@@ -1393,10 +1299,27 @@ const TimelineRow = memo(function TimelineRow({
           </div>
         </div>
       );
+    }
     case 'bot_rollover':
       return (
-        <div className="anix-inherited-divider">
-          {item.note || 'Started fresh working session'}
+        <div className="anix-bot-rollover-divider" role="separator">
+          <span className="anix-bot-rollover-line" />
+          <span className="anix-bot-rollover-pill">
+            <Layers size={11.5} />
+            <span>{item.note || t('bots.rollover_btn')}</span>
+            {botContext && item.from_session_id && (
+              <button
+                type="button"
+                className="anix-bot-rollover-link"
+                onClick={() => botContext.onInspectSession(item.from_session_id)}
+                title={item.from_session_id}
+              >
+                <span>{t('bots.rollover_inspect_prev')}</span>
+                <ExternalLink size={10.5} />
+              </button>
+            )}
+          </span>
+          <span className="anix-bot-rollover-line" />
         </div>
       );
   }
@@ -1564,10 +1487,23 @@ export function Timeline({
     });
   }, []);
 
-  const projectedRows = useMemo(
+  const botContext = useMemo(
     () =>
       botView
-        ? []
+        ? { goalTitles: botGoalTitles, onInspectSession: botView.onInspectSession }
+        : null,
+    [botView, botGoalTitles],
+  );
+
+  const botPureItems = useMemo(
+    () => (botView ? items.filter(isBotPureTimelineItem) : []),
+    [botView, items],
+  );
+
+  const projectedRows = useMemo<ProjectedTimelineRow[]>(
+    () =>
+      botView
+        ? botPureItems.map((item) => ({ kind: 'item' as const, key: item.id, item }))
         : projectTimelineRows({
             items,
             isBusy,
@@ -1576,33 +1512,20 @@ export function Timeline({
             expandedTurnIds,
             expandedGroupIds,
           }),
-    [botView, items, isBusy, transcriptMode, foldedReplies, expandedTurnIds, expandedGroupIds],
+    [botView, botPureItems, items, isBusy, transcriptMode, foldedReplies, expandedTurnIds, expandedGroupIds],
   );
 
-  const botFeed = useMemo(
-    () =>
-      botView
-        ? (botView.projection ?? projectBotChat(botView.botMessages, snapshot))
-        : null,
-    [botView, snapshot],
+  const botWorking = useMemo(
+    () => (botView ? computeBotWorkingState(snapshot, botPureItems) : null),
+    [botView, snapshot, botPureItems],
   );
 
-  const rowCount = botFeed ? botFeed.entries.length : projectedRows.length;
+  const rowCount = projectedRows.length;
 
   const virtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: (i) => {
-      if (botFeed) {
-        const entry = botFeed.entries[i];
-        if (!entry) return 60;
-        if (entry.kind === 'rollover') return 36;
-        if (entry.kind === 'user') return 68;
-        if (entry.kind === 'proactive') {
-          return Math.min(360, Math.max(96, Math.ceil((entry.text.length || 120) / 3.2)));
-        }
-        return Math.min(440, Math.max(72, Math.ceil((entry.text.length || 120) / 3.5)));
-      }
       const row = projectedRows[i];
       if (!row) return 60;
       if (row.kind === 'turn_summary' || row.kind === 'process_group') return 30;
@@ -1610,12 +1533,15 @@ export function Timeline({
       if (it.kind === 'tool_call' || it.kind === 'reasoning') {
         return expandedIds.has(it.id) ? 180 : 28;
       }
-      if (it.kind === 'notice' || it.kind === 'compact' || it.kind === 'fold' || it.kind === 'bot_rollover') return 32;
+      if (it.kind === 'notice' || it.kind === 'compact' || it.kind === 'fold' || it.kind === 'bot_rollover') return 34;
       if (it.kind === 'user_message') return 68;
+      if (it.kind === 'bot_say') {
+        return Math.min(360, Math.max(88, Math.ceil((it.text.length || 120) / 3.2)));
+      }
       return Math.min(440, Math.max(72, Math.ceil((it.text?.length || 120) / 3.5)));
     },
     overscan: 8,
-    getItemKey: (i) => (botFeed ? botFeed.entries[i]?.id ?? i : projectedRows[i]?.key ?? i),
+    getItemKey: (i) => projectedRows[i]?.key ?? i,
   });
 
   const totalSize = virtualizer.getTotalSize();
@@ -1672,35 +1598,25 @@ export function Timeline({
     }
   }, [resetScopeId, activeNodeId]);
 
-  // Preserve reading position after "Show earlier history" prepends older turns (both full & bot_pure).
+  // Preserve reading position after "Show earlier history" prepends older turns (single-track full & bot_pure).
   useEffect(() => {
     const anchorId = anchorItemIdRef.current;
     if (!anchorId) return;
-    if (botFeed) {
-      const idx = botFeed.entries.findIndex((e) => e.id === anchorId);
-      if (idx > 0) {
-        anchorItemIdRef.current = null;
-        stickBottomRef.current = false;
-        virtualizer.scrollToIndex(idx, { align: 'start' });
-      }
-      return;
-    }
     const idx = findProjectedRowIndexForItem(projectedRows, anchorId);
     if (idx > 0) {
       anchorItemIdRef.current = null;
       stickBottomRef.current = false;
       virtualizer.scrollToIndex(idx, { align: 'start' });
     }
-  }, [projectedRows, botFeed, virtualizer]);
+  }, [projectedRows, virtualizer]);
 
   const lastSeq = snapshot?.timeline.seq ?? 0;
-  const botMsgCount = botView?.botMessages.length ?? 0;
   // Keep viewport pinned to the exact bottom as dynamic rows measure (`totalSize`), streaming
   // tokens arrive (`lastSeq`), or a newly opened session finishes hydrating.
   useLayoutEffect(() => {
     if (!stickBottomRef.current || anchorItemIdRef.current || rowCount === 0) return;
     pinScrollToBottom();
-  }, [resetScopeId, activeNodeId, totalSize, rowCount, lastSeq, botMsgCount, isBusy, pinScrollToBottom]);
+  }, [resetScopeId, activeNodeId, totalSize, rowCount, lastSeq, isBusy, pinScrollToBottom]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -1899,9 +1815,11 @@ export function Timeline({
                 }}
                 onClick={() => {
                   stickBottomRef.current = false;
-                  anchorItemIdRef.current = botFeed
-                    ? (botFeed.entries[0]?.id ?? items[0]?.id ?? null)
-                    : (items[0]?.id ?? null);
+                  const firstRow = projectedRows[0];
+                  anchorItemIdRef.current =
+                    firstRow?.kind === 'item'
+                      ? firstRow.item.id
+                      : (items[0]?.id ?? null);
                   onLoadEarlier();
                 }}
                 title="Load earlier turns incrementally"
@@ -1937,137 +1855,110 @@ export function Timeline({
               position: 'relative',
             }}
           >
-            {botFeed && botView
-              ? virtualizer.getVirtualItems().map((vRow) => {
-                  const entry = botFeed.entries[vRow.index];
-                  if (!entry) return null;
-                  return (
-                    <div
-                      key={vRow.key}
-                      data-index={vRow.index}
-                      ref={virtualizer.measureElement}
-                      className="anix-flow-row gap-response"
-                      style={{
-                        position: 'absolute',
-                        top: 0,
-                        left: 0,
-                        width: '100%',
-                        transform: `translateY(${vRow.start}px)`,
-                      }}
-                    >
-                      <BotFeedRow
-                        entry={entry}
-                        isLast={vRow.index === botFeed.entries.length - 1}
-                        goalTitles={botGoalTitles}
+            {snapshot &&
+              virtualizer.getVirtualItems().map((vRow) => {
+                const row = projectedRows[vRow.index];
+                if (!row) return null;
+                const isProcess =
+                  row.kind === 'turn_summary' ||
+                  row.kind === 'process_group' ||
+                  row.item.kind === 'tool_call' ||
+                  row.item.kind === 'reasoning' ||
+                  row.item.kind === 'notice' ||
+                  row.item.kind === 'compact';
+                const gapClass =
+                  row.kind === 'turn_summary' && !row.open
+                    ? 'gap-turn-summary'
+                    : isProcess
+                      ? 'gap-process'
+                      : 'gap-response';
+                const nestedClass =
+                  (row.kind === 'item' || row.kind === 'process_group') && row.nested
+                    ? ' nested'
+                    : '';
+
+                return (
+                  <div
+                    key={vRow.key}
+                    data-index={vRow.index}
+                    ref={virtualizer.measureElement}
+                    className={`anix-flow-row ${gapClass}${nestedClass}`}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${vRow.start}px)`,
+                    }}
+                  >
+                    {row.kind === 'turn_summary' ? (
+                      <TurnSummaryRow row={row} onToggle={toggleTurnExpanded} />
+                    ) : row.kind === 'process_group' ? (
+                      <ProcessGroupRow
+                        row={row}
+                        transcriptMode={transcriptMode}
+                        onToggle={toggleGroupExpanded}
+                      />
+                    ) : (
+                      <TimelineRow
+                        item={row.item}
+                        isLast={vRow.index === projectedRows.length - 1}
+                        compactMetrics={compactMetrics}
                         nodeId={activeNodeId}
-                        sessionId={sessionId || null}
-                        onInspectSession={botView.onInspectSession}
+                        sessionId={sessionId}
+                        botContext={botContext}
+                        expanded={
+                          (row.item.kind === 'reasoning' && expandThinkingByDefault) ||
+                          (row.item.kind === 'tool_call' && expandToolsByDefault)
+                            ? !expandedIds.has(row.item.id)
+                            : expandedIds.has(row.item.id)
+                        }
+                        onToggleExpanded={toggleExpanded}
+                        onHydrateItem={onHydrateItem}
+                        onInspectCompaction={
+                          !botView && snapshot.capabilities.supports_wal_tree
+                            ? onInspectCompaction
+                            : undefined
+                        }
+                        humanTurnIndex={
+                          botView || snapshot.timeline.truncated
+                            ? null
+                            : (humanUserIndexByItemId.get(row.item.id) ?? null)
+                        }
+                        canRewindMessage={Boolean(
+                          !botView &&
+                            onRewindAndEditMessage &&
+                            snapshot.capabilities.supports_wal_tree &&
+                            snapshot.capabilities.supports_rewind &&
+                            !isBusy &&
+                            humanUserIndexByItemId.has(row.item.id),
+                        )}
+                        canForkMessage={Boolean(
+                          !botView &&
+                            onForkFromMessage &&
+                            snapshot.capabilities.supports_fork &&
+                            !isBusy &&
+                            humanUserIndexByItemId.has(row.item.id) &&
+                            (snapshot.capabilities.supports_wal_tree ||
+                              row.item.id === lastHumanUserItemId),
+                        )}
+                        forkingSession={forkingSession}
+                        onRewindMessage={onRewindAndEditMessage}
+                        onForkMessage={onForkFromMessage}
                         onPrefillReply={onPrefillReply}
                       />
-                    </div>
-                  );
-                })
-              : snapshot &&
-                virtualizer.getVirtualItems().map((vRow) => {
-                  const row = projectedRows[vRow.index];
-                  if (!row) return null;
-                  const isProcess =
-                    row.kind === 'turn_summary' ||
-                    row.kind === 'process_group' ||
-                    row.item.kind === 'tool_call' ||
-                    row.item.kind === 'reasoning' ||
-                    row.item.kind === 'notice' ||
-                    row.item.kind === 'compact';
-                  const gapClass =
-                    row.kind === 'turn_summary' && !row.open
-                      ? 'gap-turn-summary'
-                      : isProcess
-                        ? 'gap-process'
-                        : 'gap-response';
-                  const nestedClass =
-                    (row.kind === 'item' || row.kind === 'process_group') && row.nested
-                      ? ' nested'
-                      : '';
-
-                  return (
-                    <div
-                      key={vRow.key}
-                      data-index={vRow.index}
-                      ref={virtualizer.measureElement}
-                      className={`anix-flow-row ${gapClass}${nestedClass}`}
-                      style={{
-                        position: 'absolute',
-                        top: 0,
-                        left: 0,
-                        width: '100%',
-                        transform: `translateY(${vRow.start}px)`,
-                      }}
-                    >
-                      {row.kind === 'turn_summary' ? (
-                        <TurnSummaryRow row={row} onToggle={toggleTurnExpanded} />
-                      ) : row.kind === 'process_group' ? (
-                        <ProcessGroupRow
-                          row={row}
-                          transcriptMode={transcriptMode}
-                          onToggle={toggleGroupExpanded}
-                        />
-                      ) : (
-                        <TimelineRow
-                          item={row.item}
-                          isLast={vRow.index === projectedRows.length - 1}
-                          compactMetrics={compactMetrics}
-                          nodeId={activeNodeId}
-                          sessionId={sessionId}
-                          expanded={
-                            (row.item.kind === 'reasoning' && expandThinkingByDefault) ||
-                            (row.item.kind === 'tool_call' && expandToolsByDefault)
-                              ? !expandedIds.has(row.item.id)
-                              : expandedIds.has(row.item.id)
-                          }
-                          onToggleExpanded={toggleExpanded}
-                          onHydrateItem={onHydrateItem}
-                          onInspectCompaction={
-                            snapshot.capabilities.supports_wal_tree
-                              ? onInspectCompaction
-                              : undefined
-                          }
-                          humanTurnIndex={
-                            snapshot.timeline.truncated
-                              ? null
-                              : (humanUserIndexByItemId.get(row.item.id) ?? null)
-                          }
-                          canRewindMessage={Boolean(
-                            onRewindAndEditMessage &&
-                              snapshot.capabilities.supports_wal_tree &&
-                              snapshot.capabilities.supports_rewind &&
-                              !isBusy &&
-                              humanUserIndexByItemId.has(row.item.id),
-                          )}
-                          canForkMessage={Boolean(
-                            onForkFromMessage &&
-                              snapshot.capabilities.supports_fork &&
-                              !isBusy &&
-                              humanUserIndexByItemId.has(row.item.id) &&
-                              (snapshot.capabilities.supports_wal_tree ||
-                                row.item.id === lastHumanUserItemId),
-                          )}
-                          forkingSession={forkingSession}
-                          onRewindMessage={onRewindAndEditMessage}
-                          onForkMessage={onForkFromMessage}
-                          onPrefillReply={onPrefillReply}
-                        />
-                      )}
-                    </div>
-                  );
-                })}
+                    )}
+                  </div>
+                );
+              })}
           </div>
 
-          {botFeed && botView ? (
-            botFeed.showWorkingIndicator ? (
+          {botView && botWorking ? (
+            botWorking.showWorkingIndicator ? (
               <div className="anix-bot-working-bar" role="status" aria-live="polite">
                 <Loader2 size={14} className="anix-spin anix-bot-working-ico" />
                 <span>
-                  {botFeed.workingInBackground ? t('bots.working_bg') : t('bots.working_direct')}
+                  {botWorking.workingInBackground ? t('bots.working_bg') : t('bots.working_direct')}
                 </span>
                 <button
                   type="button"
