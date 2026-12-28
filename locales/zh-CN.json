@@ -959,6 +959,8 @@
     "rail.recent_short": "最近",
     "ask_async.region_label": "待回复的异步提问",
     "ask_async.badge": "异步提问",
+    "ask_async.prev_card": "上一条待处理卡片",
+    "ask_async.next_card": "下一条待处理卡片",
     "bots.config_drawer_btn": "配置",
     "bots.drawer_profile": "人设",
     "bots.advanced_a2a": "高级 · A2A 与可见性",

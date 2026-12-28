@@ -488,6 +488,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/status", get(api_session_status))
         .route("/api/sessions/{id}/wait", post(api_session_wait))
         .route("/api/sessions/{id}/approve", post(api_session_approve))
+        .route(
+            "/api/sessions/{id}/elicitation",
+            post(api_session_elicitation),
+        )
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
         .route(
             "/api/sessions/{id}/auto-resume",

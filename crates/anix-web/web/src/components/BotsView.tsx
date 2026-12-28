@@ -72,6 +72,11 @@ import {
 import type { ClusterSessionEntry } from '../hooks/useClusterSessions';
 import { isBotPureTimelineItem } from '../lib/botChatProjection';
 import {
+  filterOptimisticallyResolved,
+  isIdempotentResolvedError,
+  restoreRolledBackItem,
+} from '../lib/approvalTransport';
+import {
   botOrdersEqual,
   buildGlobalBotOrderKeys,
   canonicalBotOrderKey,
@@ -162,6 +167,12 @@ interface BotsViewProps {
     hostNodeId: string | null,
     messageId?: string | null,
   ) => Promise<void>;
+  /** Optimistically adjust a bot's pending_requests count badge on 0ms request dismissal / rollback. */
+  onAdjustBotPendingRequests?: (
+    botId: string,
+    hostNodeId: string | null,
+    delta: number,
+  ) => void;
   /** Pinned nav IDs in the PrimaryRail so any bot (local or remote) can be pinned/unpinned directly. */
   pinnedNavIds: ReadonlySet<string>;
   onTogglePinBot: (botId: string, hostNodeId?: string | null) => void;
@@ -196,7 +207,7 @@ interface BotsViewProps {
     q: AsyncQuestionDto,
     decision: 'answer' | 'cancel',
     answer?: string,
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   /** Send a first message to a bot that doesn't yet have a session_id. */
   onSendFirstBotMessage: (
     hostNodeId: string | null,
@@ -258,6 +269,7 @@ export function BotsView({
   onCloseChildThread,
   onRefreshBots,
   onMarkBotRead,
+  onAdjustBotPendingRequests,
   pinnedNavIds,
   onTogglePinBot,
   onBindBotSession,
@@ -286,6 +298,7 @@ export function BotsView({
   const [detailFailedKey, setDetailFailedKey] = useState<string | null>(null);
   const [localDetailRetryTick, setLocalDetailRetryTick] = useState<number>(0);
   const detailReqSeqRef = useRef(0);
+  const inFlightBotReqIdsRef = useRef<Map<string, Set<string>>>(new Map());
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [mobileRosterOpen, setMobileRosterOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('profile');
@@ -492,8 +505,18 @@ export function BotsView({
       for (let attempt = 0; attempt <= BOT_DETAIL_RETRY_DELAYS_MS.length; attempt += 1) {
         if (reqSeq !== detailReqSeqRef.current) return;
         try {
-          const d = await fetchBotDetail(botId, targetNode);
+          const fetched = await fetchBotDetail(botId, targetNode);
           if (reqSeq !== detailReqSeqRef.current) return;
+          const rawRequests = fetched.requests ?? [];
+          const filteredRequests = filterOptimisticallyResolved(
+            rawRequests,
+            inFlightBotReqIdsRef.current.get(selectionKey),
+            (r) => r.id,
+          );
+          const d =
+            filteredRequests === rawRequests
+              ? fetched
+              : { ...fetched, requests: filteredRequests };
           setCachedBotDetail(targetNode, botId, d);
           setRawDetail(d);
           setRawDetailKey(selectionKey);
@@ -1145,23 +1168,95 @@ export function BotsView({
     req: BotRequestDto,
     decision: 'answer' | 'approve' | 'reject' | 'cancel',
     overrideAnswer?: string,
-  ) => {
-    if (!detail) return;
+  ): Promise<boolean> => {
+    if (!detail) return false;
+    const baseDetail = detail;
+    const botId = baseDetail.bot.id;
+    const targetNode = effectiveNodeId;
+    const selectionKey = botEntryKey(targetNode, botId);
+    const baseRequests = baseDetail.requests ?? [];
+    const originalIndex = Math.max(
+      0,
+      baseRequests.findIndex((r) => r.id === req.id),
+    );
+
+    let inFlightSet = inFlightBotReqIdsRef.current.get(selectionKey);
+    if (!inFlightSet) {
+      inFlightSet = new Set();
+      inFlightBotReqIdsRef.current.set(selectionKey, inFlightSet);
+    }
+    inFlightSet.add(req.id);
+
+    // 0ms optimistic removal from live detail, LRU cache, and sidebar pending badge.
+    const nextRequests = baseRequests.filter((r) => r.id !== req.id);
+    setRawDetail((prev) => {
+      if (prev && rawDetailKeyRef.current === selectionKey) {
+        return { ...prev, requests: (prev.requests ?? []).filter((r) => r.id !== req.id) };
+      }
+      return { ...baseDetail, requests: nextRequests };
+    });
+    setRawDetailKey(selectionKey);
+    rawDetailKeyRef.current = selectionKey;
+    updateCachedBotDetail(targetNode, botId, (prev) => ({
+      ...prev,
+      requests: (prev.requests ?? []).filter((r) => r.id !== req.id),
+    }));
+    onAdjustBotPendingRequests?.(botId, targetNode, -1);
+
+    const clearInFlight = () => {
+      const set = inFlightBotReqIdsRef.current.get(selectionKey);
+      if (!set) return;
+      set.delete(req.id);
+      if (set.size === 0) inFlightBotReqIdsRef.current.delete(selectionKey);
+    };
+
     try {
       await respondBotRequest(
-        detail.bot.id,
+        botId,
         req.id,
         {
           decision,
           answer: overrideAnswer,
           resolved_by: 'human:webui',
         },
-        effectiveNodeId,
+        targetNode,
       );
+      clearInFlight();
       onToast(t('bots.toast_request_resolved'), 'success');
-      await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+      void Promise.all([refreshList(targetNode), refreshDetail(botId, targetNode)]);
+      return true;
     } catch (err) {
+      clearInFlight();
+      if (isIdempotentResolvedError(err)) {
+        onToast(t('bots.toast_request_resolved'), 'success');
+        void Promise.all([refreshList(targetNode), refreshDetail(botId, targetNode)]);
+        return true;
+      }
+      // Genuine failure -> lossless rollback of request card + pending badge.
+      setRawDetail((prev) => {
+        if (!prev || rawDetailKeyRef.current !== selectionKey) return prev;
+        const curRequests = prev.requests ?? [];
+        const restored = restoreRolledBackItem(
+          curRequests,
+          req,
+          originalIndex,
+          (r) => r.id,
+        );
+        return restored === curRequests ? prev : { ...prev, requests: restored };
+      });
+      updateCachedBotDetail(targetNode, botId, (prev) => {
+        const curRequests = prev.requests ?? [];
+        const restored = restoreRolledBackItem(
+          curRequests,
+          req,
+          originalIndex,
+          (r) => r.id,
+        );
+        return restored === curRequests ? prev : { ...prev, requests: restored };
+      });
+      onAdjustBotPendingRequests?.(botId, targetNode, +1);
       onToast(err instanceof Error ? err.message : String(err), 'error');
+      return false;
     }
   };
 
@@ -2247,13 +2342,15 @@ export function BotsView({
                     onQuoteText={onQuoteText}
                     onPrefillReply={onPrefillReply}
                   />
-                  {liveOverlaysSlot}
-                  <AsyncQuestionsBanner
-                    questions={sessionQuestions}
-                    botRequests={pendingBotRequests}
-                    onRespondQuestion={onRespondSessionQuestion}
-                    onRespondBotRequest={handleRespondBotReq}
-                  />
+                  <div className="anix-overlays-stack">
+                    {liveOverlaysSlot}
+                    <AsyncQuestionsBanner
+                      questions={sessionQuestions}
+                      botRequests={pendingBotRequests}
+                      onRespondQuestion={onRespondSessionQuestion}
+                      onRespondBotRequest={handleRespondBotReq}
+                    />
+                  </div>
                   {composerMode !== 'cold_starter' ? (
                     liveComposerSlot
                   ) : (
@@ -2298,13 +2395,15 @@ export function BotsView({
                       {t('composer.connecting_session')}
                     </span>
                   </div>
-                  {liveOverlaysSlot}
-                  <AsyncQuestionsBanner
-                    questions={sessionQuestions}
-                    botRequests={pendingBotRequests}
-                    onRespondQuestion={onRespondSessionQuestion}
-                    onRespondBotRequest={handleRespondBotReq}
-                  />
+                  <div className="anix-overlays-stack">
+                    {liveOverlaysSlot}
+                    <AsyncQuestionsBanner
+                      questions={sessionQuestions}
+                      botRequests={pendingBotRequests}
+                      onRespondQuestion={onRespondSessionQuestion}
+                      onRespondBotRequest={handleRespondBotReq}
+                    />
+                  </div>
                   {liveComposerSlot}
                 </>
               ) : (
@@ -2346,13 +2445,15 @@ export function BotsView({
                       ))}
                     </div>
 
-                    {liveOverlaysSlot}
-                    <AsyncQuestionsBanner
-                      questions={sessionQuestions}
-                      botRequests={pendingBotRequests}
-                      onRespondQuestion={onRespondSessionQuestion}
-                      onRespondBotRequest={handleRespondBotReq}
-                    />
+                    <div className="anix-overlays-stack">
+                      {liveOverlaysSlot}
+                      <AsyncQuestionsBanner
+                        questions={sessionQuestions}
+                        botRequests={pendingBotRequests}
+                        onRespondQuestion={onRespondSessionQuestion}
+                        onRespondBotRequest={handleRespondBotReq}
+                      />
+                    </div>
 
                     {composerMode !== 'cold_starter' ? (
                       <div className="anix-bots-welcome-composer">{liveComposerSlot}</div>

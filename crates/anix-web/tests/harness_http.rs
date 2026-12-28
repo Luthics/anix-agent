@@ -318,6 +318,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/sessions/{id}/status", Method::GET, true),
     ("/api/sessions/{id}/wait", Method::POST, false),
     ("/api/sessions/{id}/approve", Method::POST, false),
+    ("/api/sessions/{id}/elicitation", Method::POST, false),
     ("/api/sessions/{id}/cancel", Method::POST, true),
     ("/api/sessions/{id}/auto-resume", Method::PUT, false),
     ("/api/sessions/{id}/tasks", Method::GET, true),
@@ -3430,7 +3431,7 @@ async fn bots_and_unified_triggers_http_lifecycle() {
         .await
         .unwrap();
     assert_eq!(create_resp.status(), StatusCode::CREATED);
-    let created: Value =
+    let created: serde_json::Value =
         serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     assert_eq!(created["bot"]["id"], "ops-watch");
@@ -3716,7 +3717,7 @@ async fn bots_and_unified_triggers_http_lifecycle() {
         .await
         .unwrap();
     assert_eq!(prop_resp.status(), StatusCode::CREATED);
-    let prop_json: Value =
+    let prop_json: serde_json::Value =
         serde_json::from_slice(&prop_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let prop_id = prop_json["request_id"].as_str().unwrap().to_owned();
 
@@ -3753,7 +3754,8 @@ async fn bots_and_unified_triggers_http_lifecycle() {
         .unwrap();
     assert_eq!(agent_self.status(), StatusCode::FORBIDDEN);
 
-    // Human approves -> executes `echo propose-ok`, returns exit_code=0, wakes bot.
+    // Human approves -> returns 200 OK IMMEDIATELY with status="executing" (non-blocking),
+    // while `echo propose-ok` runs in the background, saves final resolution, and enqueues RequestReply.
     let approve_resp = app
         .clone()
         .oneshot(
@@ -3770,17 +3772,10 @@ async fn bots_and_unified_triggers_http_lifecycle() {
     let approve_json: Value =
         serde_json::from_slice(&approve_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(approve_json["request"]["status"], "resolved");
-    assert_eq!(approve_json["request"]["resolution"]["exit_code"], 0);
-    assert!(
-        approve_json["request"]["resolution"]["output"]
-            .as_str()
-            .unwrap_or("")
-            .contains("propose-ok")
-    );
-    assert_eq!(approve_json["woken"], true);
+    assert_eq!(approve_json["request"]["status"], "executing");
+    assert_eq!(approve_json["async_exec"], true);
 
-    // Duplicate click returns 409 Conflict (CAS idempotency).
+    // Duplicate click returns 409 Conflict immediately (CAS idempotency while executing/resolved).
     let dup_approve = app
         .clone()
         .oneshot(
@@ -3794,6 +3789,47 @@ async fn bots_and_unified_triggers_http_lifecycle() {
         .await
         .unwrap();
     assert_eq!(dup_approve.status(), StatusCode::CONFLICT);
+
+    // Background execution completes, persists exit_code=0 + output, and enqueues RequestReply envelope.
+    let mut final_req: Option<Value> = None;
+    for _ in 0..40 {
+        let reqs_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/bots/ops-watch/requests")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reqs_json: Value =
+            serde_json::from_slice(&reqs_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        if let Some(found) = reqs_json["requests"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["id"] == prop_id))
+            && found["status"] == "resolved"
+        {
+            final_req = Some(found.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let resolved_prop = final_req.expect("async propose command must complete and persist resolved status");
+    assert_eq!(resolved_prop["resolution"]["exit_code"], 0);
+    assert!(
+        resolved_prop["resolution"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("propose-ok")
+    );
+    let bot_store_check = workbench_core::bots::BotStore::open(bots_dir.clone());
+    assert!(
+        bot_store_check.pending_inbox_count("ops-watch") >= 1,
+        "async propose completion must enqueue RequestReply wakeup envelope"
+    );
 
     // 7. Delete Bot cleans up attached triggers automatically.
     let del_resp = app
@@ -4074,6 +4110,10 @@ strict = true
         (
             format!("/api/sessions/{bot_sid}/approve"),
             r#"{"approval_id":"apr-1","action":"allow_once"}"#,
+        ),
+        (
+            format!("/api/sessions/{bot_sid}/elicitation"),
+            r#"{"elicitation_id":"elc-1","action":"cancel"}"#,
         ),
         (
             format!("/api/sessions/{bot_sid}/questions/{qid}/respond"),
@@ -5483,4 +5523,197 @@ async fn sessions_api_hot_trims_old_human_tail_while_include_archived_and_direct
             .any(|v| v["id"] == "s-old-14" && v["is_open"] == true),
         "opening an archived session must promote it to the hot list"
     );
+}
+
+#[tokio::test]
+async fn session_approve_and_elicitation_http_fallback_are_idempotent_and_propose_is_non_blocking() {
+    let harness = IsolatedHarness::new();
+    let app = build_router(harness.state(false, true));
+
+    // Create a live open session
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "cwd": harness.root.join("project") }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    // 1. Idempotent POST /api/sessions/{id}/approve when WS already resolved `apr-missing`:
+    //    returns 200 OK with `ok: true, already_resolved: true` (never causes false rollback).
+    let apr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/approve"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "approval_id": "apr-already-done",
+                        "action": "allow_once"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apr_resp.status(), StatusCode::OK);
+    let apr_json: serde_json::Value =
+        serde_json::from_slice(&apr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(apr_json["ok"], true);
+    assert_eq!(apr_json["already_resolved"], true);
+
+    // 2. POST /api/sessions/{id}/elicitation validates empty ID (400) & invalid action (400),
+    //    and handles idempotent already-resolved elicitation cleanly (200 OK + already_resolved=true).
+    let bad_elc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/elicitation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"elicitation_id":"","action":"cancel"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_elc.status(), StatusCode::BAD_REQUEST);
+
+    let ok_elc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/elicitation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "elicitation_id": "elc-already-done",
+                        "decision": { "action": "accept", "content": { "env": "prod" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_elc.status(), StatusCode::OK);
+    let elc_json: serde_json::Value =
+        serde_json::from_slice(&ok_elc.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(elc_json["ok"], true);
+    assert_eq!(elc_json["resolved_elicitation_id"], "elc-already-done");
+    assert_eq!(elc_json["already_resolved"], true);
+
+    // 3. Slow Bot `propose` command (`sleep 1.2 && echo slow-done`) returns HTTP 200 in < 500ms!
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    let bots_dir = harness.root.join("bots-async-propose");
+    fs::create_dir_all(&bots_dir).unwrap();
+    unsafe { std::env::set_var("ANIX_BOTS_DIR", &bots_dir) };
+
+    let create_bot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "async-prop-bot",
+                        "name": "Async Propose Bot",
+                        "binding": { "cwd": harness.root.join("project"), "policy": "auto" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_bot.status(), StatusCode::CREATED);
+
+    let prop_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/async-prop-bot/requests")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "propose",
+                        "title": "Slow background task",
+                        "prompt": "Run slow shell command",
+                        "cmd": "sleep 1.2 && echo slow-propose-ok"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop_json: serde_json::Value =
+        serde_json::from_slice(&prop_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let prop_id = prop_json["request"]["id"].as_str().unwrap().to_owned();
+
+    let t0 = std::time::Instant::now();
+    let respond_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/bots/async-prop-bot/requests/{prop_id}/respond"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"decision":"approve"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(respond_resp.status(), StatusCode::OK);
+    assert!(
+        elapsed < std::time::Duration::from_millis(600),
+        "propose respond must return non-blocking (<600ms), took {elapsed:?}"
+    );
+    let rj: serde_json::Value =
+        serde_json::from_slice(&respond_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(rj["request"]["status"], "executing");
+    assert_eq!(rj["async_exec"], true);
+
+    // Wait for background task to finish and verify persisted resolution + inbox wakeup
+    let mut done = false;
+    for _ in 0..50 {
+        let store = workbench_core::bots::BotStore::open(bots_dir.clone());
+        let list = store.list_requests("async-prop-bot", false);
+        if let Some(r) = list.into_iter().find(|r| r.id == prop_id)
+            && r.status == workbench_core::bots::BotRequestStatus::Resolved
+        {
+            let res = r.resolution.expect("resolution saved");
+            assert_eq!(res.exit_code, Some(0));
+            assert!(res.output.unwrap_or_default().contains("slow-propose-ok"));
+            assert!(store.pending_inbox_count("async-prop-bot") >= 1);
+            done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    assert!(done, "background propose command did not settle within 4s");
+
+    unsafe { restore_env("ANIX_BOTS_DIR", prev_bots) };
 }

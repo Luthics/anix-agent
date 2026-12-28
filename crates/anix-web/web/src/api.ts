@@ -493,6 +493,50 @@ export function sendSessionPrompt(
   );
 }
 
+export function approveSession(
+  sessionId: string,
+  payload: {
+    approval_id: string;
+    action: string;
+    reason?: string;
+    cmd?: string;
+  },
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean; resolved_approval_id?: string; already_resolved?: boolean }> {
+  return requestJson<{ ok: boolean; resolved_approval_id?: string; already_resolved?: boolean }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/approve`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs: 12_000,
+    },
+  );
+}
+
+export function resolveSessionElicitation(
+  sessionId: string,
+  payload: {
+    elicitation_id: string;
+    decision: import('./types').ElicitationDecision;
+  },
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean; resolved_elicitation_id?: string; already_resolved?: boolean }> {
+  return requestJson<{
+    ok: boolean;
+    resolved_elicitation_id?: string;
+    already_resolved?: boolean;
+  }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/elicitation`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs: 12_000,
+    },
+  );
+}
+
 export function steerSessionQueued(
   sessionId: string,
   workerId?: string | null,

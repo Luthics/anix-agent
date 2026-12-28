@@ -1005,6 +1005,8 @@ export const EN_MESSAGES = {
   'rail.recent_short': 'Recent',
   'ask_async.region_label': 'Pending async user questions',
   'ask_async.badge': 'Async Ask',
+  'ask_async.prev_card': 'Previous pending request',
+  'ask_async.next_card': 'Next pending request',
   'bots.config_drawer_btn': 'Configure',
   'bots.drawer_profile': 'Profile',
   'bots.advanced_a2a': 'Advanced · A2A & Visibility',

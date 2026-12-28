@@ -2858,29 +2858,6 @@ pub(super) async fn api_respond_bot_request(
         }
     };
 
-    let mut exit_code = None;
-    let mut output = None;
-    if should_exec
-        && let Some(ref act) = claimed.action
-    {
-        let cmd_str = act.cmd.clone();
-        let cwd_opt = act.cwd.clone().or_else(|| bot.binding.cwd.clone());
-        match tokio::task::spawn_blocking(move || {
-            run_proposed_command_sync(&cmd_str, cwd_opt.as_deref())
-        })
-        .await
-        {
-            Ok((code, out)) => {
-                exit_code = Some(code);
-                output = Some(out);
-            }
-            Err(err) => {
-                exit_code = Some(-1);
-                output = Some(format!("command runner panicked: {err}"));
-            }
-        }
-    }
-
     let resolved_by = authoritative_resolved_by(&principal, body.resolved_by.as_deref());
     let answer = body
         .answer
@@ -2889,21 +2866,104 @@ pub(super) async fn api_respond_bot_request(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    if let Some(ref hs) = state.hive {
+        let _ = hs.mesh_shared.notifications().ack_by_request_id(&claimed.id);
+    }
+
+    // Non-blocking async execution for approved `propose` commands:
+    // After atomic CAS claim (`status = executing`) and notification ack, execute the shell
+    // command in the background so the HTTP response returns 200 OK immediately (~1ms) instead
+    // of blocking the user's approval tap for the entire duration of the command.
+    if should_exec
+        && let Some(ref act) = claimed.action
+    {
+        let cmd_str = act.cmd.clone();
+        let cwd_opt = act.cwd.clone().or_else(|| bot.binding.cwd.clone());
+        let bg_state = state.clone();
+        let bg_store = store.clone();
+        let bg_bot_id = bot.id.clone();
+        let mut bg_req = claimed.clone();
+        let bg_decision = norm_decision.to_owned();
+        let bg_answer = answer.clone();
+        let bg_resolved_by = resolved_by.clone();
+
+        notify_bots_activity(&state);
+
+        tokio::spawn(async move {
+            let (code, out) = match tokio::task::spawn_blocking(move || {
+                run_proposed_command_sync(&cmd_str, cwd_opt.as_deref())
+            })
+            .await
+            {
+                Ok((c, o)) => (c, o),
+                Err(err) => (-1, format!("command runner panicked: {err}")),
+            };
+
+            bg_req.status = final_status;
+            bg_req.resolution = Some(BotRequestResolution {
+                decision: bg_decision.clone(),
+                answer: bg_answer.clone(),
+                resolved_by: bg_resolved_by.clone(),
+                resolved_at_unix: now_unix_secs(),
+                exit_code: Some(code),
+                output: Some(out.clone()),
+            });
+            let _ = bg_store.save_request(&bg_req);
+
+            let mut summary = format!(
+                "Human resolved request `{}` ({}): decision = `{bg_decision}`.",
+                bg_req.id, bg_req.title
+            );
+            if let Some(ref ans) = bg_answer {
+                summary.push_str(&format!("\nAnswer: {ans}"));
+            }
+            summary.push_str(&format!("\nExecuted command exit_code={code}."));
+
+            let mut env = BotEnvelope::new(
+                bg_bot_id,
+                BotEventKind::RequestReply,
+                BotEventTrust::Owner,
+                bg_resolved_by,
+                summary,
+            );
+            env.in_reply_to = Some(bg_req.id.clone());
+            env.dedup_key = Some(format!("req-reply:{}", bg_req.id));
+            env.payload = Some(serde_json::json!({
+                "request_id": bg_req.id,
+                "kind": bg_req.kind.as_str(),
+                "title": bg_req.title,
+                "decision": bg_decision,
+                "answer": bg_answer,
+                "exit_code": Some(code),
+                "output": Some(out),
+            }));
+            if bg_store.enqueue_event(&env).unwrap_or(false) {
+                bot_supervisor_notify().notify_one();
+            }
+            notify_bots_activity(&bg_state);
+        });
+
+        return Json(serde_json::json!({
+            "ok": true,
+            "bot_id": bot.id,
+            "request": claimed,
+            "async_exec": true,
+            "woken": false,
+        }))
+        .into_response();
+    }
+
     claimed.status = final_status;
     claimed.resolution = Some(BotRequestResolution {
         decision: norm_decision.to_owned(),
         answer: answer.clone(),
         resolved_by: resolved_by.clone(),
         resolved_at_unix: now_unix_secs(),
-        exit_code,
-        output: output.clone(),
+        exit_code: None,
+        output: None,
     });
     if let Err(err) = store.save_request(&claimed) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
-    }
-
-    if let Some(ref hs) = state.hive {
-        let _ = hs.mesh_shared.notifications().ack_by_request_id(&claimed.id);
     }
 
     // Deliver the human's decision back to the bot's Maildir inbox to cold-wake or steer it.
@@ -2913,9 +2973,6 @@ pub(super) async fn api_respond_bot_request(
     );
     if let Some(ref ans) = answer {
         summary.push_str(&format!("\nAnswer: {ans}"));
-    }
-    if let Some(code) = exit_code {
-        summary.push_str(&format!("\nExecuted command exit_code={code}."));
     }
     let mut env = BotEnvelope::new(
         bot.id.clone(),
@@ -2932,8 +2989,8 @@ pub(super) async fn api_respond_bot_request(
         "title": claimed.title,
         "decision": norm_decision,
         "answer": answer,
-        "exit_code": exit_code,
-        "output": output,
+        "exit_code": Option::<i32>::None,
+        "output": Option::<String>::None,
     }));
     let woken = store.enqueue_event(&env).unwrap_or(false);
     if woken {

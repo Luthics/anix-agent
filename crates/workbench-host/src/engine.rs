@@ -5058,6 +5058,7 @@ impl WorkbenchEngine {
                 decision,
             } => {
                 let mut to_emit = Vec::new();
+                let mut pending_config_persist: Option<(PathBuf, String)> = None;
                 {
                     let mut guard = self.lock_inner();
                     let resolved = {
@@ -5082,13 +5083,23 @@ impl WorkbenchEngine {
                     if res.persist_always_allow
                         && let Some(ref bin) = res.added_always_allow_bin
                     {
-                        let bin_save = bin.clone();
-                        let cfg_path = guard.host.agent_config_path.clone();
-                        let _ = guard.host.agent_config.update_and_save(&cfg_path, |cfg| {
-                            if !cfg.always_allowed_commands.iter().any(|x| x == &bin_save) {
-                                cfg.always_allowed_commands.push(bin_save.clone());
-                            }
-                        });
+                        // Update in-memory config immediately; defer disk I/O until AFTER releasing
+                        // `lock_inner()` and broadcasting `ApprovalResolved` so approval UX is 0-block.
+                        if !guard
+                            .host
+                            .agent_config
+                            .always_allowed_commands
+                            .iter()
+                            .any(|x| x == bin)
+                        {
+                            guard
+                                .host
+                                .agent_config
+                                .always_allowed_commands
+                                .push(bin.clone());
+                        }
+                        pending_config_persist =
+                            Some((guard.host.agent_config_path.clone(), bin.clone()));
                         // Propagate the new global persistent grant to all other open sessions.
                         let other_ids: Vec<String> = guard
                             .host
@@ -5178,6 +5189,16 @@ impl WorkbenchEngine {
                 }
                 for ev in to_emit {
                     self.emit(ev);
+                }
+                if let Some((cfg_path, bin_save)) = pending_config_persist {
+                    let mut disk_cfg =
+                        workbench_core::config::AgentConfig::load_or_init_at(&cfg_path)
+                            .unwrap_or_default();
+                    let _ = disk_cfg.update_and_save(&cfg_path, |cfg| {
+                        if !cfg.always_allowed_commands.iter().any(|x| x == &bin_save) {
+                            cfg.always_allowed_commands.push(bin_save.clone());
+                        }
+                    });
                 }
                 Ok(None)
             }

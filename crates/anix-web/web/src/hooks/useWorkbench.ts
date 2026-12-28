@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
+  approveSession,
   buildWsUrl,
   createSession as apiCreateSession,
   deleteSession as apiDeleteSession,
@@ -12,10 +13,20 @@ import {
   markSessionRead,
   markSessionUnread,
   cancelSessionQueued,
+  resolveSessionElicitation,
   sendSessionPrompt,
   steerSessionQueued,
   setActiveApiNode,
 } from '../api';
+import {
+  deliverInteractionWithHotWsFallback,
+  filterOptimisticallyResolved,
+  formatApprovalDecisionForHttp,
+  formatElicitationDecisionForHttp,
+  isIdempotentResolvedError,
+  PendingInteractionAckTracker,
+  restoreRolledBackItem,
+} from '../lib/approvalTransport';
 import {
   clearSessionDraftInCache,
   createClientMessageId,
@@ -40,8 +51,12 @@ import {
   PendingWsSendTracker,
 } from '../lib/promptTransport';
 import type {
+  ApprovalDecision,
+  ApprovalSummary,
   ClientCommand,
   CreateSessionRequest,
+  ElicitationDecision,
+  ElicitationSummary,
   HostInfo,
   ServerEvent,
   SessionListItem,
@@ -505,9 +520,43 @@ export function useWorkbench(
   const wsNodeRef = useRef<string | null | undefined>(undefined);
   const lastWsFrameAtRef = useRef<number>(0);
   const wsSendTrackerRef = useRef<PendingWsSendTracker>(new PendingWsSendTracker());
+  const interactionAckTrackerRef = useRef<PendingInteractionAckTracker>(
+    new PendingInteractionAckTracker(),
+  );
+  const optimisticResolvedApprovalsRef = useRef<Map<string, Set<string>>>(new Map());
+  const optimisticResolvedElicitationsRef = useRef<Map<string, Set<string>>>(new Map());
   const inFlightSendsRef = useRef<number>(0);
   const sendChainsRef = useRef<Map<string, Promise<unknown>>>(new Map());
   const forceReconnectRef = useRef<(() => void) | null>(null);
+
+  const interactionSessionKey = (nodeId: string | null, sessionId: string) =>
+    `${nodeId ?? '__local__'}:${sessionId}`;
+
+  const applyOptimisticInteractionFilter = useCallback(
+    (nodeId: string | null, snap: SessionSnapshot): SessionSnapshot => {
+      const sKey = interactionSessionKey(nodeId, snap.session_id);
+      const nextApprovals = filterOptimisticallyResolved(
+        snap.pending_approvals,
+        optimisticResolvedApprovalsRef.current.get(sKey),
+        (a) => a.approval_id,
+      );
+      const rawElicitations = snap.pending_elicitations ?? [];
+      const nextElicitations = filterOptimisticallyResolved(
+        rawElicitations,
+        optimisticResolvedElicitationsRef.current.get(sKey),
+        (e) => e.elicitation_id,
+      );
+      if (nextApprovals === snap.pending_approvals && nextElicitations === rawElicitations) {
+        return snap;
+      }
+      return {
+        ...snap,
+        pending_approvals: nextApprovals,
+        pending_elicitations: nextElicitations,
+      };
+    },
+    [],
+  );
 
   const putSnapshotCache = useCallback(
     (
@@ -988,10 +1037,11 @@ export function useWorkbench(
       const targetNode = activeNodeIdRef.current;
       const cached = getSnapshotCache(targetNode, sessionId, targetView);
       if (cached) {
+        const filteredSnap = applyOptimisticInteractionFilter(targetNode, cached.snapshot);
         snapshotSessionIdRef.current = sessionId;
         snapshotViewRef.current = targetView;
         hasSnapshotRef.current = true;
-        setSnapshot(cached.snapshot);
+        setSnapshot(filteredSnap);
         setSnapshotNodeId(targetNode);
         setSwitchingSessionId(null);
       } else {
@@ -1007,7 +1057,374 @@ export function useWorkbench(
         forceReconnectRef.current?.();
       }
     },
-    [snapshot?.session_id, switchingSessionId, getSnapshotCache, armRevalidateWatchdog],
+    [
+      snapshot?.session_id,
+      switchingSessionId,
+      getSnapshotCache,
+      armRevalidateWatchdog,
+      applyOptimisticInteractionFilter,
+    ],
+  );
+
+  const resolveApproval = useCallback(
+    async (
+      sessionId: string,
+      approvalId: string,
+      decision: ApprovalDecision,
+    ): Promise<boolean> => {
+      const targetNode = activeNodeIdRef.current;
+      const sKey = interactionSessionKey(targetNode, sessionId);
+
+      // Capture removed item + exact index for lossless rollback if server genuinely fails.
+      let removedItem: ApprovalSummary | null = null;
+      let originalIndex = 0;
+      const curSnap = snapshotRef.current;
+      if (curSnap && curSnap.session_id === sessionId) {
+        const idx = curSnap.pending_approvals.findIndex((a) => a.approval_id === approvalId);
+        if (idx >= 0) {
+          removedItem = curSnap.pending_approvals[idx];
+          originalIndex = idx;
+        }
+      }
+      if (!removedItem) {
+        for (const view of ['full', 'bot_pure'] as const) {
+          const cached = getSnapshotCache(targetNode, sessionId, view);
+          if (!cached) continue;
+          const idx = cached.snapshot.pending_approvals.findIndex(
+            (a) => a.approval_id === approvalId,
+          );
+          if (idx >= 0) {
+            removedItem = cached.snapshot.pending_approvals[idx];
+            originalIndex = idx;
+            break;
+          }
+        }
+      }
+
+      // Mark in-flight so concurrent snapshots / events cannot flash the dismissed card back.
+      let inFlightSet = optimisticResolvedApprovalsRef.current.get(sKey);
+      if (!inFlightSet) {
+        inFlightSet = new Set();
+        optimisticResolvedApprovalsRef.current.set(sKey, inFlightSet);
+      }
+      inFlightSet.add(approvalId);
+
+      // 0ms optimistic removal from live snapshot + all view caches.
+      setSnapshot((prev) => {
+        if (!prev || prev.session_id !== sessionId) return prev;
+        if (!prev.pending_approvals.some((a) => a.approval_id === approvalId)) return prev;
+        return {
+          ...prev,
+          pending_approvals: prev.pending_approvals.filter((a) => a.approval_id !== approvalId),
+        };
+      });
+      for (const view of ['full', 'bot_pure'] as const) {
+        const cached = getSnapshotCache(targetNode, sessionId, view);
+        if (cached?.snapshot.pending_approvals.some((a) => a.approval_id === approvalId)) {
+          putSnapshotCache(
+            targetNode,
+            {
+              ...cached.snapshot,
+              pending_approvals: cached.snapshot.pending_approvals.filter(
+                (a) => a.approval_id !== approvalId,
+              ),
+            },
+            cached.lastSeq,
+            view,
+          );
+        }
+      }
+
+      const clearInFlight = () => {
+        const set = optimisticResolvedApprovalsRef.current.get(sKey);
+        if (!set) return;
+        set.delete(approvalId);
+        if (set.size === 0) optimisticResolvedApprovalsRef.current.delete(sKey);
+      };
+
+      const isTransientErr = (err: unknown) =>
+        err instanceof ApiError &&
+        (err.status === 0 ||
+          err.status === 408 ||
+          err.status === 502 ||
+          err.status === 503 ||
+          err.status === 504);
+
+      try {
+        const ws = wsRef.current;
+        const canUseHotWs = Boolean(
+          ws &&
+            ws.readyState === WebSocket.OPEN &&
+            wsNodeRef.current === targetNode &&
+            activeSessionIdRef.current === sessionId,
+        );
+        const result = await deliverInteractionWithHotWsFallback({
+          kind: 'approval',
+          sessionId,
+          itemId: approvalId,
+          wsPayloadJson: JSON.stringify({
+            type: 'resolve_approval',
+            session_id: sessionId,
+            approval_id: approvalId,
+            decision,
+          }),
+          canUseHotWs,
+          sendWsJson: (json) => {
+            const liveWs = wsRef.current;
+            if (!liveWs || liveWs.readyState !== WebSocket.OPEN) {
+              throw new Error('WebSocket closed');
+            }
+            liveWs.send(json);
+          },
+          tracker: interactionAckTrackerRef.current,
+          forceReconnectWs: () => forceReconnectRef.current?.(),
+          sendHttp: () =>
+            approveSession(
+              sessionId,
+              formatApprovalDecisionForHttp(approvalId, decision),
+              targetNode,
+            ),
+          isTransientHttpErr: isTransientErr,
+          isAuthErr: (err) =>
+            err instanceof ApiError && err.status === 401 && targetNode === null,
+        });
+
+        clearInFlight();
+
+        if (result.ok) {
+          return true;
+        }
+
+        // Lossless rollback on genuine failure (403 / 500 / unreachable network).
+        if (removedItem) {
+          const itemToRestore = removedItem;
+          if (activeNodeIdRef.current === targetNode) {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== sessionId) return prev;
+              const nextApprovals = restoreRolledBackItem(
+                prev.pending_approvals,
+                itemToRestore,
+                originalIndex,
+                (a) => a.approval_id,
+              );
+              if (nextApprovals === prev.pending_approvals) return prev;
+              return { ...prev, pending_approvals: nextApprovals };
+            });
+          }
+          for (const view of ['full', 'bot_pure'] as const) {
+            const cached = getSnapshotCache(targetNode, sessionId, view);
+            if (!cached) continue;
+            const nextApprovals = restoreRolledBackItem(
+              cached.snapshot.pending_approvals,
+              itemToRestore,
+              originalIndex,
+              (a) => a.approval_id,
+            );
+            if (nextApprovals !== cached.snapshot.pending_approvals) {
+              putSnapshotCache(
+                targetNode,
+                { ...cached.snapshot, pending_approvals: nextApprovals },
+                cached.lastSeq,
+                view,
+              );
+            }
+          }
+        }
+
+        if (result.authRequired) {
+          setAuthRequired(true);
+        } else {
+          pushToast(result.error || 'Failed to resolve approval', 'error');
+        }
+        return false;
+      } catch (err) {
+        clearInFlight();
+        const msg = err instanceof Error ? err.message : 'Failed to resolve approval';
+        pushToast(msg, 'error');
+        return false;
+      }
+    },
+    [getSnapshotCache, putSnapshotCache, pushToast],
+  );
+
+  const resolveElicitation = useCallback(
+    async (
+      sessionId: string,
+      elicitationId: string,
+      decision: ElicitationDecision,
+    ): Promise<boolean> => {
+      const targetNode = activeNodeIdRef.current;
+      const sKey = interactionSessionKey(targetNode, sessionId);
+
+      let removedItem: ElicitationSummary | null = null;
+      let originalIndex = 0;
+      const curSnap = snapshotRef.current;
+      if (curSnap && curSnap.session_id === sessionId) {
+        const list = curSnap.pending_elicitations ?? [];
+        const idx = list.findIndex((e) => e.elicitation_id === elicitationId);
+        if (idx >= 0) {
+          removedItem = list[idx];
+          originalIndex = idx;
+        }
+      }
+      if (!removedItem) {
+        for (const view of ['full', 'bot_pure'] as const) {
+          const cached = getSnapshotCache(targetNode, sessionId, view);
+          if (!cached) continue;
+          const list = cached.snapshot.pending_elicitations ?? [];
+          const idx = list.findIndex((e) => e.elicitation_id === elicitationId);
+          if (idx >= 0) {
+            removedItem = list[idx];
+            originalIndex = idx;
+            break;
+          }
+        }
+      }
+
+      let inFlightSet = optimisticResolvedElicitationsRef.current.get(sKey);
+      if (!inFlightSet) {
+        inFlightSet = new Set();
+        optimisticResolvedElicitationsRef.current.set(sKey, inFlightSet);
+      }
+      inFlightSet.add(elicitationId);
+
+      // 0ms optimistic removal from live snapshot + all view caches.
+      setSnapshot((prev) => {
+        if (!prev || prev.session_id !== sessionId) return prev;
+        const list = prev.pending_elicitations ?? [];
+        if (!list.some((e) => e.elicitation_id === elicitationId)) return prev;
+        return {
+          ...prev,
+          pending_elicitations: list.filter((e) => e.elicitation_id !== elicitationId),
+        };
+      });
+      for (const view of ['full', 'bot_pure'] as const) {
+        const cached = getSnapshotCache(targetNode, sessionId, view);
+        const list = cached?.snapshot.pending_elicitations ?? [];
+        if (cached && list.some((e) => e.elicitation_id === elicitationId)) {
+          putSnapshotCache(
+            targetNode,
+            {
+              ...cached.snapshot,
+              pending_elicitations: list.filter((e) => e.elicitation_id !== elicitationId),
+            },
+            cached.lastSeq,
+            view,
+          );
+        }
+      }
+
+      const clearInFlight = () => {
+        const set = optimisticResolvedElicitationsRef.current.get(sKey);
+        if (!set) return;
+        set.delete(elicitationId);
+        if (set.size === 0) optimisticResolvedElicitationsRef.current.delete(sKey);
+      };
+
+      const isTransientErr = (err: unknown) =>
+        err instanceof ApiError &&
+        (err.status === 0 ||
+          err.status === 408 ||
+          err.status === 502 ||
+          err.status === 503 ||
+          err.status === 504);
+
+      try {
+        const ws = wsRef.current;
+        const canUseHotWs = Boolean(
+          ws &&
+            ws.readyState === WebSocket.OPEN &&
+            wsNodeRef.current === targetNode &&
+            activeSessionIdRef.current === sessionId,
+        );
+        const result = await deliverInteractionWithHotWsFallback({
+          kind: 'elicitation',
+          sessionId,
+          itemId: elicitationId,
+          wsPayloadJson: JSON.stringify({
+            type: 'resolve_elicitation',
+            session_id: sessionId,
+            elicitation_id: elicitationId,
+            decision,
+          }),
+          canUseHotWs,
+          sendWsJson: (json) => {
+            const liveWs = wsRef.current;
+            if (!liveWs || liveWs.readyState !== WebSocket.OPEN) {
+              throw new Error('WebSocket closed');
+            }
+            liveWs.send(json);
+          },
+          tracker: interactionAckTrackerRef.current,
+          forceReconnectWs: () => forceReconnectRef.current?.(),
+          sendHttp: () =>
+            resolveSessionElicitation(
+              sessionId,
+              formatElicitationDecisionForHttp(elicitationId, decision),
+              targetNode,
+            ),
+          isTransientHttpErr: isTransientErr,
+          isAuthErr: (err) =>
+            err instanceof ApiError && err.status === 401 && targetNode === null,
+        });
+
+        clearInFlight();
+
+        if (result.ok) {
+          return true;
+        }
+
+        if (removedItem) {
+          const itemToRestore = removedItem;
+          if (activeNodeIdRef.current === targetNode) {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== sessionId) return prev;
+              const list = prev.pending_elicitations ?? [];
+              const nextElicitations = restoreRolledBackItem(
+                list,
+                itemToRestore,
+                originalIndex,
+                (e) => e.elicitation_id,
+              );
+              if (nextElicitations === list) return prev;
+              return { ...prev, pending_elicitations: nextElicitations };
+            });
+          }
+          for (const view of ['full', 'bot_pure'] as const) {
+            const cached = getSnapshotCache(targetNode, sessionId, view);
+            if (!cached) continue;
+            const list = cached.snapshot.pending_elicitations ?? [];
+            const nextElicitations = restoreRolledBackItem(
+              list,
+              itemToRestore,
+              originalIndex,
+              (e) => e.elicitation_id,
+            );
+            if (nextElicitations !== list) {
+              putSnapshotCache(
+                targetNode,
+                { ...cached.snapshot, pending_elicitations: nextElicitations },
+                cached.lastSeq,
+                view,
+              );
+            }
+          }
+        }
+
+        if (result.authRequired) {
+          setAuthRequired(true);
+        } else {
+          pushToast(result.error || 'Failed to resolve prompt', 'error');
+        }
+        return false;
+      } catch (err) {
+        clearInFlight();
+        const msg = err instanceof Error ? err.message : 'Failed to resolve prompt';
+        pushToast(msg, 'error');
+        return false;
+      }
+    },
+    [getSnapshotCache, putSnapshotCache, pushToast],
   );
 
   /**
@@ -1456,11 +1873,12 @@ export function useWorkbench(
     // authoritative slim snapshot (stale-while-revalidate) while cached preview renders in 0ms.
     lastSeqRef.current = 0;
     if (cachedSnap && primed) {
+      const filteredSnap = applyOptimisticInteractionFilter(activeNodeId, cachedSnap.snapshot);
       snapshotSessionIdRef.current = primed;
       snapshotViewRef.current = primedView;
       hasSnapshotRef.current = true;
       setSwitchingSessionId(null);
-      setSnapshot(cachedSnap.snapshot);
+      setSnapshot(filteredSnap);
       setSnapshotNodeId(activeNodeId);
       armRevalidateWatchdog(primed);
     } else {
@@ -1657,13 +2075,19 @@ export function useWorkbench(
                       .timeline.items;
               const hydratedItems = preserveHydratedItems(prevSame, incoming.timeline.items);
               const mergedItems = reconcileSnapshotWithOptimistic(prevSame, hydratedItems);
-              const snap: SessionSnapshot =
+              interactionAckTrackerRef.current.ackMissingFromSnapshot(
+                incoming.session_id,
+                new Set(incoming.pending_approvals.map((a) => a.approval_id)),
+                new Set((incoming.pending_elicitations ?? []).map((e) => e.elicitation_id)),
+              );
+              const baseSnap: SessionSnapshot =
                 mergedItems === incoming.timeline.items
                   ? incoming
                   : {
                       ...incoming,
                       timeline: { ...incoming.timeline, items: mergedItems },
                     };
+              const snap = applyOptimisticInteractionFilter(activeNodeId, baseSnap);
               activeSessionIdRef.current = snap.session_id;
               snapshotSessionIdRef.current = snap.session_id;
               snapshotViewRef.current = resolvedView;
@@ -1734,6 +2158,10 @@ export function useWorkbench(
             break;
           }
           case 'approval_requested': {
+            const sKey = interactionSessionKey(activeNodeId, msg.session_id);
+            if (optimisticResolvedApprovalsRef.current.get(sKey)?.has(msg.approval.approval_id)) {
+              break;
+            }
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
               const exists = prev.pending_approvals.some(
@@ -1749,6 +2177,13 @@ export function useWorkbench(
             break;
           }
           case 'approval_resolved': {
+            interactionAckTrackerRef.current.ack('approval', msg.session_id, msg.approval_id);
+            const sKey = interactionSessionKey(activeNodeId, msg.session_id);
+            const optSet = optimisticResolvedApprovalsRef.current.get(sKey);
+            if (optSet) {
+              optSet.delete(msg.approval_id);
+              if (optSet.size === 0) optimisticResolvedApprovalsRef.current.delete(sKey);
+            }
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
               const nextSnap = {
@@ -1763,6 +2198,14 @@ export function useWorkbench(
             break;
           }
           case 'elicitation_requested': {
+            const sKey = interactionSessionKey(activeNodeId, msg.session_id);
+            if (
+              optimisticResolvedElicitationsRef.current
+                .get(sKey)
+                ?.has(msg.elicitation.elicitation_id)
+            ) {
+              break;
+            }
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
               const existing = prev.pending_elicitations ?? [];
@@ -1777,6 +2220,17 @@ export function useWorkbench(
             break;
           }
           case 'elicitation_resolved': {
+            interactionAckTrackerRef.current.ack(
+              'elicitation',
+              msg.session_id,
+              msg.elicitation_id,
+            );
+            const sKey = interactionSessionKey(activeNodeId, msg.session_id);
+            const optSet = optimisticResolvedElicitationsRef.current.get(sKey);
+            if (optSet) {
+              optSet.delete(msg.elicitation_id);
+              if (optSet.size === 0) optimisticResolvedElicitationsRef.current.delete(sKey);
+            }
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
               const nextSnap = {
@@ -1801,11 +2255,19 @@ export function useWorkbench(
           case 'error': {
             const errSid = msg.session_id ?? null;
             wsSendTrackerRef.current.failSession(errSid, msg.message);
+            const failedInteractions = interactionAckTrackerRef.current.failSession(
+              errSid,
+              msg.message,
+            );
             const targetsCurrent =
               errSid === null ||
               activeSessionIdRef.current === null ||
               errSid === activeSessionIdRef.current;
-            pushToast(msg.message, 'error');
+            if (failedInteractions === 0 || !isIdempotentResolvedError(msg.message)) {
+              if (failedInteractions === 0) {
+                pushToast(msg.message, 'error');
+              }
+            }
             if (!targetsCurrent) break;
             setSwitchingSessionId(null);
             if (!hasSnapshotRef.current && activeSessionIdRef.current !== null) {
@@ -1863,6 +2325,7 @@ export function useWorkbench(
         wsRef.current = null;
         wsNodeRef.current = undefined;
         wsSendTrackerRef.current.abortAllToFallback();
+        interactionAckTrackerRef.current.abortAllToFallback();
         if (closed || stopWsReconnectRef.current) return;
         attempt += 1;
         setWsStatus('reconnecting');
@@ -1965,6 +2428,7 @@ export function useWorkbench(
       }
       wsNodeRef.current = undefined;
       wsSendTrackerRef.current.abortAllToFallback();
+      interactionAckTrackerRef.current.abortAllToFallback();
     };
   }, [
     activeNodeId,
@@ -1980,6 +2444,7 @@ export function useWorkbench(
     putSnapshotCache,
     armRevalidateWatchdog,
     clearRevalidateWatchdog,
+    applyOptimisticInteractionFilter,
   ]);
 
   return {
@@ -2001,6 +2466,8 @@ export function useWorkbench(
     sendCommand,
     syncSessionDraft,
     sendPrompt,
+    resolveApproval,
+    resolveElicitation,
     steerQueued,
     cancelQueued,
     selectSession,

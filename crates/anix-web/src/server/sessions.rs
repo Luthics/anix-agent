@@ -1485,6 +1485,7 @@ pub(super) async fn api_session_approve(
     let eng = state.engine.clone();
     let sid = id.clone();
     let apr_id = approval_id.clone();
+    let mut already_resolved = false;
     match tokio::task::spawn_blocking(move || {
         eng.execute_command(ClientCommand::ResolveApproval {
             session_id: sid,
@@ -1495,6 +1496,9 @@ pub(super) async fn api_session_approve(
     .await
     {
         Ok(Ok(_)) => {}
+        Ok(Err(err)) if err.contains("not found or already resolved") => {
+            already_resolved = true;
+        }
         Ok(Err(err)) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1514,6 +1518,9 @@ pub(super) async fn api_session_approve(
                     "resolved_approval_id".to_owned(),
                     serde_json::json!(approval_id),
                 );
+                if already_resolved {
+                    obj.insert("already_resolved".to_owned(), serde_json::json!(true));
+                }
             }
             Json(snap).into_response()
         }
@@ -1524,6 +1531,131 @@ pub(super) async fn api_session_approve(
             .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ElicitationSessionApiRequest {
+    pub(super) elicitation_id: String,
+    #[serde(default)]
+    pub(super) decision: Option<workbench_proto::ElicitationDecision>,
+    #[serde(default)]
+    pub(super) action: Option<String>,
+    #[serde(default)]
+    pub(super) content: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+pub(super) fn parse_elicitation_decision(
+    req: &ElicitationSessionApiRequest,
+) -> Result<workbench_proto::ElicitationDecision, String> {
+    if let Some(ref d) = req.decision {
+        return Ok(d.clone());
+    }
+    let action = req
+        .action
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "accept" | "submit" | "approve" => Ok(workbench_proto::ElicitationDecision::Accept {
+            content: req.content.clone().unwrap_or_default(),
+        }),
+        "decline" | "deny" | "reject" => Ok(workbench_proto::ElicitationDecision::Decline),
+        "cancel" => Ok(workbench_proto::ElicitationDecision::Cancel),
+        other => Err(format!(
+            "unknown elicitation action `{other}` (expected accept|decline|cancel)"
+        )),
+    }
+}
+
+pub(super) async fn api_session_elicitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<ElicitationSessionApiRequest>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if !principal.is_local_owner() {
+        let bot_store = workbench_core::bots::BotStore::open_default();
+        let sess_source = resolve_session_source(&state.engine, &id, &bot_store);
+        if !can_approve_session(&principal, sess_source.as_deref(), &bot_store) {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "principal `{}` is not authorized to respond to elicitation prompts for session `{id}`",
+                    principal.canonical_id()
+                ),
+            );
+        }
+    }
+    let elicitation_id = req.elicitation_id.trim().to_owned();
+    if elicitation_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "`elicitation_id` must not be empty" })),
+        )
+            .into_response();
+    }
+    let decision = match parse_elicitation_decision(&req) {
+        Ok(d) => d,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let eng = state.engine.clone();
+    let sid = id.clone();
+    let elc_id = elicitation_id.clone();
+    let was_pending = match tokio::task::spawn_blocking(move || {
+        let pending_before = eng
+            .get_session_snapshot_no_focus(&sid, Default::default())
+            .ok()
+            .is_some_and(|s| {
+                s.pending_elicitations
+                    .iter()
+                    .any(|e| e.elicitation_id == elc_id)
+            });
+        eng.execute_command(ClientCommand::ResolveElicitation {
+            session_id: sid,
+            elicitation_id: elc_id,
+            decision,
+        })
+        .map(|_| pending_before)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) if err.contains("not found") => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+
+    Json(serde_json::json!({
+        "ok": true,
+        "session_id": id,
+        "resolved_elicitation_id": elicitation_id,
+        "already_resolved": !was_pending,
+    }))
+    .into_response()
 }
 
 pub(super) async fn api_session_cancel(

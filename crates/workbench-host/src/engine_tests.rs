@@ -2423,3 +2423,106 @@ fn hot_sessions_filter_keeps_live_bot_48h_and_floor_8_while_trimming_old_human_t
     }
     assert!(!hot3_ids.contains("q-08"));
 }
+
+#[test]
+fn resolve_approval_allow_always_persistent_updates_memory_emits_event_and_persists_outside_lock() {
+    let tmp = std::env::temp_dir().join(format!("ax-apr-persist-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fake_anix = tmp.join("fake-anix.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&fake_anix, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_anix).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_anix, perms).unwrap();
+    }
+    let cfg_path = tmp.join("agent-config.json");
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Ask),
+    })
+    .expect("start engine");
+
+    let created = engine
+        .create_session(CreateSessionRequest {
+            title: Some("Approval Persist Test".into()),
+            cwd: Some(tmp.to_string_lossy().into_owned()),
+            policy: Some(ApprovalPolicy::Ask),
+            ..Default::default()
+        })
+        .expect("create session");
+    let sid = created.session_id;
+
+    {
+        let mut g = engine.lock_inner();
+        g.host.agent_config_path = cfg_path.clone();
+        g.host.agent_config = workbench_core::config::AgentConfig::default();
+        let sess = g.host.session_mut(&sid).unwrap();
+        sess.approvals.enqueue_remote(workbench_proto::ApprovalSummary {
+            approval_id: "apr-persist-1".into(),
+            session_id: sid.clone(),
+            worker_id: "main".into(),
+            cmd: "mycustomtool --check".into(),
+            cwd: tmp.to_string_lossy().into_owned(),
+            always_allow_bin: Some("mycustomtool".into()),
+            editable: true,
+            remote: false,
+        });
+    }
+
+    let rx = engine.subscribe_events_std();
+    engine
+        .execute_command(ClientCommand::ResolveApproval {
+            session_id: sid.clone(),
+            approval_id: "apr-persist-1".into(),
+            decision: ApprovalDecision::AllowAlwaysPersistent,
+        })
+        .expect("resolve persistent approval");
+
+    // 1. ApprovalResolved event was emitted promptly
+    let mut saw_resolved = false;
+    while let Ok((_, ev)) = rx.try_recv() {
+        if matches!(
+            ev,
+            ServerEvent::ApprovalResolved {
+                ref approval_id,
+                remaining_count: 0,
+                ..
+            } if approval_id == "apr-persist-1"
+        ) {
+            saw_resolved = true;
+            break;
+        }
+    }
+    assert!(saw_resolved, "expected ApprovalResolved broadcast");
+
+    // 2. Both in-memory config and on-disk config.json contain `mycustomtool`
+    {
+        let g = engine.lock_inner();
+        assert!(
+            g.host
+                .agent_config
+                .always_allowed_commands
+                .iter()
+                .any(|c| c == "mycustomtool"),
+            "in-memory always_allowed_commands must include mycustomtool"
+        );
+    }
+    let disk_cfg = workbench_core::config::AgentConfig::load_or_init_at(&cfg_path).unwrap();
+    assert!(
+        disk_cfg
+            .always_allowed_commands
+            .iter()
+            .any(|c| c == "mycustomtool"),
+        "persisted config.json must include mycustomtool"
+    );
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

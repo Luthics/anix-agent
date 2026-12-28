@@ -121,6 +121,11 @@ export interface UseClusterBotsResult {
   syncing: boolean;
   refreshBots: (targetHostNodeId?: string | null | 'all') => Promise<void>;
   markBotReadOptimistic: (botId: string, hostNodeId: string | null) => void;
+  adjustBotPendingRequestsOptimistic: (
+    botId: string,
+    hostNodeId: string | null,
+    delta: number,
+  ) => void;
 }
 
 /**
@@ -322,11 +327,35 @@ export function useClusterBots({
     });
   }, []);
 
+  const adjustBotPendingRequestsOptimistic = useCallback(
+    (botId: string, hostNodeId: string | null, delta: number) => {
+      if (delta === 0) return;
+      const localId = effectiveLocalIdRef.current;
+      const key = hostNodeId === null || hostNodeId === localId ? localId : hostNodeId;
+      setByNode((prev) => {
+        const list = prev[key];
+        if (!list) return prev;
+        let changed = false;
+        const nextList = list.map((b) => {
+          if (b.bot.id !== botId) return b;
+          const cur = b.pending_requests ?? 0;
+          const next = Math.max(0, cur + delta);
+          if (next === cur) return b;
+          changed = true;
+          return { ...b, pending_requests: next };
+        });
+        return changed ? { ...prev, [key]: nextList } : prev;
+      });
+    },
+    [],
+  );
+
   return {
     bots,
     loading: !hasLoadedLocal && bots.length === 0,
     syncing,
     refreshBots,
     markBotReadOptimistic,
+    adjustBotPendingRequestsOptimistic,
   };
 }

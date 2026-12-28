@@ -78,6 +78,11 @@ import {
 import { usePluginBadges } from './hooks/usePluginBadges';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
 import {
+  filterOptimisticallyResolved,
+  isIdempotentResolvedError,
+  restoreRolledBackItem,
+} from './lib/approvalTransport';
+import {
   formatBotAttentionId,
   formatBotAttentionTitle,
   formatPluginAttentionId,
@@ -437,6 +442,8 @@ export function App() {
     sendCommand,
     syncSessionDraft,
     sendPrompt,
+    resolveApproval,
+    resolveElicitation,
     steerQueued,
     cancelQueued,
     selectSession,
@@ -669,6 +676,7 @@ export function App() {
     loading: botsLoading,
     refreshBots: refreshBotsList,
     markBotReadOptimistic,
+    adjustBotPendingRequestsOptimistic,
   } = useClusterBots({
     enabled: !authRequired,
     gateways: hiveMesh.gateways,
@@ -2186,15 +2194,31 @@ export function App() {
   );
 
   const activeQuestionSessionId = snapshot?.session_id ?? null;
+  const sessionQuestionsRef = useRef<AsyncQuestionDto[]>(sessionQuestions);
+  sessionQuestionsRef.current = sessionQuestions;
+  const inFlightQuestionIdsRef = useRef<Map<string, Set<string>>>(new Map());
+  const questionsReqSeqRef = useRef(0);
 
   const refreshSessionQuestions = useCallback(async () => {
+    const seq = ++questionsReqSeqRef.current;
     if (!activeQuestionSessionId || authRequired) {
       setSessionQuestions([]);
       return;
     }
+    const targetNode = activeNodeId;
+    const targetSid = activeQuestionSessionId;
+    const qKey = `${targetNode ?? '__local__'}:${targetSid}`;
     try {
-      const res = await fetchSessionQuestions(activeQuestionSessionId, activeNodeId);
-      setSessionQuestions(res.questions ?? []);
+      const res = await fetchSessionQuestions(targetSid, targetNode);
+      if (seq !== questionsReqSeqRef.current) return;
+      const incoming = res.questions ?? [];
+      setSessionQuestions(
+        filterOptimisticallyResolved(
+          incoming,
+          inFlightQuestionIdsRef.current.get(qKey),
+          (item) => item.id,
+        ),
+      );
     } catch {
       // ignore on older daemons
     }
@@ -2212,17 +2236,57 @@ export function App() {
   }, [activeQuestionSessionId, authRequired, refreshSessionQuestions]);
 
   const handleRespondSessionQuestion = useCallback(
-    async (q: AsyncQuestionDto, decision: 'answer' | 'cancel', answer?: string) => {
+    async (
+      q: AsyncQuestionDto,
+      decision: 'answer' | 'cancel',
+      answer?: string,
+    ): Promise<boolean> => {
+      const targetNode = activeNodeId;
+      const qKey = `${targetNode ?? '__local__'}:${q.session_id}`;
+      const originalIndex = Math.max(
+        0,
+        sessionQuestionsRef.current.findIndex((item) => item.id === q.id),
+      );
+
+      let inFlightSet = inFlightQuestionIdsRef.current.get(qKey);
+      if (!inFlightSet) {
+        inFlightSet = new Set();
+        inFlightQuestionIdsRef.current.set(qKey, inFlightSet);
+      }
+      inFlightSet.add(q.id);
+
+      // 0ms optimistic removal so user never waits for cross-node HTTP round-trips.
+      setSessionQuestions((prev) => prev.filter((item) => item.id !== q.id));
+
+      const clearInFlight = () => {
+        const set = inFlightQuestionIdsRef.current.get(qKey);
+        if (!set) return;
+        set.delete(q.id);
+        if (set.size === 0) inFlightQuestionIdsRef.current.delete(qKey);
+      };
+
       try {
         await respondSessionQuestion(
           q.session_id,
           q.id,
           { decision, answer, resolved_by: 'human:webui' },
-          activeNodeId,
+          targetNode,
         );
-        await refreshSessionQuestions();
+        clearInFlight();
+        void refreshSessionQuestions();
+        return true;
       } catch (err) {
+        clearInFlight();
+        if (isIdempotentResolvedError(err)) {
+          void refreshSessionQuestions();
+          return true;
+        }
+        // Genuine failure -> lossless rollback to original position + toast.
+        setSessionQuestions((prev) =>
+          restoreRolledBackItem(prev, q, originalIndex, (item) => item.id),
+        );
         pushToast(err instanceof Error ? err.message : String(err), 'error');
+        return false;
       }
     },
     [activeNodeId, pushToast, refreshSessionQuestions],
@@ -4075,6 +4139,7 @@ export function App() {
             onCloseChildThread={handleCloseBotChildThread}
             onRefreshBots={(target) => refreshBotsList(target)}
             onMarkBotRead={handleMarkBotRead}
+            onAdjustBotPendingRequests={adjustBotPendingRequestsOptimistic}
             pinnedNavIds={pinnedRailIdSet}
             onTogglePinBot={handleTogglePinBot}
             onBindBotSession={handleBindBotSession}
@@ -4087,23 +4152,13 @@ export function App() {
                   <ApprovalBanner
                     approvals={snapshot.pending_approvals}
                     onResolve={(approval_id, decision) =>
-                      sendCommand({
-                        type: 'resolve_approval',
-                        session_id: snapshot.session_id,
-                        approval_id,
-                        decision,
-                      })
+                      void resolveApproval(snapshot.session_id, approval_id, decision)
                     }
                   />
                   <ElicitationBanner
                     elicitations={snapshot.pending_elicitations ?? []}
                     onResolve={(elicitation_id, decision) =>
-                      sendCommand({
-                        type: 'resolve_elicitation',
-                        session_id: snapshot.session_id,
-                        elicitation_id,
-                        decision,
-                      })
+                      void resolveElicitation(snapshot.session_id, elicitation_id, decision)
                     }
                   />
                 </>
@@ -4480,32 +4535,24 @@ export function App() {
                     handleChangeView('tasks');
                   }}
                 />
-                <ApprovalBanner
-                  approvals={snapshot.pending_approvals}
-                  onResolve={(approval_id, decision) =>
-                    sendCommand({
-                      type: 'resolve_approval',
-                      session_id: snapshot.session_id,
-                      approval_id,
-                      decision,
-                    })
-                  }
-                />
-                <ElicitationBanner
-                  elicitations={snapshot.pending_elicitations ?? []}
-                  onResolve={(elicitation_id, decision) =>
-                    sendCommand({
-                      type: 'resolve_elicitation',
-                      session_id: snapshot.session_id,
-                      elicitation_id,
-                      decision,
-                    })
-                  }
-                />
-                <AsyncQuestionsBanner
-                  questions={sessionQuestions}
-                  onRespondQuestion={handleRespondSessionQuestion}
-                />
+                <div className="anix-overlays-stack">
+                  <ApprovalBanner
+                    approvals={snapshot.pending_approvals}
+                    onResolve={(approval_id, decision) =>
+                      void resolveApproval(snapshot.session_id, approval_id, decision)
+                    }
+                  />
+                  <ElicitationBanner
+                    elicitations={snapshot.pending_elicitations ?? []}
+                    onResolve={(elicitation_id, decision) =>
+                      void resolveElicitation(snapshot.session_id, elicitation_id, decision)
+                    }
+                  />
+                  <AsyncQuestionsBanner
+                    questions={sessionQuestions}
+                    onRespondQuestion={handleRespondSessionQuestion}
+                  />
+                </div>
                 {composerElement('docked')}
               </>
             )}
