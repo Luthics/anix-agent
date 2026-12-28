@@ -282,6 +282,7 @@ fn build_canonical_wire_fixture() -> Value {
             seq: 3,
             total_items: timeline_items.len(),
             truncated: false,
+            view: workbench_proto::TimelineView::Full,
             items: timeline_items,
         },
     };

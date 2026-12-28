@@ -57,13 +57,22 @@ pub(super) async fn ws_handler(
             in_reply_to: None,
         }
     };
-    let limit_turns = params
-        .get("limit_turns")
-        .and_then(|s| s.parse::<usize>().ok())
-        .or(Some(30));
+    let view = workbench_proto::TimelineView::parse_opt(params.get("view").map(String::as_str));
+    let limit_turns = if view == workbench_proto::TimelineView::BotPure {
+        None
+    } else {
+        params
+            .get("limit_turns")
+            .and_then(|s| s.parse::<usize>().ok())
+            .or(Some(30))
+    };
     let limit_items = params
         .get("limit_items")
-        .and_then(|s| s.parse::<usize>().ok());
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            (view == workbench_proto::TimelineView::BotPure)
+                .then_some(workbench_proto::DEFAULT_BOT_PURE_LIMIT_ITEMS)
+        });
     let since_seq = params.get("since_seq").and_then(|s| s.parse::<u64>().ok());
     let slim = parse_bool_param(params.get("slim").map(String::as_str));
     let compress = parse_bool_param(params.get("gz").map(String::as_str));
@@ -77,6 +86,7 @@ pub(super) async fn ws_handler(
             limit_turns,
             limit_items,
             slim,
+            view,
         },
         compress,
         events_only,
@@ -313,7 +323,9 @@ pub(super) async fn handle_ws_client(
                             }
                         };
                         if should_send
-                            && let Some(json) = serialize_ws_event(&ev, seq)
+                            && let Some(filtered_ev) =
+                                workbench_proto::filter_server_event_for_view(ev, last_opts.view)
+                            && let Some(json) = serialize_ws_event(&filtered_ev, seq)
                             && ws_tx.send(encode_ws_outgoing(json, compress)).await.is_err()
                         {
                             break;
@@ -358,11 +370,20 @@ pub(super) async fn handle_ws_client(
                                 limit_turns,
                                 limit_items,
                                 slim,
+                                view,
                             }) => {
                                 let opts = SnapshotOptions {
-                                    limit_turns,
-                                    limit_items,
+                                    limit_turns: if view == workbench_proto::TimelineView::BotPure {
+                                        None
+                                    } else {
+                                        limit_turns
+                                    },
+                                    limit_items: limit_items.or_else(|| {
+                                        (view == workbench_proto::TimelineView::BotPure)
+                                            .then_some(workbench_proto::DEFAULT_BOT_PURE_LIMIT_ITEMS)
+                                    }),
                                     slim,
+                                    view,
                                 };
                                 let eng_cmd = engine.clone();
                                 let sub_principal = principal.clone();

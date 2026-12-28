@@ -31,7 +31,11 @@ import {
 } from 'lucide-react';
 import { resolveMediaUrl } from '../api';
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
-import { projectBotPureChat, type BotFeedEntry } from '../lib/botChatProjection';
+import {
+  projectBotChat,
+  type BotFeedEntry,
+  type BotPureChatProjection,
+} from '../lib/botChatProjection';
 import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../lib/clipboard';
 import {
   fmtBytes,
@@ -71,6 +75,8 @@ export interface BotTimelineViewConfig {
   botName: string;
   botMessages: BotMessageDto[];
   goals: BotGoalDto[];
+  /** Optional pre-computed projection from `BotsView` to avoid running projection twice per render. */
+  projection?: BotPureChatProjection;
   onInspectSession: (sessionId?: string) => void;
 }
 
@@ -1368,6 +1374,31 @@ const TimelineRow = memo(function TimelineRow({
           Folded turns {item.from_turn}–{item.to_turn}: {item.summary}
         </div>
       );
+    case 'bot_say':
+      return (
+        <div className="anix-origin-row">
+          <div className="anix-origin-card agent">
+            <div className="anix-origin-head">
+              <span className="anix-origin-badge agent">
+                <Bot size={12.5} />
+                <span>{item.title || 'bot say'}</span>
+              </span>
+              {item.level && item.level !== 'ambient' && (
+                <span className="anix-origin-pill">{item.level}</span>
+              )}
+              <div className="anix-origin-spacer" />
+              <CopyIconButton text={item.text} title={t('timeline.copy_message')} />
+            </div>
+            {item.text && <div className="anix-origin-body">{item.text}</div>}
+          </div>
+        </div>
+      );
+    case 'bot_rollover':
+      return (
+        <div className="anix-inherited-divider">
+          {item.note || 'Started fresh working session'}
+        </div>
+      );
   }
 });
 
@@ -1549,7 +1580,10 @@ export function Timeline({
   );
 
   const botFeed = useMemo(
-    () => (botView ? projectBotPureChat(botView.botMessages, snapshot) : null),
+    () =>
+      botView
+        ? (botView.projection ?? projectBotChat(botView.botMessages, snapshot))
+        : null,
     [botView, snapshot],
   );
 
@@ -1576,7 +1610,7 @@ export function Timeline({
       if (it.kind === 'tool_call' || it.kind === 'reasoning') {
         return expandedIds.has(it.id) ? 180 : 28;
       }
-      if (it.kind === 'notice' || it.kind === 'compact' || it.kind === 'fold') return 32;
+      if (it.kind === 'notice' || it.kind === 'compact' || it.kind === 'fold' || it.kind === 'bot_rollover') return 32;
       if (it.kind === 'user_message') return 68;
       return Math.min(440, Math.max(72, Math.ceil((it.text?.length || 120) / 3.5)));
     },
@@ -1638,10 +1672,19 @@ export function Timeline({
     }
   }, [resetScopeId, activeNodeId]);
 
-  // Preserve reading position after "Show earlier history" prepends older turns.
+  // Preserve reading position after "Show earlier history" prepends older turns (both full & bot_pure).
   useEffect(() => {
     const anchorId = anchorItemIdRef.current;
-    if (!anchorId || botFeed) return;
+    if (!anchorId) return;
+    if (botFeed) {
+      const idx = botFeed.entries.findIndex((e) => e.id === anchorId);
+      if (idx > 0) {
+        anchorItemIdRef.current = null;
+        stickBottomRef.current = false;
+        virtualizer.scrollToIndex(idx, { align: 'start' });
+      }
+      return;
+    }
     const idx = findProjectedRowIndexForItem(projectedRows, anchorId);
     if (idx > 0) {
       anchorItemIdRef.current = null;
@@ -1834,7 +1877,9 @@ export function Timeline({
         onClick={handleContainerClick}
       >
         <div className="anix-chat-column">
-          {!botView && snapshot?.timeline.truncated && onLoadEarlier && (
+          {snapshot?.timeline.truncated &&
+            onLoadEarlier &&
+            (!botView || snapshot.timeline.view === 'bot_pure') && (
             <div
               style={{
                 display: 'flex',
@@ -1854,7 +1899,9 @@ export function Timeline({
                 }}
                 onClick={() => {
                   stickBottomRef.current = false;
-                  anchorItemIdRef.current = items[0]?.id ?? null;
+                  anchorItemIdRef.current = botFeed
+                    ? (botFeed.entries[0]?.id ?? items[0]?.id ?? null)
+                    : (items[0]?.id ?? null);
                   onLoadEarlier();
                 }}
                 title="Load earlier turns incrementally"

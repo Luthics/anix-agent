@@ -360,6 +360,7 @@ impl ReconnectClient {
             limit_turns,
             limit_items: None,
             slim: false,
+            view: workbench_proto::TimelineView::Full,
         })
     }
 

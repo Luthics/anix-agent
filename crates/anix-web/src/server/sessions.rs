@@ -173,6 +173,8 @@ pub(super) struct SessionGetQuery {
     limit_items: Option<usize>,
     #[serde(default)]
     slim: Option<String>,
+    #[serde(default)]
+    view: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +189,8 @@ pub(super) struct SessionHistoryQuery {
     limit_items: Option<usize>,
     #[serde(default)]
     slim: Option<String>,
+    #[serde(default)]
+    view: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,10 +366,21 @@ pub(super) async fn api_get_session(
         Err(resp) => return resp,
     };
     let engine = state.engine.clone();
+    let view = workbench_proto::TimelineView::parse_opt(q.view.as_deref());
     let opts = SnapshotOptions {
-        limit_turns: q.limit_turns,
-        limit_items: q.limit_items,
+        limit_turns: if view == workbench_proto::TimelineView::BotPure {
+            None
+        } else {
+            q.limit_turns
+        },
+        limit_items: if view == workbench_proto::TimelineView::BotPure {
+            q.limit_items
+                .or(Some(workbench_proto::DEFAULT_BOT_PURE_LIMIT_ITEMS))
+        } else {
+            q.limit_items
+        },
         slim: parse_bool_param(q.slim.as_deref()),
+        view,
     };
     match tokio::task::spawn_blocking(move || engine.open_or_get_session_with_options(&id, opts))
         .await
@@ -402,10 +417,21 @@ pub(super) async fn api_session_history(
         return resp;
     }
     let engine = state.engine.clone();
+    let view = workbench_proto::TimelineView::parse_opt(q.view.as_deref());
     let opts = SnapshotOptions {
-        limit_turns: q.limit_turns.or(Some(15)),
-        limit_items: q.limit_items.or(Some(120)),
+        limit_turns: if view == workbench_proto::TimelineView::BotPure {
+            None
+        } else {
+            q.limit_turns.or(Some(15))
+        },
+        limit_items: if view == workbench_proto::TimelineView::BotPure {
+            q.limit_items
+                .or(Some(workbench_proto::DEFAULT_BOT_PURE_LIMIT_ITEMS))
+        } else {
+            q.limit_items.or(Some(120))
+        },
         slim: q.slim.as_deref().is_none_or(|v| parse_bool_param(Some(v))),
+        view,
     };
     let before_id = q.before_id;
     match tokio::task::spawn_blocking(move || {

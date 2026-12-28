@@ -41,6 +41,7 @@ import type {
   ThemesListResponseDto,
   TimelineHistoryPage,
   TimelineItem,
+  TimelineView,
   TriggersListResponseDto,
   UnifiedTriggerDto,
   UpdateBotRequestDto,
@@ -283,6 +284,7 @@ export interface WsUrlOptions {
   limitItems?: number;
   slim?: boolean;
   gz?: boolean;
+  view?: TimelineView;
 }
 
 export function buildWsUrl(
@@ -298,6 +300,7 @@ export function buildWsUrl(
   if (opts?.limitItems && opts.limitItems > 0) params.set('limit_items', String(opts.limitItems));
   if (opts?.slim) params.set('slim', '1');
   if (opts?.gz) params.set('gz', '1');
+  if (opts?.view && opts.view !== 'full') params.set('view', opts.view);
   const qs = params.toString();
   return `${proto}//${window.location.host}${path}${qs ? `?${qs}` : ''}`;
 }
@@ -305,7 +308,7 @@ export function buildWsUrl(
 export function fetchSessionHistory(
   sessionId: string,
   beforeId: string | undefined,
-  opts: { limitTurns?: number; limitItems?: number; slim?: boolean } = {},
+  opts: { limitTurns?: number; limitItems?: number; slim?: boolean; view?: TimelineView } = {},
   nodeId: string | null = activeApiNodeId,
 ): Promise<TimelineHistoryPage> {
   const params = new URLSearchParams();
@@ -313,6 +316,7 @@ export function fetchSessionHistory(
   if (opts.limitTurns && opts.limitTurns > 0) params.set('limit_turns', String(opts.limitTurns));
   if (opts.limitItems && opts.limitItems > 0) params.set('limit_items', String(opts.limitItems));
   if (opts.slim !== undefined) params.set('slim', opts.slim ? '1' : '0');
+  if (opts.view && opts.view !== 'full') params.set('view', opts.view);
   const qs = params.toString();
   return requestJson<TimelineHistoryPage>(
     `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/history${qs ? `?${qs}` : ''}`,

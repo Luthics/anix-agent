@@ -16942,6 +16942,16 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   padding: 0;
 }
 
+.anix-composer-wrap.is-mobile-compact .anix-composer-tray {
+  margin: 0 auto 6px;
+  border-radius: 14px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l2);
+}
+
+.anix-composer-wrap.is-mobile-compact .anix-composer-tray .anix-queue-drawer {
+  border-bottom: none;
+}
+
 .anix-mobile-composer-meta {
   display: flex;
   align-items: center;

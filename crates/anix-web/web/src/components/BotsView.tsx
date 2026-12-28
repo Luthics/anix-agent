@@ -59,7 +59,13 @@ import {
   filterClusterBots,
   type ClusterBotEntry,
 } from '../hooks/useClusterBots';
-import { projectBotPureChat } from '../lib/botChatProjection';
+import { projectBotChat } from '../lib/botChatProjection';
+import {
+  evictCachedBotDetail,
+  getCachedBotDetail,
+  setCachedBotDetail,
+  updateCachedBotDetail,
+} from '../lib/botDetailCache';
 import { resolveBotComposerMode, shouldShowMobileFullBotRoster } from '../lib/botViewState';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtBytes, fmtRelativeTime } from '../lib/format';
@@ -125,6 +131,10 @@ interface BotsViewProps {
   onQuoteText?: (quotedMarkdown: string) => void;
   /** Prefill composer when user interacts with a `:::ui` card inside Bot pure chat. */
   onPrefillReply?: (text: string) => void;
+  /** Whether an incremental "Show earlier history" page request is currently in flight. */
+  loadingEarlier?: boolean;
+  /** Load an earlier page of pure Bot chat messages (unified with regular session history). */
+  onLoadEarlier?: () => void | Promise<void>;
   /** Monotonic tick bumped on SSE / notification updates to refresh proactive messages & goals. */
   refreshTick?: number;
   /** Session-level persistent `request_user_input_async` questions for the active bot session. */
@@ -195,6 +205,8 @@ export function BotsView({
   liveComposerSlot,
   onQuoteText,
   onPrefillReply,
+  loadingEarlier = false,
+  onLoadEarlier,
   refreshTick = 0,
   sessionQuestions,
   onRespondSessionQuestion,
@@ -325,12 +337,17 @@ export function BotsView({
   const currentBotSelectionKey = selectedBotId
     ? botEntryKey(effectiveNodeId, selectedBotId)
     : null;
+  // Hydrate synchronously from module-level LRU cache so mobile Tier-1 <-> Tier-2 remounts
+  // and Bot switches render metadata & drawers in 0ms without blank Loading flashes.
+  const cachedDetail = selectedBotId
+    ? getCachedBotDetail(effectiveNodeId, selectedBotId)
+    : null;
   const detail =
     rawDetail && currentBotSelectionKey && rawDetailKey === currentBotSelectionKey
       ? rawDetail
-      : null;
+      : cachedDetail;
   const detailFailedForCurrent = Boolean(
-    currentBotSelectionKey && detailFailedKey === currentBotSelectionKey,
+    currentBotSelectionKey && detailFailedKey === currentBotSelectionKey && !cachedDetail,
   );
 
   const visibleBots = useMemo(
@@ -385,6 +402,7 @@ export function BotsView({
       try {
         const d = await fetchBotDetail(botId, targetNode);
         if (reqSeq !== detailReqSeqRef.current) return;
+        setCachedBotDetail(targetNode, botId, d);
         setRawDetail(d);
         setRawDetailKey(selectionKey);
         rawDetailKeyRef.current = selectionKey;
@@ -401,9 +419,9 @@ export function BotsView({
         setMemoryDraft(d.memory ?? '');
       } catch {
         if (reqSeq !== detailReqSeqRef.current) return;
-        // Keep already-loaded chat visible on transient background refresh failures;
-        // only record load failure when this selection has not loaded yet.
-        if (rawDetailKeyRef.current !== selectionKey) {
+        // Keep already-loaded or cached chat visible on transient background refresh failures;
+        // only record load failure when this selection has no cached or loaded detail yet.
+        if (rawDetailKeyRef.current !== selectionKey && !getCachedBotDetail(targetNode, botId)) {
           setRawDetail(null);
           setRawDetailKey(null);
           rawDetailKeyRef.current = null;
@@ -418,9 +436,11 @@ export function BotsView({
     void refreshDetail(selectedBotId, effectiveNodeId);
   }, [refreshDetail, selectedBotId, effectiveNodeId, refreshTick]);
 
-  // Gently refresh Bot messages/goals when underlying session finishes a turn, AND stream
-  // mid-turn `bot say` replies live as soon as the session timeline advances while busy!
+  // Gently refresh Bot goals/metadata when underlying session finishes a turn.
+  // On upgraded nodes (`timeline.view === 'bot_pure'`), live `bot say` replies arrive
+  // instantaneously via WS `TimelinePatches`, so HTTP `fetchBotMessages(200)` polling is disabled!
   const activeBusy = Boolean(activeSnapshot?.workers.some((w) => w.busy));
+  const isNativeBotPure = Boolean(liveChatBound && activeSnapshot?.timeline.view === 'bot_pure');
   const activeTimelineSeq = activeSnapshot?.timeline.seq ?? 0;
   const prevBusyRef = useRef(activeBusy);
   useEffect(() => {
@@ -435,9 +455,11 @@ export function BotsView({
       const expectedKey = botEntryKey(targetNode, botId);
       try {
         const res = await fetchBotMessages(botId, 200, targetNode);
+        const msgs = res.messages ?? [];
+        updateCachedBotDetail(targetNode, botId, (prev) => ({ ...prev, messages: msgs }));
         setRawDetail((prev) =>
           prev && prev.bot.id === botId && rawDetailKeyRef.current === expectedKey
-            ? { ...prev, messages: res.messages ?? [] }
+            ? { ...prev, messages: msgs }
             : prev,
         );
       } catch {
@@ -447,23 +469,24 @@ export function BotsView({
     [],
   );
 
-  // Instant mid-turn refresh whenever a tool call (like `anix-agent bot say`) advances timeline.seq.
+  // Legacy-node fallback only (older Hive nodes without `view=bot_pure`):
+  // Instant mid-turn refresh whenever a tool call advances timeline.seq.
   useEffect(() => {
-    if (!selectedBotId || !activeBusy) return;
+    if (!selectedBotId || !activeBusy || isNativeBotPure) return;
     const timer = window.setTimeout(() => {
       void refreshMessagesOnly(selectedBotId, effectiveNodeId);
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [selectedBotId, effectiveNodeId, activeBusy, activeTimelineSeq, refreshMessagesOnly]);
+  }, [selectedBotId, effectiveNodeId, activeBusy, isNativeBotPure, activeTimelineSeq, refreshMessagesOnly]);
 
-  // Lightweight fallback cadence while busy (captures background `bot say` even if seq pauses).
+  // Legacy-node fallback cadence while busy (disabled when native WS `bot_pure` is active).
   useEffect(() => {
-    if (!selectedBotId || !activeBusy) return;
+    if (!selectedBotId || !activeBusy || isNativeBotPure) return;
     const iv = window.setInterval(() => {
       void refreshMessagesOnly(selectedBotId, effectiveNodeId);
     }, 2500);
     return () => window.clearInterval(iv);
-  }, [selectedBotId, effectiveNodeId, activeBusy, refreshMessagesOnly]);
+  }, [selectedBotId, effectiveNodeId, activeBusy, isNativeBotPure, refreshMessagesOnly]);
 
   // Bind the active Bot's underlying persistent session to App's live WebSocket chat!
   // Uses `selectedEntry`'s `session_id` immediately while `fetchBotDetail` is in flight so
@@ -496,13 +519,29 @@ export function BotsView({
   );
   const botMessages = useMemo(() => detail?.messages ?? [], [detail?.messages]);
   const latestProactiveMessageId = useMemo(() => {
+    // On upgraded `bot_pure` timelines, real-time `bot_say` items arrive directly over WS.
+    if (isNativeBotPure && activeSnapshot) {
+      const items = activeSnapshot.timeline.items;
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const it = items[i];
+        if (it?.kind === 'bot_say') {
+          return it.message_id;
+        }
+      }
+    }
     for (let i = botMessages.length - 1; i >= 0; i -= 1) {
       if (botMessages[i]?.kind === 'proactive') {
         return botMessages[i]!.id;
       }
     }
     return selectedEntry?.item.last_message_id ?? detail?.last_message_id ?? null;
-  }, [botMessages, detail?.last_message_id, selectedEntry?.item.last_message_id]);
+  }, [
+    isNativeBotPure,
+    activeSnapshot,
+    botMessages,
+    detail?.last_message_id,
+    selectedEntry?.item.last_message_id,
+  ]);
 
   // Automatically clear unread state when viewing a Bot in a visible foreground tab
   // (including when new proactive messages arrive live or when returning to the tab).
@@ -533,6 +572,10 @@ export function BotsView({
       if (alreadyMarked === cursorToken && selectedUnreadCount === 0) return;
       lastMarkedReadRef.current.set(bKey, cursorToken);
       void onMarkBotRead(selectedBotId, effectiveNodeId, latestProactiveMessageId);
+      updateCachedBotDetail(effectiveNodeId, selectedBotId, (prev) => ({
+        ...prev,
+        unread_count: 0,
+      }));
       setRawDetail((prev) =>
         prev &&
         prev.bot.id === selectedBotId &&
@@ -578,7 +621,7 @@ export function BotsView({
   };
 
   const pureProjection = useMemo(
-    () => projectBotPureChat(botMessages, liveChatBound ? activeSnapshot : null),
+    () => projectBotChat(botMessages, liveChatBound ? activeSnapshot : null),
     [botMessages, liveChatBound, activeSnapshot],
   );
   const hasVisiblePureChat =
@@ -879,6 +922,7 @@ export function BotsView({
     if (!window.confirm(t('bots.confirm_delete', { id: detail.bot.id }))) return;
     try {
       await deleteBot(detail.bot.id, true, effectiveNodeId);
+      evictCachedBotDetail(effectiveNodeId, detail.bot.id);
       onToast(t('bots.toast_deleted', { id: detail.bot.id }), 'success');
       setDrawerOpen(false);
       onSelectBot(null, null);
@@ -986,7 +1030,26 @@ export function BotsView({
     }
   };
 
-  const activeBotPinned = detail ? pinnedNavIds.has(botNavId(detail.bot.id, effectiveNodeId)) : false;
+  const activeBotId = detail?.bot.id ?? selectedEntry?.item.bot.id ?? selectedBotId;
+  const activeBotName = detail?.bot.name ?? selectedEntry?.item.bot.name ?? selectedBotId ?? '';
+  const activeBotState: BotRuntimeState = detail?.state ?? selectedEntry?.item.state ?? 'sleeping';
+  const activeBotBusy = detail?.busy ?? selectedEntry?.item.busy ?? activeBusy;
+  const activeBotDescription = detail?.bot.description ?? selectedEntry?.item.bot.description ?? '';
+  const activeBotCwd = detail?.bot.binding.cwd ?? selectedEntry?.item.bot.binding.cwd ?? null;
+  const activeBotLastWakeAt = detail?.bot.last_wake_at ?? selectedEntry?.item.bot.last_wake_at ?? null;
+  const activeBotTags = detail?.bot.tags ?? selectedEntry?.item.bot.tags ?? [];
+  const activeOpenGoalCount = detail
+    ? openGoals.length
+    : (selectedEntry?.item.open_goals_count ?? 0);
+  // Decouple main chat stage from `fetchBotDetail`: once the Bot entry is known and the live
+  // WS snapshot (or 0ms cache) is bound, render the full chat immediately without blank Loading!
+  const canRenderChatStage = Boolean(
+    detail || (selectedEntry && liveChatBound && activeSnapshot),
+  );
+
+  const activeBotPinned = activeBotId
+    ? pinnedNavIds.has(botNavId(activeBotId, effectiveNodeId))
+    : false;
   const activeHostDisplay =
     selectedEntry && !selectedEntry.isLocal
       ? selectedEntry.nodeId
@@ -1242,7 +1305,7 @@ export function BotsView({
       {/* Column 3: Grok-Bot Standalone Live Chat Window */}
       {!showMobileFullRoster && (
       <section className="anix-bots-chat-pane">
-        {!detail ? (
+        {!canRenderChatStage ? (
           isMobile || Boolean(selectedBotId && !detailFailedForCurrent) ? (
             <>
               <header className="anix-bots-chat-hdr">
@@ -1363,25 +1426,27 @@ export function BotsView({
                   >
                     <span className="anix-bots-avatar" style={{ marginTop: 0 }}>
                       <Bot size={15} strokeWidth={1.8} />
-                      <span className={`anix-bots-avatar-dot ${detail.state}`} />
+                      <span className={`anix-bots-avatar-dot ${activeBotState}`} />
                     </span>
-                    <span className="anix-bots-chat-name">{detail.bot.name}</span>
+                    <span className="anix-bots-chat-name">{activeBotName}</span>
                     <ChevronDown size={13.5} className="anix-bots-mobile-chevron" />
                   </button>
                 ) : (
                   <>
                     <span className="anix-bots-avatar" style={{ marginTop: 0 }}>
                       <Bot size={16} strokeWidth={1.8} />
-                      <span className={`anix-bots-avatar-dot ${detail.state}`} />
+                      <span className={`anix-bots-avatar-dot ${activeBotState}`} />
                     </span>
                     <div className="anix-bots-chat-hdr-copy">
                       <div className="anix-bots-chat-hdr-row">
-                        <span className="anix-bots-chat-name">{detail.bot.name}</span>
-                        <span className={`anix-bots-state-pill ${detail.state}`}>
+                        <span className="anix-bots-chat-name">{activeBotName}</span>
+                        <span className={`anix-bots-state-pill ${activeBotState}`}>
                           <span className="dot" />
-                          {stateLabel(detail.state)}
+                          {stateLabel(activeBotState)}
                         </span>
-                        <code className="anix-bots-slug-chip">@{detail.bot.id}</code>
+                        {activeBotId && (
+                          <code className="anix-bots-slug-chip">@{activeBotId}</code>
+                        )}
                         {activeHostDisplay && (
                           <span className="anix-bots-host-chip" title={activeHostDisplay}>
                             <Server size={10.5} />
@@ -1405,18 +1470,18 @@ export function BotsView({
                 >
                   <Target size={13} />
                   <span className="anix-bots-hdr-btn-lbl">{t('bots.goals_btn')}</span>
-                  {openGoals.length > 0 && (
-                    <span className="anix-bots-tab-count">{openGoals.length}</span>
+                  {activeOpenGoalCount > 0 && (
+                    <span className="anix-bots-tab-count">{activeOpenGoalCount}</span>
                   )}
                 </button>
-                {detail.bot.session_id && (
+                {resolvedBotSessionId && (
                   <button
                     type="button"
                     data-testid="bot-underlying-btn"
-                    className={`anix-btn subtle sm anix-bots-hdr-btn anix-bots-inspect-btn${detail.busy ? ' is-busy' : ''}`}
+                    className={`anix-btn subtle sm anix-bots-hdr-btn anix-bots-inspect-btn${activeBotBusy ? ' is-busy' : ''}`}
                     title={t('bots.underlying_session_tip')}
                     onClick={() =>
-                      onOpenUnderlyingSession(effectiveNodeId, detail.bot.session_id!)
+                      onOpenUnderlyingSession(effectiveNodeId, resolvedBotSessionId)
                     }
                   >
                     <Terminal size={12.5} />
@@ -1424,14 +1489,16 @@ export function BotsView({
                     <ExternalLink size={11} className="anix-bots-hdr-ext" style={{ opacity: 0.65 }} />
                   </button>
                 )}
-                <button
-                  type="button"
-                  className={`anix-btn subtle sm anix-bots-hdr-pin${activeBotPinned ? ' is-active' : ''}`}
-                  title={activeBotPinned ? t('sidebar.nav_unpin') : t('sidebar.nav_pin')}
-                  onClick={() => onTogglePinBot(detail.bot.id, effectiveNodeId)}
-                >
-                  {activeBotPinned ? <PinOff size={13} /> : <Pin size={13} />}
-                </button>
+                {activeBotId && (
+                  <button
+                    type="button"
+                    className={`anix-btn subtle sm anix-bots-hdr-pin${activeBotPinned ? ' is-active' : ''}`}
+                    title={activeBotPinned ? t('sidebar.nav_unpin') : t('sidebar.nav_pin')}
+                    onClick={() => onTogglePinBot(activeBotId, effectiveNodeId)}
+                  >
+                    {activeBotPinned ? <PinOff size={13} /> : <Pin size={13} />}
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="bot-config-btn"
@@ -1448,7 +1515,7 @@ export function BotsView({
             </header>
 
             {/* Lightweight Collapsible Goals Strip (tucked cleanly behind header pill) */}
-            {goalsOpen && (
+            {detail && goalsOpen && (
               <div className="anix-bot-goals-strip" role="region" aria-label={t('bots.goals_btn')}>
                 <div className="anix-bot-goals-inner">
                   <div className="anix-bot-goals-add-row">
@@ -1611,15 +1678,18 @@ export function BotsView({
                     snapshot={liveChatBound ? activeSnapshot : null}
                     activeNodeId={effectiveNodeId}
                     botView={{
-                      botId: detail.bot.id,
-                      botName: detail.bot.name,
+                      botId: activeBotId || '',
+                      botName: activeBotName,
                       botMessages,
                       goals: botGoals,
+                      projection: pureProjection,
                       onInspectSession: (sid) => {
-                        const target = sid || detail.bot.session_id;
+                        const target = sid || resolvedBotSessionId;
                         if (target) onOpenUnderlyingSession(effectiveNodeId, target);
                       },
                     }}
+                    loadingEarlier={loadingEarlier}
+                    onLoadEarlier={onLoadEarlier}
                     onQuoteText={onQuoteText}
                     onPrefillReply={onPrefillReply}
                   />
@@ -1639,7 +1709,7 @@ export function BotsView({
                         <input
                           type="text"
                           className="anix-bots-wake-input"
-                          placeholder={t('bots.chat_placeholder', { name: detail.bot.name })}
+                          placeholder={t('bots.chat_placeholder', { name: activeBotName })}
                           value={firstPrompt}
                           onChange={(e) => setFirstPrompt(e.target.value)}
                           onKeyDown={(e) => {
@@ -1668,46 +1738,45 @@ export function BotsView({
                     <span className="anix-bots-welcome-avatar">
                       <Bot size={26} strokeWidth={1.65} />
                     </span>
-                    <h1 className="anix-bots-welcome-name">{detail.bot.name}</h1>
-                    {detail.bot.description && (
-                      <p className="anix-bots-welcome-desc">{detail.bot.description}</p>
+                    <h1 className="anix-bots-welcome-name">{activeBotName}</h1>
+                    {activeBotDescription && (
+                      <p className="anix-bots-welcome-desc">{activeBotDescription}</p>
                     )}
                     <div className="anix-bots-welcome-meta">
-                      {detail.bot.binding.cwd && (
+                      {activeBotCwd && (
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                           <Folder size={12} />
-                          <code>{detail.bot.binding.cwd}</code>
+                          <code>{activeBotCwd}</code>
                         </span>
                       )}
-                      {detail.bot.last_wake_at && (
+                      {activeBotLastWakeAt && (
                         <span>
-                          {t('bots.last_wake', { time: fmtRelativeTime(detail.bot.last_wake_at) })}
+                          {t('bots.last_wake', { time: fmtRelativeTime(activeBotLastWakeAt) })}
                         </span>
                       )}
-                      {openGoals.length > 0 && (
+                      {activeOpenGoalCount > 0 && (
                         <button
                           type="button"
                           className="anix-bots-tag is-clickable"
                           onClick={() => setGoalsOpen(true)}
                         >
                           <Target size={11} />
-                          <span>{t('bots.roster_goals', { count: openGoals.length })}</span>
+                          <span>{t('bots.roster_goals', { count: activeOpenGoalCount })}</span>
                         </button>
                       )}
-                      {detail.bot.tags &&
-                        detail.bot.tags.map((tag) => (
-                          <span key={tag} className="anix-bots-tag">
-                            #{tag}
-                          </span>
-                        ))}
+                      {activeBotTags.map((tag) => (
+                        <span key={tag} className="anix-bots-tag">
+                          #{tag}
+                        </span>
+                      ))}
                     </div>
 
-                    {pureProjection.hiddenBackgroundTurns > 0 && detail.bot.session_id && (
+                    {pureProjection.hiddenBackgroundTurns > 0 && resolvedBotSessionId && (
                       <button
                         type="button"
                         className="anix-bot-hidden-bg-hint"
                         onClick={() =>
-                          onOpenUnderlyingSession(effectiveNodeId, detail.bot.session_id!)
+                          onOpenUnderlyingSession(effectiveNodeId, resolvedBotSessionId)
                         }
                       >
                         <span>
@@ -1735,7 +1804,7 @@ export function BotsView({
                         <input
                           type="text"
                           className="anix-bots-wake-input"
-                          placeholder={t('bots.chat_placeholder', { name: detail.bot.name })}
+                          placeholder={t('bots.chat_placeholder', { name: activeBotName })}
                           value={firstPrompt}
                           onChange={(e) => setFirstPrompt(e.target.value)}
                           onKeyDown={(e) => {

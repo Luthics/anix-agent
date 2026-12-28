@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use crate::session::{AcpTurnMeta, now_rfc3339};
 use crate::wal_view::ReplayEntry;
 pub use workbench_proto::timeline::{
-    DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
-    TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot,
+    DEFAULT_BOT_PURE_LIMIT_ITEMS, DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage,
+    TimelineItem, TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot, TimelineView,
+    filter_patches_for_view, is_bot_pure_item,
 };
 
 /// Crash-safe append-only journal persisting a bounded recent tail of live timeline state
@@ -324,6 +325,7 @@ impl TimelineProjection {
             seq: self.seq,
             total_items: self.items.len(),
             truncated: false,
+            view: TimelineView::Full,
             items: self.items.clone(),
         }
     }
@@ -336,11 +338,33 @@ impl TimelineProjection {
             limit_turns,
             limit_items: None,
             slim: false,
+            view: TimelineView::Full,
         })
     }
 
-    /// Return a tail-windowed and optionally slimmed snapshot of the timeline.
+    /// Return a tail-windowed and optionally slimmed/filtered snapshot of the timeline.
     pub fn snapshot_with_options(&self, opts: SnapshotOptions) -> TimelineSnapshot {
+        if opts.view == TimelineView::BotPure {
+            let filtered: Vec<TimelineItem> = self
+                .items
+                .iter()
+                .filter(|it| is_bot_pure_item(it))
+                .cloned()
+                .collect();
+            let total_items = filtered.len();
+            let cap = opts
+                .limit_items
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_BOT_PURE_LIMIT_ITEMS);
+            let start_idx = total_items.saturating_sub(cap);
+            return TimelineSnapshot {
+                seq: self.seq,
+                total_items,
+                truncated: start_idx > 0,
+                view: TimelineView::BotPure,
+                items: filtered[start_idx..].to_vec(),
+            };
+        }
         let total_items = self.items.len();
         let start_idx =
             compute_window_start(&self.items, total_items, opts.limit_turns, opts.limit_items);
@@ -349,6 +373,7 @@ impl TimelineProjection {
             seq: self.seq,
             total_items,
             truncated: start_idx > 0,
+            view: TimelineView::Full,
             items,
         }
     }
@@ -361,6 +386,40 @@ impl TimelineProjection {
         before_id: Option<&str>,
         opts: SnapshotOptions,
     ) -> TimelineHistoryPage {
+        if opts.view == TimelineView::BotPure {
+            let filtered: Vec<TimelineItem> = self
+                .items
+                .iter()
+                .filter(|it| is_bot_pure_item(it))
+                .cloned()
+                .collect();
+            let total_items = filtered.len();
+            let end_idx = match before_id {
+                Some(id) => match filtered.iter().position(|it| it.id == id) {
+                    Some(idx) => idx,
+                    None => {
+                        return TimelineHistoryPage {
+                            session_id: session_id.to_owned(),
+                            items: Vec::new(),
+                            total_items,
+                            has_more: false,
+                        };
+                    }
+                },
+                None => total_items,
+            };
+            let cap = opts
+                .limit_items
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_BOT_PURE_LIMIT_ITEMS);
+            let start_idx = end_idx.saturating_sub(cap);
+            return TimelineHistoryPage {
+                session_id: session_id.to_owned(),
+                items: filtered[start_idx..end_idx].to_vec(),
+                total_items,
+                has_more: start_idx > 0,
+            };
+        }
         let total_items = self.items.len();
         let end_idx = match before_id {
             Some(id) => match self.items.iter().position(|it| it.id == id) {
@@ -427,6 +486,64 @@ impl TimelineProjection {
             self.persist_patch(&patch);
         }
         (idx, patch)
+    }
+
+    /// Append a first-class explicit `BotSay` item into the session timeline (deduped by
+    /// `message_id`), persisted to `timeline.jsonl` and returned as a live `TimelinePatch`.
+    pub fn push_bot_say(
+        &mut self,
+        message_id: String,
+        text: String,
+        title: Option<String>,
+        level: Option<String>,
+        goal_id: Option<String>,
+        ts_override: Option<String>,
+    ) -> Option<TimelinePatch> {
+        if self.items.iter().any(|it| {
+            matches!(
+                &it.kind,
+                TimelineItemKind::BotSay { message_id: existing, .. } if existing == &message_id
+            )
+        }) {
+            return None;
+        }
+        let seq = self.bump_seq();
+        let ts = ts_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(now_rfc3339);
+        let item = TimelineItem {
+            seq,
+            id: format!("botsay-{message_id}"),
+            ts,
+            kind: TimelineItemKind::BotSay {
+                message_id,
+                text,
+                title,
+                level,
+                goal_id,
+            },
+        };
+        self.items.push(item.clone());
+        let patch = TimelinePatch::Append { item };
+        self.persist_patch(&patch);
+        Some(patch)
+    }
+
+    /// Append a first-class `BotRollover` shift-handoff divider linking to `from_session_id`.
+    pub fn push_bot_rollover(
+        &mut self,
+        from_session_id: String,
+        note: Option<String>,
+    ) -> TimelinePatch {
+        let id = self.next_id("rollover");
+        let (_, patch) = self.append_item(
+            id,
+            TimelineItemKind::BotRollover {
+                from_session_id,
+                note,
+            },
+        );
+        patch
     }
 
     /// Clear the timeline and emit a `Reset` patch.
@@ -1540,25 +1657,51 @@ fn sanitize_patch_for_journal(patch: &TimelinePatch) -> TimelinePatch {
     }
 }
 
+/// Maximum pure human ↔ Bot items retained from older turns when compacting `timeline.jsonl`
+/// so long-running bots with many background wakeups never lose historical human/BotSay messages.
+const MAX_JOURNAL_PRESERVED_BOT_PURE_ITEMS: usize = 500;
+
+fn is_bot_session_timeline(items: &[TimelineItem]) -> bool {
+    items.iter().any(|it| match &it.kind {
+        TimelineItemKind::BotSay { .. } | TimelineItemKind::BotRollover { .. } => true,
+        TimelineItemKind::UserMessage {
+            origin: Some(workbench_proto::PromptOrigin::Workflow { run_id, .. }),
+            ..
+        } => run_id.starts_with("bot:"),
+        _ => false,
+    })
+}
+
 fn bound_items_for_journal(items: &[TimelineItem], max_turns: usize) -> Vec<TimelineItem> {
-    let slice = if max_turns == 0 {
-        items
-    } else {
-        let user_positions: Vec<usize> = items
+    if max_turns == 0 {
+        return items.iter().map(sanitize_item_for_journal).collect();
+    }
+    let user_positions: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| matches!(it.kind, TimelineItemKind::UserMessage { .. }).then_some(i))
+        .collect();
+    if user_positions.len() <= max_turns {
+        return items.iter().map(sanitize_item_for_journal).collect();
+    }
+    let cut_idx = user_positions[user_positions.len() - max_turns];
+    if !is_bot_session_timeline(items) {
+        return items[cut_idx..]
             .iter()
-            .enumerate()
-            .filter_map(|(i, it)| {
-                matches!(it.kind, TimelineItemKind::UserMessage { .. }).then_some(i)
-            })
+            .map(sanitize_item_for_journal)
             .collect();
-        if user_positions.len() <= max_turns {
-            items
-        } else {
-            let cut_idx = user_positions[user_positions.len() - max_turns];
-            &items[cut_idx..]
-        }
-    };
-    slice.iter().map(sanitize_item_for_journal).collect()
+    }
+    let mut preserved_pure: Vec<TimelineItem> = items[..cut_idx]
+        .iter()
+        .filter(|it| is_bot_pure_item(it))
+        .map(sanitize_item_for_journal)
+        .collect();
+    if preserved_pure.len() > MAX_JOURNAL_PRESERVED_BOT_PURE_ITEMS {
+        let drop_n = preserved_pure.len() - MAX_JOURNAL_PRESERVED_BOT_PURE_ITEMS;
+        preserved_pure.drain(..drop_n);
+    }
+    preserved_pure.extend(items[cut_idx..].iter().map(sanitize_item_for_journal));
+    preserved_pure
 }
 
 fn apply_patch_to_vec(
@@ -2417,6 +2560,7 @@ mod tests {
             limit_turns: Some(2),
             limit_items: Some(120),
             slim: true,
+            view: TimelineView::Full,
         };
         let snap = tl.snapshot_with_options(opts);
         assert_eq!(snap.total_items, 16);
@@ -2773,5 +2917,178 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(diverged.items().len(), 6);
+    }
+
+    #[test]
+    fn bot_pure_filters_before_slicing_preserves_steering_and_paginates() {
+        let mut tl = TimelineProjection::new();
+        // Mix 12 background workflow turns with 3 human prompts (one steered into a workflow turn)
+        // and 3 BotSay replies + 1 BotRollover divider.
+        tl.push_bot_rollover("s-prev-0".into(), Some("Fresh shift".into()));
+        for i in 0..12 {
+            tl.push_user_message_with_origin(
+                "main",
+                format!("[Bot Wakeup Event] tick {i}"),
+                Some(workbench_proto::PromptOrigin::Workflow {
+                    run_id: "bot:demo".into(),
+                    step: format!("ev_{i}"),
+                }),
+                false,
+                Vec::new(),
+            );
+            tl.on_tool_start("main", &format!("tc-{i}"), "msh", "ls", None);
+            tl.on_tool_end("main", &format!("tc-{i}"), 0, i as u64 + 1, 5);
+            tl.push_text_delta("main", "internal hidden note");
+            tl.finalize_assistant("main");
+            if i == 1 {
+                tl.push_user_message_with_origin(
+                    "main",
+                    "human normal 1",
+                    Some(workbench_proto::PromptOrigin::Human),
+                    false,
+                    Vec::new(),
+                );
+                let p = tl.push_bot_say(
+                    "bm_1".into(),
+                    "reply 1".into(),
+                    None,
+                    Some("ambient".into()),
+                    None,
+                    None,
+                );
+                assert!(p.is_some());
+                // Duplicate message_id must be ignored.
+                assert!(
+                    tl.push_bot_say("bm_1".into(), "dup".into(), None, None, None, None)
+                        .is_none()
+                );
+            }
+            if i == 6 {
+                // Human steers directly into an active background workflow turn!
+                tl.push_user_message_with_origin(
+                    "main",
+                    "human steered mid-workflow",
+                    Some(workbench_proto::PromptOrigin::Human),
+                    true,
+                    Vec::new(),
+                );
+                assert!(
+                    tl.push_bot_say(
+                        "bm_2".into(),
+                        "reply 2".into(),
+                        Some("Update".into()),
+                        Some("interrupt".into()),
+                        Some("g_1".into()),
+                        None,
+                    )
+                    .is_some()
+                );
+            }
+            if i == 11 {
+                tl.push_user_message_with_origin(
+                    "main",
+                    "human normal 3",
+                    Some(workbench_proto::PromptOrigin::Human),
+                    false,
+                    Vec::new(),
+                );
+                assert!(
+                    tl.push_bot_say("bm_3".into(), "reply 3".into(), None, None, None, None)
+                        .is_some()
+                );
+            }
+        }
+
+        // Even with limit_turns=1 (which in Full view would drop everything before tick 11),
+        // BotPure ignores limit_turns, filters FIRST, and slices pure items cleanly!
+        let snap = tl.snapshot_with_options(SnapshotOptions {
+            limit_turns: Some(1),
+            limit_items: Some(4),
+            slim: true,
+            view: TimelineView::BotPure,
+        });
+        assert_eq!(snap.view, TimelineView::BotPure);
+        assert_eq!(snap.total_items, 7); // 1 rollover + 3 human + 3 botsay
+        assert!(snap.truncated);
+        assert_eq!(snap.items.len(), 4);
+        assert!(matches!(
+            &snap.items[0].kind,
+            TimelineItemKind::UserMessage { text, steering: true, .. } if text == "human steered mid-workflow"
+        ));
+        assert!(matches!(
+            &snap.items[1].kind,
+            TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_2"
+        ));
+        assert!(matches!(
+            &snap.items[2].kind,
+            TimelineItemKind::UserMessage { text, .. } if text == "human normal 3"
+        ));
+        assert!(matches!(
+            &snap.items[3].kind,
+            TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_3"
+        ));
+
+        // Backward pagination from the first item in `snap` returns the earlier 3 pure items!
+        let page = tl.history_before(
+            "s-demo",
+            Some(&snap.items[0].id),
+            SnapshotOptions {
+                limit_turns: None,
+                limit_items: Some(4),
+                slim: true,
+                view: TimelineView::BotPure,
+            },
+        );
+        assert_eq!(page.total_items, 7);
+        assert!(!page.has_more);
+        assert_eq!(page.items.len(), 3);
+        assert!(matches!(
+            &page.items[0].kind,
+            TimelineItemKind::BotRollover { from_session_id, .. } if from_session_id == "s-prev-0"
+        ));
+        assert!(matches!(
+            &page.items[1].kind,
+            TimelineItemKind::UserMessage { text, .. } if text == "human normal 1"
+        ));
+        assert!(matches!(
+            &page.items[2].kind,
+            TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_1"
+        ));
+    }
+
+    #[test]
+    fn journal_compaction_preserves_older_bot_pure_items_beyond_turn_cap() {
+        let mut tl = TimelineProjection::new();
+        tl.push_user_message_with_origin(
+            "main",
+            "ancient human question",
+            Some(workbench_proto::PromptOrigin::Human),
+            false,
+            Vec::new(),
+        );
+        tl.push_bot_say("bm_old".into(), "ancient bot reply".into(), None, None, None, None);
+        for i in 0..10 {
+            tl.push_user_message_with_origin(
+                "main",
+                format!("bg wake {i}"),
+                Some(workbench_proto::PromptOrigin::Workflow {
+                    run_id: "bot:x".into(),
+                    step: format!("ev_{i}"),
+                }),
+                false,
+                Vec::new(),
+            );
+            tl.push_text_delta("main", "bg output");
+            tl.finalize_assistant("main");
+        }
+        let bounded = bound_items_for_journal(tl.items(), 3);
+        assert!(bounded.iter().any(|it| matches!(
+            &it.kind,
+            TimelineItemKind::UserMessage { text, .. } if text == "ancient human question"
+        )));
+        assert!(bounded.iter().any(|it| matches!(
+            &it.kind,
+            TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_old"
+        )));
     }
 }

@@ -8,7 +8,7 @@ use anix_proto::trace::ContextWatermark;
 use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{BackendCapabilities, ModelOptionInfo};
-use crate::timeline::{TimelinePatch, TimelineSnapshot};
+use crate::timeline::{TimelinePatch, TimelineSnapshot, TimelineView, filter_patches_for_view};
 use crate::{
     ApprovalDecision, ApprovalPolicy, ApprovalSummary, ElicitationDecision, ElicitationSummary,
     PlanStep,
@@ -1218,6 +1218,8 @@ pub enum ClientCommand {
         limit_items: Option<usize>,
         #[serde(default)]
         slim: bool,
+        #[serde(default)]
+        view: TimelineView,
     },
     /// Send a user prompt (queued by default when busy, or steered via native channel when `delivery=Steer`).
     SendPrompt {
@@ -1403,6 +1405,35 @@ pub enum ServerEvent {
         session_id: Option<String>,
         message: String,
     },
+}
+
+/// Apply view-level filtering to an outbound [`ServerEvent`].
+///
+/// For `TimelineView::BotPure`, `TimelinePatches` containing only hidden tool/reasoning/assistant
+/// mutations are suppressed (`None`) so pure Bot chat subscribers receive zero hidden traffic,
+/// while `WorkersUpdated`, `DraftUpdated`, `ApprovalRequested`, `ElicitationRequested`, and
+/// `BotSay`/`BotRollover`/human `UserMessage` patches flow untouched.
+pub fn filter_server_event_for_view(ev: ServerEvent, view: TimelineView) -> Option<ServerEvent> {
+    if view == TimelineView::Full {
+        return Some(ev);
+    }
+    match ev {
+        ServerEvent::TimelinePatches {
+            session_id,
+            patches,
+        } => {
+            let filtered = filter_patches_for_view(&patches, view);
+            if filtered.is_empty() {
+                None
+            } else {
+                Some(ServerEvent::TimelinePatches {
+                    session_id,
+                    patches: filtered,
+                })
+            }
+        }
+        other => Some(other),
+    }
 }
 
 /// Frames streamed from the `anix-agent` host daemon to attached frontends over a local socket.

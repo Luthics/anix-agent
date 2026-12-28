@@ -47,7 +47,8 @@ pub use protocol::{
     HostFrame, HostInfo, InstallAcpProfileRequest, InstallAcpProfileResponse, PROTOCOL_VERSION,
     ParsedSendTarget, PromptDelivery, PromptOrigin, QueuedPromptSnapshot, RemoteChildRef,
     ServerEvent, SessionListItem, SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto,
-    WalTreeResponse, WorkerSnapshot, extract_framed_prompt, format_bot_send_id,
+    WalTreeResponse, WorkerSnapshot, extract_framed_prompt, filter_server_event_for_view,
+    format_bot_send_id,
     format_model_prompt, is_active_delegate_activity, is_active_mcp_tool_activity,
     is_delegated_session_item, is_edge_device_peer, is_light_iot_peer, parse_send_target,
     resolve_active_mcp_caller_session_id, resolve_delegated_parent_session_id,
@@ -58,9 +59,10 @@ pub use time::{
 };
 pub use tool_norm::{parse_acp_cost_usd, parse_acp_usage_value};
 pub use timeline::{
-    DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
-    TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot, ToolCallDetail, ToolCallMeta,
-    ToolCategory, ToolChipTone, ToolParamChip,
+    DEFAULT_BOT_PURE_LIMIT_ITEMS, DeltaField, NoticeSeverity, SnapshotOptions,
+    TimelineHistoryPage, TimelineItem, TimelineItemKind, TimelineMedia, TimelinePatch,
+    TimelineSnapshot, TimelineView, ToolCallDetail, ToolCallMeta, ToolCategory, ToolChipTone,
+    ToolParamChip, filter_patches_for_view, is_bot_pure_item,
 };
 pub use visual_ui::{
     ANIX_UI_DISABLE_PROMPT, ANIX_UI_SPEC_PROMPT, ANIX_UI_SPEC_VERSION, strip_anix_ui_spec_prefix,

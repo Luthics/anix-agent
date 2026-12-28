@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'bun:test';
-import { projectBotPureChat } from '../src/lib/botChatProjection';
+import {
+  projectBotChat,
+  projectBotNativeTimeline,
+  projectBotPureChat,
+} from '../src/lib/botChatProjection';
 import type { BotMessageDto, SessionSnapshot } from '../src/types';
 
 function makeSnapshot(items: SessionSnapshot['timeline']['items'], busy = false): SessionSnapshot {
@@ -220,5 +224,88 @@ describe('projectBotPureChat', () => {
     expect(res.entries.map((e) => e.kind)).toEqual(['user', 'assistant', 'rollover', 'user']);
     expect(res.showWorkingIndicator).toBe(true);
     expect(res.workingInBackground).toBe(false);
+  });
+
+  it('preserves human steering messages injected into active background workflow turns (legacy fallback)', () => {
+    const snap = makeSnapshot([
+      {
+        seq: 1,
+        id: 'bg-wf-1',
+        ts: '2026-12-28T10:00:00Z',
+        kind: 'user_message',
+        worker_id: 'main',
+        text: '[Bot Wakeup Event]\nscheduled check',
+        origin: { kind: 'workflow', run_id: 'bot:hm-opt', step: 'ev_1' },
+      },
+      {
+        seq: 2,
+        id: 'msg-83',
+        ts: '2026-12-28T10:00:05Z',
+        kind: 'user_message',
+        worker_id: 'main',
+        text: 'stop optimizing and report metrics now',
+        origin: { kind: 'human' },
+        steering: true,
+      },
+      {
+        seq: 3,
+        id: 'bg-a1',
+        ts: '2026-12-28T10:00:09Z',
+        kind: 'assistant_message',
+        worker_id: 'main',
+        text: 'internal only',
+      },
+    ]);
+
+    const res = projectBotPureChat([], snap);
+    expect(res.hiddenBackgroundTurns).toBe(1);
+    expect(res.entries.map((e) => e.kind)).toEqual(['user']);
+    expect(res.entries[0]?.text).toBe('stop optimizing and report metrics now');
+  });
+
+  it('projects native server-filtered view=bot_pure snapshots in a single pass preserving exact item IDs', () => {
+    const snap = makeSnapshot([
+      {
+        seq: 1,
+        id: 'rollover-1',
+        ts: '2026-12-28T10:00:00Z',
+        kind: 'bot_rollover',
+        from_session_id: 's-prev',
+        note: 'Fresh shift',
+      },
+      {
+        seq: 2,
+        id: 'msg-83',
+        ts: '2026-12-28T10:01:00Z',
+        kind: 'user_message',
+        worker_id: 'main',
+        text: 'steered prompt',
+        origin: { kind: 'human' },
+        steering: true,
+      },
+      {
+        seq: 3,
+        id: 'botsay-bm_99',
+        ts: '2026-12-28T10:01:04Z',
+        kind: 'bot_say',
+        message_id: 'bm_99',
+        text: 'Got it, metrics attached.',
+        title: 'Metrics',
+        level: 'interrupt',
+        goal_id: 'g_42',
+      },
+    ]);
+    snap.timeline.view = 'bot_pure';
+
+    const res = projectBotChat([], snap);
+    expect(res).toEqual(projectBotNativeTimeline(snap));
+    expect(res.entries.map((e) => [e.kind, e.id])).toEqual([
+      ['rollover', 'rollover-1'],
+      ['user', 'msg-83'],
+      ['proactive', 'botsay-bm_99'],
+    ]);
+    const proactive = res.entries[2];
+    expect(proactive?.kind === 'proactive' ? proactive.goalId : null).toBe('g_42');
+    expect(proactive?.kind === 'proactive' ? proactive.title : null).toBe('Metrics');
   });
 });

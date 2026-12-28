@@ -70,16 +70,87 @@ function isHumanOrigin(item: Extract<TimelineItem, { kind: 'user_message' }>): b
 }
 
 /**
+ * Fast single-pass projection for native server-filtered `TimelineView::BotPure` snapshots
+ * (`snapshot.timeline.view === 'bot_pure'`). Preserves exact `TimelineItem.id` keys so virtualizer
+ * rows and "Show earlier history" scroll anchoring stay 100% unified with regular chat.
+ */
+export function projectBotNativeTimeline(snapshot: SessionSnapshot): BotPureChatProjection {
+  const entries: BotFeedEntry[] = [];
+  let lastWasHuman = false;
+  for (const it of snapshot.timeline.items) {
+    if (it.kind === 'user_message') {
+      if (!isHumanOrigin(it)) continue;
+      if (!it.text.trim() && !(it.media && it.media.length > 0)) continue;
+      entries.push({
+        kind: 'user',
+        id: it.id,
+        text: it.text,
+        ts: it.ts,
+        sortMs: parseTsMs(it.ts),
+        media: it.media,
+      });
+      lastWasHuman = true;
+    } else if (it.kind === 'bot_say') {
+      entries.push({
+        kind: 'proactive',
+        id: it.id,
+        text: it.text,
+        title: it.title,
+        level: it.level,
+        goalId: it.goal_id,
+        ts: it.ts,
+        sortMs: parseTsMs(it.ts),
+      });
+      lastWasHuman = false;
+    } else if (it.kind === 'bot_rollover') {
+      entries.push({
+        kind: 'rollover',
+        id: it.id,
+        text: it.note ?? '',
+        ts: it.ts,
+        sortMs: parseTsMs(it.ts),
+        previousSessionId: it.from_session_id || null,
+        sessionId: snapshot.session_id,
+      });
+      lastWasHuman = false;
+    }
+  }
+  const isBusy = Boolean(snapshot.workers.some((w) => w.busy));
+  return {
+    entries,
+    hiddenBackgroundTurns: 0,
+    showWorkingIndicator: isBusy,
+    workingInBackground: isBusy && !lastWasHuman,
+  };
+}
+
+/**
+ * Unified entry point for Bot chat rendering:
+ * - On upgraded nodes (`snapshot.timeline.view === 'bot_pure'`), runs a single O(N) pass over
+ *   server-filtered native items (`UserMessage`, `BotSay`, `BotRollover`).
+ * - On older Hive nodes lacking `view=bot_pure`, gracefully falls back to `projectBotPureChat`.
+ */
+export function projectBotChat(
+  botMessages: readonly BotMessageDto[],
+  snapshot: SessionSnapshot | null,
+): BotPureChatProjection {
+  if (snapshot?.timeline.view === 'bot_pure') {
+    return projectBotNativeTimeline(snapshot);
+  }
+  return projectBotPureChat(botMessages, snapshot);
+}
+
+/**
  * Pure projection for the Bot's ultra-clean daily conversation view (Silent-by-Default · Explicit
- * `bot say` Only).
+ * `bot say` Only) — used as backward-compatible fallback for older Hive nodes without `view=bot_pure`.
  *
  * Rules:
  * 1. Preserves archived human/bot entries and subtle Roll-over dividers from `botMessages`.
  * 2. Shows ONLY explicit Bot-to-Human messages sent via `anix-agent bot say` (`kind === 'proactive'`),
  *    supporting multiple real-time messages within a single long-running turn.
- * 3. From the active underlying `SessionSnapshot`, keeps ONLY direct human `user_message`s
- *    (including mid-turn steering messages). Raw `assistant_message`, `reasoning`, `tool_call`,
- *    and background wakeup envelopes stay strictly hidden inside the underlying debug session.
+ * 3. From the active underlying `SessionSnapshot`, keeps ALL direct human `user_message`s
+ *    (including mid-turn steering messages steered into a background workflow turn!). Raw
+ *    `assistant_message`, `reasoning`, `tool_call`, and background wakeup envelopes stay hidden.
  */
 export function projectBotPureChat(
   botMessages: readonly BotMessageDto[],
@@ -174,9 +245,10 @@ export function projectBotPureChat(
 
       if (!isDirectHumanTurn) {
         hiddenBackgroundTurns += 1;
-        continue;
       }
 
+      // Always extract EVERY direct human `user_message` in the turn, INCLUDING mid-turn
+      // steering messages steered into an active background workflow/agent turn!
       for (const it of turn) {
         if (it.kind === 'user_message' && isHumanOrigin(it)) {
           if (it.text.trim() || (it.media && it.media.length > 0)) {
@@ -188,6 +260,9 @@ export function projectBotPureChat(
               sortMs: parseTsMs(it.ts),
               media: it.media,
             });
+            if (tIdx === rawTurns.length - 1) {
+              lastTurnWasHuman = true;
+            }
           }
         }
       }

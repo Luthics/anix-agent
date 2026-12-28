@@ -1513,18 +1513,15 @@ export function App() {
       const normalizedActiveNode =
         activeNodeId && activeNodeId !== localGatewayId ? activeNodeId : null;
       if (normalizedHost === normalizedActiveNode) {
-        if (snapshot?.session_id !== sessionId) {
-          selectSession(sessionId);
-        }
+        selectSession(sessionId, { view: 'bot_pure' });
       } else {
-        primeTargetSession(normalizedHost, sessionId);
+        primeTargetSession(normalizedHost, sessionId, 'bot_pure');
         handleSwitchNode(normalizedHost, true);
       }
     },
     [
       localGatewayId,
       activeNodeId,
-      snapshot?.session_id,
       selectSession,
       primeTargetSession,
       handleSwitchNode,
@@ -1674,12 +1671,12 @@ export function App() {
       setMobileTab('chat');
       setMobileSurface('detail');
       if (hostNodeId === activeNodeId) {
-        selectSession(sessionId);
+        selectSession(sessionId, { view: 'full' });
         handleChangeView('chat');
       } else {
         // Prime the exact target session BEFORE switching nodes so `ws.onopen` subscribes
         // directly to `sessionId` without flashing the node's default session first.
-        primeTargetSession(hostNodeId, sessionId);
+        primeTargetSession(hostNodeId, sessionId, 'full');
         handleSwitchNode(hostNodeId);
         handleChangeView('chat');
       }
@@ -2743,7 +2740,7 @@ export function App() {
             liveChatBound={false}
             liveOverlaysSlot={null}
             liveComposerSlot={null}
-            refreshTick={botRefreshTick + notifications.length}
+            refreshTick={botRefreshTick}
             sessionQuestions={sessionQuestions}
             onRespondSessionQuestion={handleRespondSessionQuestion}
             onSendFirstBotMessage={handleSendFirstBotMessage}
@@ -3272,7 +3269,9 @@ export function App() {
             })}
             onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
             onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}
-            refreshTick={botRefreshTick + notifications.length}
+            loadingEarlier={loadingEarlier}
+            onLoadEarlier={loadEarlierHistory}
+            refreshTick={botRefreshTick}
             sessionQuestions={sessionQuestions}
             onRespondSessionQuestion={handleRespondSessionQuestion}
             onSendFirstBotMessage={handleSendFirstBotMessage}

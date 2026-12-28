@@ -234,7 +234,8 @@
       ],
       "seq": 3,
       "total_items": 3,
-      "truncated": false
+      "truncated": false,
+      "view": "full"
     },
     "title": "Build Harness",
     "workers": [

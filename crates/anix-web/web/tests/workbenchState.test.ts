@@ -10,12 +10,21 @@ import {
   setActiveApiNode,
 } from '../src/api';
 import {
+  BOT_PURE_ITEM_CAP,
   applyTimelinePatches,
   coalescePendingPatches,
   compactLiveTimeline,
   decodeWsMessageData,
   preserveHydratedItems,
+  snapshotCacheKey,
 } from '../src/hooks/useWorkbench';
+import {
+  clearBotDetailCache,
+  evictCachedBotDetail,
+  getCachedBotDetail,
+  setCachedBotDetail,
+  updateCachedBotDetail,
+} from '../src/lib/botDetailCache';
 import { copyTextToClipboard } from '../src/lib/clipboard';
 import type { SessionListItem, TimelineItem } from '../src/types';
 
@@ -298,5 +307,35 @@ describe('api.ts URL helpers & ETag/error handling', () => {
   test('copyTextToClipboard degrades safely when clipboard and DOM are absent', async () => {
     const ok = await copyTextToClipboard('hello');
     expect(ok).toBe(false);
+  });
+
+  test('snapshotCacheKey isolates full and bot_pure views for the same (node, session)', () => {
+    expect(BOT_PURE_ITEM_CAP).toBe(40);
+    const fullKey = snapshotCacheKey('debian-dev', 's-bot-1', 'full');
+    const pureKey = snapshotCacheKey('debian-dev', 's-bot-1', 'bot_pure');
+    const localDefault = snapshotCacheKey(null, 's-bot-1');
+    expect(fullKey).toBe('debian-dev:s-bot-1:full');
+    expect(pureKey).toBe('debian-dev:s-bot-1:bot_pure');
+    expect(fullKey).not.toBe(pureKey);
+    expect(localDefault).toBe('__local__:s-bot-1:full');
+  });
+
+  test('botDetailCache caches, updates, and evicts per-(node, botId) across remounts', () => {
+    clearBotDetailCache();
+    const fakeDetail = {
+      bot: { id: 'anix-agent', name: 'Anix Agent' },
+      unread_count: 2,
+      messages: [],
+    } as any;
+    setCachedBotDetail('debian-dev', 'anix-agent', fakeDetail);
+    expect(getCachedBotDetail('debian-dev', 'anix-agent')?.bot.name).toBe('Anix Agent');
+    expect(getCachedBotDetail(null, 'anix-agent')).toBeNull();
+
+    updateCachedBotDetail('debian-dev', 'anix-agent', (prev) => ({ ...prev, unread_count: 0 }));
+    expect(getCachedBotDetail('debian-dev', 'anix-agent')?.unread_count).toBe(0);
+
+    evictCachedBotDetail('debian-dev', 'anix-agent');
+    expect(getCachedBotDetail('debian-dev', 'anix-agent')).toBeNull();
+    clearBotDetailCache();
   });
 });

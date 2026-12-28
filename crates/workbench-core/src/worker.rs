@@ -440,6 +440,7 @@ impl WorkerHandle {
                 limit_turns: Some(30),
                 limit_items: None,
                 slim: false,
+                view: workbench_proto::TimelineView::Full,
             });
         }
 

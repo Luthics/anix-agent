@@ -305,6 +305,7 @@ fn handle_conn(
             limit_turns,
             limit_items,
             slim,
+            view,
         } = cmd
         {
             match engine.subscribe_session_with_options(
@@ -314,6 +315,7 @@ fn handle_conn(
                     limit_turns,
                     limit_items,
                     slim,
+                    view,
                 },
             ) {
                 Ok(frames) => {
@@ -493,6 +495,7 @@ mod tests {
             limit_turns: Some(30),
             limit_items: None,
             slim: false,
+            view: workbench_proto::TimelineView::Full,
         })
         .expect("send Subscribe since_seq");
 
@@ -526,6 +529,7 @@ mod tests {
             limit_turns: Some(30),
             limit_items: None,
             slim: false,
+            view: workbench_proto::TimelineView::Full,
         })
         .expect("send Subscribe stale since_seq");
 
@@ -701,6 +705,7 @@ mod tests {
                 limit_turns: Some(30),
                 limit_items: None,
                 slim: false,
+                view: workbench_proto::TimelineView::Full,
             })
             .expect("send subscribe");
 

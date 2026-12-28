@@ -194,6 +194,24 @@ pub enum TimelineItemKind {
         to_turn: u64,
         summary: String,
     },
+    /// First-class explicit Bot-to-Human reply (`anix-agent bot say`), stored directly in the
+    /// session timeline so Bot chat uses the unified WebSocket / cache / pagination pipeline.
+    BotSay {
+        message_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+    },
+    /// Subtle session roll-over divider linking a fresh Bot shift to its retired predecessor.
+    BotRollover {
+        from_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// Sequence-numbered timeline entry.
@@ -268,12 +286,91 @@ pub enum TimelinePatch {
     },
 }
 
-/// Options controlling timeline tail slicing and slim wire projection.
+/// Default item window for `TimelineView::BotPure` snapshots & backward pagination.
+pub const DEFAULT_BOT_PURE_LIMIT_ITEMS: usize = 40;
+
+/// Wire projection view controlling which timeline items are returned and streamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineView {
+    /// Full underlying workbench transcript (tools, reasoning, assistant text, notices, etc.).
+    #[default]
+    Full,
+    /// Pure human ↔ Bot dialogue stream (human `UserMessage`s incl. steering, `BotSay`, `BotRollover`).
+    BotPure,
+}
+
+impl TimelineView {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::BotPure => "bot_pure",
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("bot_pure") | Some("bot-pure") | Some("botpure") => Self::BotPure,
+            _ => Self::Full,
+        }
+    }
+}
+
+/// Returns `true` when `item` belongs in the pure human ↔ Bot conversation view.
+/// Matches ALL direct human `UserMessage`s (whether `steering` is `true` or `false`),
+/// explicit `BotSay` replies, and `BotRollover` shift dividers.
+pub fn is_bot_pure_item(item: &TimelineItem) -> bool {
+    match &item.kind {
+        TimelineItemKind::UserMessage {
+            origin,
+            text,
+            media,
+            ..
+        } => {
+            let is_human = origin.as_ref().is_none_or(|o| o.is_human());
+            is_human && (!text.trim().is_empty() || !media.is_empty())
+        }
+        TimelineItemKind::BotSay { .. } | TimelineItemKind::BotRollover { .. } => true,
+        _ => false,
+    }
+}
+
+/// Filter outbound `TimelinePatch` frames according to a subscriber's `TimelineView`.
+/// In `BotPure` view, hidden `tool_call`, `reasoning`, `assistant_message`, and `append_delta`
+/// traffic is dropped on the server so clients only receive visible pure dialogue updates.
+pub fn filter_patches_for_view(patches: &[TimelinePatch], view: TimelineView) -> Vec<TimelinePatch> {
+    if view == TimelineView::Full {
+        return patches.to_vec();
+    }
+    let mut out = Vec::new();
+    for patch in patches {
+        match patch {
+            TimelinePatch::Append { item } if is_bot_pure_item(item) => {
+                out.push(TimelinePatch::Append { item: item.clone() });
+            }
+            TimelinePatch::Reset { seq, items } => {
+                out.push(TimelinePatch::Reset {
+                    seq: *seq,
+                    items: items
+                        .iter()
+                        .filter(|it| is_bot_pure_item(it))
+                        .cloned()
+                        .collect(),
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Options controlling timeline tail slicing, slim wire projection, and semantic view filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SnapshotOptions {
     pub limit_turns: Option<usize>,
     pub limit_items: Option<usize>,
     pub slim: bool,
+    pub view: TimelineView,
 }
 
 /// Serializable point-in-time snapshot of a session's timeline.
@@ -287,6 +384,9 @@ pub struct TimelineSnapshot {
     /// True when earlier items were omitted due to tail windowing.
     #[serde(default)]
     pub truncated: bool,
+    /// Wire projection view used to build this snapshot (`full` by default).
+    #[serde(default)]
+    pub view: TimelineView,
 }
 
 /// One backward-paginated slice of earlier timeline items (`GET /api/sessions/{id}/history`).
@@ -296,4 +396,201 @@ pub struct TimelineHistoryPage {
     pub items: Vec<TimelineItem>,
     pub total_items: usize,
     pub has_more: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AgentMessageIntent;
+
+    fn mk_item(id: &str, kind: TimelineItemKind) -> TimelineItem {
+        TimelineItem {
+            seq: 1,
+            id: id.to_owned(),
+            ts: "2026-12-28T10:00:00Z".to_owned(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn bot_pure_filter_keeps_human_including_steering_and_drops_background_and_tools() {
+        let human = mk_item(
+            "u1",
+            TimelineItemKind::UserMessage {
+                worker_id: "main".into(),
+                text: "hello".into(),
+                origin: Some(PromptOrigin::Human),
+                steering: false,
+                media: Vec::new(),
+            },
+        );
+        let human_steer = mk_item(
+            "u2",
+            TimelineItemKind::UserMessage {
+                worker_id: "main".into(),
+                text: "steer during workflow".into(),
+                origin: Some(PromptOrigin::Human),
+                steering: true,
+                media: Vec::new(),
+            },
+        );
+        let legacy_human = mk_item(
+            "u3",
+            TimelineItemKind::UserMessage {
+                worker_id: "main".into(),
+                text: "legacy".into(),
+                origin: None,
+                steering: false,
+                media: Vec::new(),
+            },
+        );
+        let workflow_wake = mk_item(
+            "w1",
+            TimelineItemKind::UserMessage {
+                worker_id: "main".into(),
+                text: "[Bot Wakeup Event]".into(),
+                origin: Some(PromptOrigin::Workflow {
+                    run_id: "bot:test".into(),
+                    step: "ev_1".into(),
+                }),
+                steering: false,
+                media: Vec::new(),
+            },
+        );
+        let peer_msg = mk_item(
+            "a1",
+            TimelineItemKind::UserMessage {
+                worker_id: "main".into(),
+                text: "peer ping".into(),
+                origin: Some(PromptOrigin::Agent {
+                    node_id: None,
+                    session_id: Some("s-1".into()),
+                    hop: 1,
+                    intent: Some(AgentMessageIntent::Notice),
+                    message_id: None,
+                    in_reply_to: None,
+                }),
+                steering: false,
+                media: Vec::new(),
+            },
+        );
+        let bot_say = mk_item(
+            "bs1",
+            TimelineItemKind::BotSay {
+                message_id: "bm_1".into(),
+                text: "done!".into(),
+                title: None,
+                level: Some("ambient".into()),
+                goal_id: None,
+            },
+        );
+        let rollover = mk_item(
+            "r1",
+            TimelineItemKind::BotRollover {
+                from_session_id: "s-prev".into(),
+                note: Some("shift handoff".into()),
+            },
+        );
+        let tool = mk_item(
+            "t1",
+            TimelineItemKind::ToolCall {
+                tool_call_id: "tc1".into(),
+                worker_id: "main".into(),
+                name: "shell".into(),
+                cmd: "ls".into(),
+                input: None,
+                output: None,
+                exit_code: Some(0),
+                turn_id: Some(1),
+                duration_ms: Some(10),
+                running: false,
+                waiting: false,
+                omitted_bytes: None,
+                meta: None,
+            },
+        );
+        let assistant = mk_item(
+            "as1",
+            TimelineItemKind::AssistantMessage {
+                worker_id: "main".into(),
+                text: "internal summary".into(),
+                streaming: false,
+                model: None,
+                provider: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+        );
+
+        assert!(is_bot_pure_item(&human));
+        assert!(is_bot_pure_item(&human_steer));
+        assert!(is_bot_pure_item(&legacy_human));
+        assert!(is_bot_pure_item(&bot_say));
+        assert!(is_bot_pure_item(&rollover));
+        assert!(!is_bot_pure_item(&workflow_wake));
+        assert!(!is_bot_pure_item(&peer_msg));
+        assert!(!is_bot_pure_item(&tool));
+        assert!(!is_bot_pure_item(&assistant));
+
+        let patches = vec![
+            TimelinePatch::Append { item: human.clone() },
+            TimelinePatch::Append { item: tool.clone() },
+            TimelinePatch::AppendDelta {
+                seq: 2,
+                id: "as1".into(),
+                field: DeltaField::AssistantText,
+                delta: "chunk".into(),
+            },
+            TimelinePatch::Append {
+                item: bot_say.clone(),
+            },
+            TimelinePatch::FinishTool {
+                seq: 3,
+                id: "t1".into(),
+                exit_code: 0,
+                turn_id: 1,
+                duration_ms: 5,
+            },
+            TimelinePatch::Reset {
+                seq: 4,
+                items: vec![workflow_wake, human_steer.clone(), assistant, rollover.clone()],
+            },
+        ];
+
+        let filtered = filter_patches_for_view(&patches, TimelineView::BotPure);
+        assert_eq!(filtered.len(), 3);
+        assert!(matches!(&filtered[0], TimelinePatch::Append { item } if item.id == "u1"));
+        assert!(matches!(&filtered[1], TimelinePatch::Append { item } if item.id == "bs1"));
+        match &filtered[2] {
+            TimelinePatch::Reset { seq, items } => {
+                assert_eq!(*seq, 4);
+                let ids: Vec<&str> = items.iter().map(|it| it.id.as_str()).collect();
+                assert_eq!(ids, vec!["u2", "r1"]);
+            }
+            other => panic!("expected Reset patch, got {other:?}"),
+        }
+
+        // Full view passes all patches untouched.
+        assert_eq!(filter_patches_for_view(&patches, TimelineView::Full).len(), patches.len());
+    }
+
+    #[test]
+    fn timeline_view_serde_and_parse_roundtrip() {
+        assert_eq!(TimelineView::default(), TimelineView::Full);
+        assert_eq!(TimelineView::parse_opt(Some("bot_pure")), TimelineView::BotPure);
+        assert_eq!(TimelineView::parse_opt(Some("BOT-PURE")), TimelineView::BotPure);
+        assert_eq!(TimelineView::parse_opt(None), TimelineView::Full);
+        assert_eq!(TimelineView::parse_opt(Some("unknown")), TimelineView::Full);
+        let snap: TimelineSnapshot = serde_json::from_str(r#"{"seq":1,"items":[]}"#).unwrap();
+        assert_eq!(snap.view, TimelineView::Full);
+        let pure_snap = TimelineSnapshot {
+            seq: 2,
+            items: Vec::new(),
+            total_items: 0,
+            truncated: false,
+            view: TimelineView::BotPure,
+        };
+        let encoded = serde_json::to_string(&pure_snap).unwrap();
+        assert!(encoded.contains(r#""view":"bot_pure""#));
+    }
 }

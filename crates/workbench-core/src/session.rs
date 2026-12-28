@@ -177,6 +177,10 @@ pub struct SessionMeta {
     /// (`None` inherits global `AgentConfig::auto_resume_sessions`; `Some(false)` opts out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<bool>,
+    /// Previous session ID in a Bot Session Roll-over chain, enabling seamless backward
+    /// pagination across roll-overs in `TimelineView::BotPure`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_session_id: Option<String>,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -905,6 +909,7 @@ impl SessionStore {
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
             auto_resume: None,
+            prev_session_id: None,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -2305,6 +2310,7 @@ mod tests {
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
             auto_resume: None,
+            prev_session_id: None,
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

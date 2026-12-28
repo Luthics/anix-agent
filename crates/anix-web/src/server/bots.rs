@@ -3082,6 +3082,21 @@ pub(super) async fn api_create_bot_message(
         Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
+    if let Some(sid) = bot
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    {
+        let eng = state.engine.clone();
+        let saved_for_tl = saved.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = eng.push_bot_say(&sid, &saved_for_tl);
+        })
+        .await;
+    }
+
     broadcast_bot_sse(
         &state,
         "bot_message",
@@ -3202,6 +3217,13 @@ pub(super) async fn api_rollover_bot_session(
                 "Started fresh working session".to_owned()
             }
         });
+        if let Some(ref prev_sid) = old_sid {
+            let _ = state_clone.engine.push_bot_rollover(
+                &new_sid,
+                prev_sid,
+                Some(marker_text.clone()),
+            );
+        }
         let mut marker = BotMessage::new(bot.id.clone(), BotMessageKind::Rollover, marker_text);
         marker.previous_session_id = old_sid.clone();
         marker.session_id = Some(new_sid.clone());

@@ -58,7 +58,8 @@ use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
     SessionListItem, SessionSnapshot, SnapshotOptions, TimelineHistoryPage, TimelineItem,
-    TimelinePatch, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
+    TimelinePatch, TimelineView, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
+    filter_server_event_for_view,
 };
 
 const MAX_EVENT_RING: usize = 2048;
@@ -919,6 +920,7 @@ impl WorkbenchEngine {
                 limit_turns,
                 limit_items: None,
                 slim: false,
+                view: TimelineView::Full,
             },
         )
     }
@@ -956,7 +958,9 @@ impl WorkbenchEngine {
                 let replayed: Vec<(u64, ServerEvent)> = ring
                     .iter()
                     .filter(|(seq, ev)| *seq > last_seq && event_matches_session(ev, session_id))
-                    .cloned()
+                    .filter_map(|(seq, ev)| {
+                        filter_server_event_for_view(ev.clone(), opts.view).map(|f| (*seq, f))
+                    })
                     .collect();
                 drop(ring);
                 let _ = self.open_or_get_session_with_options(session_id, opts)?;
@@ -2968,6 +2972,7 @@ impl WorkbenchEngine {
                 limit_turns,
                 limit_items: None,
                 slim: false,
+                view: TimelineView::Full,
             },
         )
     }
@@ -2993,6 +2998,7 @@ impl WorkbenchEngine {
                 limit_turns,
                 limit_items: None,
                 slim: false,
+                view: TimelineView::Full,
             },
         )
     }
@@ -3022,6 +3028,17 @@ impl WorkbenchEngine {
         Ok(snap.session_id)
     }
 
+    fn finalize_snapshot_view(
+        &self,
+        mut snap: SessionSnapshot,
+        opts: SnapshotOptions,
+    ) -> Result<SessionSnapshot, String> {
+        if opts.view == TimelineView::BotPure {
+            snap.timeline = self.build_bot_pure_snapshot(&snap.session_id, opts)?;
+        }
+        Ok(snap)
+    }
+
     fn open_or_get_session_inner(
         &self,
         session_id: &str,
@@ -3030,6 +3047,16 @@ impl WorkbenchEngine {
         spawn_acp: bool,
     ) -> Result<SessionSnapshot, String> {
         let now = Instant::now();
+        let inner_opts = if opts.view == TimelineView::BotPure {
+            SnapshotOptions {
+                limit_turns: None,
+                limit_items: Some(1),
+                slim: true,
+                view: TimelineView::BotPure,
+            }
+        } else {
+            opts
+        };
         // Fast path & cold-load metadata capture under lock (never hold `inner` during disk I/O).
         let (dir, meta, always_allowed, home_dir, native_defaults) = {
             let mut guard = self.lock_inner();
@@ -3057,11 +3084,13 @@ impl WorkbenchEngine {
                         format!("failed to start ACP worker: {err}"),
                     );
                 }
-                return Ok(guard
+                let snap = guard
                     .host
                     .session(session_id)
                     .unwrap()
-                    .snapshot_with_options(now, opts));
+                    .snapshot_with_options(now, inner_opts);
+                drop(guard);
+                return self.finalize_snapshot_view(snap, opts);
             }
 
             let Some((dir, meta)) = guard.host.store.find_session(session_id) else {
@@ -3077,11 +3106,13 @@ impl WorkbenchEngine {
                 if let Some(sess) = guard.host.session_mut(&canonical) {
                     sess.touch_access(now);
                 }
-                return Ok(guard
+                let snap = guard
                     .host
                     .session(&canonical)
                     .unwrap()
-                    .snapshot_with_options(now, opts));
+                    .snapshot_with_options(now, inner_opts);
+                drop(guard);
+                return self.finalize_snapshot_view(snap, opts);
             }
             let always_allowed: HashSet<String> = guard
                 .host
@@ -3143,11 +3174,13 @@ impl WorkbenchEngine {
             if let Some(s) = guard.host.session_mut(&canonical_id) {
                 s.touch_access(now);
             }
-            return Ok(guard
+            let snap = guard
                 .host
                 .session(&canonical_id)
                 .unwrap()
-                .snapshot_with_options(now, opts));
+                .snapshot_with_options(now, inner_opts);
+            drop(guard);
+            return self.finalize_snapshot_view(snap, opts);
         }
         sess.timeline.set_journal_sink(guard.journal_tx.clone());
         seed_acp_capabilities_from_cache(&mut sess, &guard.host.models_cache);
@@ -3171,8 +3204,9 @@ impl WorkbenchEngine {
             .host
             .session(&id)
             .unwrap()
-            .snapshot_with_options(now, opts);
+            .snapshot_with_options(now, inner_opts);
         drop(guard);
+        let snap = self.finalize_snapshot_view(snap, opts)?;
         if focus {
             self.emit(ServerEvent::SessionsChanged);
         }
@@ -3186,6 +3220,9 @@ impl WorkbenchEngine {
         before_id: Option<&str>,
         opts: SnapshotOptions,
     ) -> Result<TimelineHistoryPage, String> {
+        if opts.view == TimelineView::BotPure {
+            return self.get_bot_pure_history(session_id, before_id, opts);
+        }
         {
             let guard = self.lock_inner();
             if let Some(sess) = guard.host.session(session_id) {
@@ -4503,6 +4540,7 @@ impl WorkbenchEngine {
                 limit_turns,
                 limit_items,
                 slim,
+                view,
                 ..
             } => {
                 let snap = self.open_or_get_session_with_options(
@@ -4511,6 +4549,7 @@ impl WorkbenchEngine {
                         limit_turns,
                         limit_items,
                         slim,
+                        view,
                     },
                 )?;
                 Ok(Some(ServerEvent::Snapshot {
@@ -6494,6 +6533,8 @@ mod journal_writer_tests {
     }
 }
 
+#[path = "engine/bot_pure.rs"]
+mod bot_pure;
 #[path = "engine/delegation.rs"]
 mod delegation;
 pub use delegation::{IdempotentMessageBegin, SessionDeliveryProbe};

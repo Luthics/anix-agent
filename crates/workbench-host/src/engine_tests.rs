@@ -152,6 +152,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         visual_ui_spec_version: 0,
         injected_contexts: std::collections::BTreeMap::new(),
         auto_resume: None,
+        prev_session_id: None,
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
         approval_policy: ApprovalPolicy::Auto,
@@ -1765,6 +1766,267 @@ fn human_submit_bumps_empty_draft_rev_blocks_late_set_draft_and_dedups_client_me
         }
     }
     assert!(saw_clear_rev1, "expected DraftUpdated(text='', rev=1) broadcast");
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history() {
+    use workbench_core::bots::{BotMessage, BotMessageKind, BotSpec, BotStore};
+    use workbench_proto::{
+        CreateSessionRequest, PromptOrigin, SnapshotOptions, TimelineItemKind, TimelinePatch,
+        TimelineView, filter_server_event_for_view,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("ax-bot-pure-{}", Uuid::new_v4().simple()));
+    let fake_anix = tmp.join("fake-anix.sh");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bots_root = tmp.join("bots");
+    let bot_store = BotStore::open(bots_root);
+
+    std::fs::write(&fake_anix, "#!/bin/sh\nsleep 0.05\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Ask),
+    })
+    .expect("engine init");
+
+    // 1. Create shift 1 session (`s1`) for bot `curator` with mixed workflow/tool/human/steer items.
+    let s1 = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            title: Some("[bot] Curator".into()),
+            source: Some("bot:curator".into()),
+            ..Default::default()
+        })
+        .expect("create s1");
+    let s1_id = s1.session_id.clone();
+
+    let mut spec = BotSpec::new("curator", "Curator").expect("bot spec");
+    spec.session_id = Some(s1_id.clone());
+    bot_store.save(&spec).unwrap();
+
+    // Populate s1 timeline directly: workflow wake + tool + human prompt + steered human prompt.
+    {
+        let mut guard = engine.lock_inner();
+        let sess = guard.host.session_mut(&s1_id).unwrap();
+        sess.timeline.push_user_message_with_origin(
+            "main",
+            "[Bot Wakeup Event] cron tick",
+            Some(PromptOrigin::Workflow {
+                run_id: "bot:curator".into(),
+                step: "ev_0".into(),
+            }),
+            false,
+            Vec::new(),
+        );
+        sess.timeline
+            .on_tool_start("main", "tc-hidden", "msh", "ls /shared", None);
+        sess.timeline.on_tool_end("main", "tc-hidden", 0, 1, 8);
+        sess.timeline.push_user_message_with_origin(
+            "main",
+            "steered question in shift 1",
+            Some(PromptOrigin::Human),
+            true,
+            Vec::new(),
+        );
+        // Set deterministic timestamps so legacy merge ordering is testable.
+        // Push an older human message via BotStore archive AND a legacy pre-upgrade `Proactive`
+        // message that does NOT yet exist in s1's `timeline.jsonl`.
+    }
+
+    // Legacy `messages.jsonl` entries:
+    // - one pre-chain legacy `ArchiveUser` (from an ancient retired session `s0`)
+    // - one legacy `Proactive` (`bm_legacy_s1`) belonging to `s1` NOT yet in `s1`'s timeline
+    let mut legacy_s0_user =
+        BotMessage::new("curator", BotMessageKind::ArchiveUser, "ancient shift 0 msg");
+    legacy_s0_user.id = "bm_arch_0".into();
+    legacy_s0_user.session_id = Some("s-ancient-0".into());
+    legacy_s0_user.ts = "2026-12-27T09:00:00Z".into();
+    legacy_s0_user.created_at_unix = 1_798_362_000;
+    bot_store.append_message(&legacy_s0_user).unwrap();
+
+    let mut legacy_s1_say = BotMessage::new(
+        "curator",
+        BotMessageKind::Proactive,
+        "legacy bot say from shift 1",
+    );
+    legacy_s1_say.id = "bm_legacy_s1".into();
+    legacy_s1_say.session_id = Some(s1_id.clone());
+    legacy_s1_say.ts = "2026-12-28T23:59:59Z".into();
+    legacy_s1_say.created_at_unix = 1_798_502_399;
+    bot_store.append_message(&legacy_s1_say).unwrap();
+
+    // Also push a native `BotSay` on `s1` and verify live WS broadcast + dedup!
+    let mut rx = engine.subscribe_events();
+    let mut native_s1_say = BotMessage::new(
+        "curator",
+        BotMessageKind::Proactive,
+        "native bot say in shift 1",
+    );
+    native_s1_say.id = "bm_native_s1".into();
+    native_s1_say.session_id = Some(s1_id.clone());
+    bot_store.append_message(&native_s1_say).unwrap();
+    assert!(engine.push_bot_say(&s1_id, &native_s1_say).unwrap());
+    // Duplicate push must return Ok(false) and not duplicate.
+    assert!(!engine.push_bot_say(&s1_id, &native_s1_say).unwrap());
+
+    // Confirm broadcast included BotSay patch, and BotPure filter passes BotSay while dropping hidden tools.
+    let mut saw_bot_say_broadcast = false;
+    while let Ok((_, ev)) = rx.try_recv() {
+        if let Some(ServerEvent::TimelinePatches {
+            session_id,
+            patches,
+        }) = filter_server_event_for_view(ev, TimelineView::BotPure)
+            && session_id == s1_id
+            && patches.iter().any(|p| {
+                matches!(
+                    p,
+                    TimelinePatch::Append { item }
+                        if matches!(&item.kind, TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_native_s1")
+                )
+            })
+        {
+            saw_bot_say_broadcast = true;
+        }
+    }
+    assert!(saw_bot_say_broadcast, "expected live BotSay TimelinePatches broadcast");
+
+    // 2. Rollover to shift 2 (`s2`) linked to `s1` via `push_bot_rollover`!
+    let s2 = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            title: Some("[bot] Curator".into()),
+            source: Some("bot:curator".into()),
+            ..Default::default()
+        })
+        .expect("create s2");
+    let s2_id = s2.session_id.clone();
+    engine
+        .push_bot_rollover(&s2_id, &s1_id, Some("Shift 2 handoff".into()))
+        .expect("push rollover");
+
+    {
+        let mut guard = engine.lock_inner();
+        let sess2 = guard.host.session_mut(&s2_id).unwrap();
+        sess2.timeline.push_user_message_with_origin(
+            "main",
+            "hello shift 2",
+            Some(PromptOrigin::Human),
+            false,
+            Vec::new(),
+        );
+    }
+    let mut s2_say = BotMessage::new("curator", BotMessageKind::Proactive, "welcome to shift 2");
+    s2_say.id = "bm_native_s2".into();
+    s2_say.session_id = Some(s2_id.clone());
+    bot_store.append_message(&s2_say).unwrap();
+    assert!(engine.push_bot_say(&s2_id, &s2_say).unwrap());
+
+    // Also add an `ArchiveUser` for `s1` in messages.jsonl (like `api_rollover_bot_session` does)
+    // and confirm it is NOT duplicated because `s1` is already walked via `prev_session_id`!
+    let mut dup_s1_archive = BotMessage::new(
+        "curator",
+        BotMessageKind::ArchiveUser,
+        "steered question in shift 1",
+    );
+    dup_s1_archive.id = "bm_dup_s1".into();
+    dup_s1_archive.session_id = Some(s1_id.clone());
+    bot_store.append_message(&dup_s1_archive).unwrap();
+
+    // 3. Query `BotPure` snapshot on `s2` with `limit_items = 3`:
+    // Total merged across [s0 archive (1)] + [s1 (steer + native_s1 + legacy_s1 = 3)] + [s2 (rollover + hello + native_s2 = 3)] = 7!
+    let snap = engine
+        .build_bot_pure_snapshot_with_store(
+            &s2_id,
+            SnapshotOptions {
+                limit_turns: Some(1),
+                limit_items: Some(3),
+                slim: true,
+                view: TimelineView::BotPure,
+            },
+            &bot_store,
+        )
+        .expect("bot_pure snapshot");
+    assert_eq!(snap.view, TimelineView::BotPure);
+    assert_eq!(snap.total_items, 7);
+    assert!(snap.truncated);
+    assert_eq!(snap.items.len(), 3);
+    assert!(matches!(
+        &snap.items[0].kind,
+        TimelineItemKind::BotRollover { from_session_id, .. } if from_session_id == &s1_id
+    ));
+    assert!(matches!(
+        &snap.items[1].kind,
+        TimelineItemKind::UserMessage { text, .. } if text == "hello shift 2"
+    ));
+    assert!(matches!(
+        &snap.items[2].kind,
+        TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_native_s2"
+    ));
+
+    // 4. Chain-paginate backwards across the rollover boundary into `s1` (and check NO duplicates)!
+    let page1 = engine
+        .get_bot_pure_history_with_store(
+            &s2_id,
+            Some(&snap.items[0].id),
+            SnapshotOptions {
+                limit_turns: None,
+                limit_items: Some(3),
+                slim: true,
+                view: TimelineView::BotPure,
+            },
+            &bot_store,
+        )
+        .expect("page 1 across rollover");
+    assert_eq!(page1.total_items, 7);
+    assert!(page1.has_more);
+    assert_eq!(page1.items.len(), 3);
+    assert!(matches!(
+        &page1.items[0].kind,
+        TimelineItemKind::UserMessage { text, steering: true, .. } if text == "steered question in shift 1"
+    ));
+    assert!(matches!(
+        &page1.items[1].kind,
+        TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_native_s1"
+    ));
+    assert!(matches!(
+        &page1.items[2].kind,
+        TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_legacy_s1"
+    ));
+
+    // 5. Paginate one more page back to reach legacy `s0` archive!
+    let page2 = engine
+        .get_bot_pure_history_with_store(
+            &s2_id,
+            Some(&page1.items[0].id),
+            SnapshotOptions {
+                limit_turns: None,
+                limit_items: Some(3),
+                slim: true,
+                view: TimelineView::BotPure,
+            },
+            &bot_store,
+        )
+        .expect("page 2 to legacy archive");
+    assert!(!page2.has_more);
+    assert_eq!(page2.items.len(), 1);
+    assert!(matches!(
+        &page2.items[0].kind,
+        TimelineItemKind::UserMessage { text, .. } if text == "ancient shift 0 msg"
+    ));
 
     engine.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);

@@ -1975,4 +1975,179 @@ mod light_node_tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn session_http_and_ws_filter_bot_pure_view_cleanly() {
+        use tower::ServiceExt;
+        use workbench_core::bots::{BotMessage, BotMessageKind};
+        use workbench_host::EngineConfig;
+        use workbench_proto::{
+            ApprovalPolicy, CreateSessionRequest, DeltaField, ServerEvent, TimelineItem,
+            TimelineItemKind, TimelinePatch, TimelineView, filter_server_event_for_view,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ax-bot-pure-http-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_anix = tmp.join("fake-anix.sh");
+        std::fs::write(&fake_anix, "#!/bin/sh\nsleep 0.05\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Ask),
+        })
+        .expect("engine");
+
+        let created = engine
+            .create_session(CreateSessionRequest {
+                cwd: Some(tmp.display().to_string()),
+                title: Some("[bot] Pure HTTP Test".into()),
+                source: Some("bot:pure-http-test".into()),
+                ..Default::default()
+            })
+            .expect("create session");
+        let sid = created.session_id;
+
+        let mut msg1 = BotMessage::new("pure-http-test", BotMessageKind::Proactive, "first say");
+        msg1.id = "bm_http_1".into();
+        engine.push_bot_say(&sid, &msg1).expect("push bot say 1");
+
+        let mut msg2 = BotMessage::new("pure-http-test", BotMessageKind::Proactive, "second say");
+        msg2.id = "bm_http_2".into();
+        engine.push_bot_say(&sid, &msg2).expect("push bot say 2");
+
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+        let app = build_router(state);
+
+        // 1. GET /api/sessions/{id}?view=bot_pure&limit_items=1 returns view="bot_pure", truncated=true, 1 item.
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{sid}?view=bot_pure&limit_items=1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body = axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let snap_json: serde_json::Value = serde_json::from_slice(&get_body).unwrap();
+        assert_eq!(snap_json["timeline"]["view"], "bot_pure");
+        assert_eq!(snap_json["timeline"]["truncated"], true);
+        assert_eq!(snap_json["timeline"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(snap_json["timeline"]["items"][0]["kind"], "bot_say");
+        assert_eq!(
+            snap_json["timeline"]["items"][0]["message_id"],
+            "bm_http_2"
+        );
+
+        let before_id = snap_json["timeline"]["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 2. GET /api/sessions/{id}/history?view=bot_pure&before_id=... paginates cleanly.
+        let hist_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/sessions/{sid}/history?view=bot_pure&before_id={before_id}&limit_items=5"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let hist_body = axum::body::to_bytes(hist_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let hist_json: serde_json::Value = serde_json::from_slice(&hist_body).unwrap();
+        assert_eq!(hist_json["has_more"], false);
+        assert_eq!(hist_json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(hist_json["items"][0]["message_id"], "bm_http_1");
+
+        // 3. Verify WS ServerEvent view filtering drops tool_call/append_delta and preserves BotSay + DraftUpdated.
+        let tool_ev = ServerEvent::TimelinePatches {
+            session_id: sid.clone(),
+            patches: vec![
+                TimelinePatch::Append {
+                    item: TimelineItem {
+                        seq: 10,
+                        id: "tc-1".into(),
+                        ts: "2026-12-28T10:00:00Z".into(),
+                        kind: TimelineItemKind::ToolCall {
+                            tool_call_id: "tc-1".into(),
+                            worker_id: "main".into(),
+                            name: "shell".into(),
+                            cmd: "echo hi".into(),
+                            input: None,
+                            output: None,
+                            exit_code: Some(0),
+                            turn_id: Some(1),
+                            duration_ms: Some(10),
+                            running: false,
+                            waiting: false,
+                            omitted_bytes: None,
+                            meta: None,
+                        },
+                    },
+                },
+                TimelinePatch::AppendDelta {
+                    seq: 11,
+                    id: "as-1".into(),
+                    field: DeltaField::AssistantText,
+                    delta: "hidden".into(),
+                },
+            ],
+        };
+        assert!(filter_server_event_for_view(tool_ev, TimelineView::BotPure).is_none());
+
+        let draft_ev = ServerEvent::DraftUpdated {
+            session_id: sid.clone(),
+            text: "".into(),
+            rev: 2,
+        };
+        assert!(filter_server_event_for_view(draft_ev, TimelineView::BotPure).is_some());
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

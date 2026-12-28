@@ -31,6 +31,7 @@ import type {
   SessionSnapshot,
   TimelineItem,
   TimelinePatch,
+  TimelineView,
 } from '../types';
 
 export interface ToastMessage {
@@ -205,8 +206,33 @@ export function applyTimelinePatches(items: TimelineItem[], patches: TimelinePat
 
 const DEFAULT_TURN_WINDOW = 15;
 const DEFAULT_ITEM_CAP = 120;
-const SNAPSHOT_LRU_MAX = 16;
+export const BOT_PURE_ITEM_CAP = 40;
+const SNAPSHOT_LRU_MAX = 24;
 const SUPPORTS_WS_GZIP = typeof DecompressionStream === 'function';
+
+function buildSubscribePayload(
+  sessionId: string,
+  view: TimelineView,
+  expanded = false,
+): ClientCommand {
+  if (view === 'bot_pure') {
+    return {
+      type: 'subscribe',
+      session_id: sessionId,
+      limit_items: expanded ? undefined : BOT_PURE_ITEM_CAP,
+      slim: true,
+      view: 'bot_pure',
+    };
+  }
+  return {
+    type: 'subscribe',
+    session_id: sessionId,
+    limit_turns: expanded ? undefined : DEFAULT_TURN_WINDOW,
+    limit_items: expanded ? undefined : DEFAULT_ITEM_CAP,
+    slim: true,
+    view: 'full',
+  };
+}
 
 /**
  * Live-stream memory bounds for multi-hour persistent sessions:
@@ -327,8 +353,12 @@ export function compactLiveTimeline(
   return { items: slimmedArr ?? working, trimmed };
 }
 
-function snapshotCacheKey(nodeId: string | null, sessionId: string): string {
-  return `${nodeId ?? '__local__'}:${sessionId}`;
+export function snapshotCacheKey(
+  nodeId: string | null,
+  sessionId: string,
+  view: TimelineView = 'full',
+): string {
+  return `${nodeId ?? '__local__'}:${sessionId}:${view}`;
 }
 
 export async function decodeWsMessageData(data: unknown): Promise<string | null> {
@@ -426,12 +456,20 @@ export function useWorkbench(
     heal: null,
   });
   const hiddenAtRef = useRef<number | null>(null);
-  const primedTargetRef = useRef<{ nodeId: string | null; sessionId: string } | null>(
-    initialSessionId ? { nodeId: activeNodeId, sessionId: initialSessionId } : null,
+  const primedTargetRef = useRef<{
+    nodeId: string | null;
+    sessionId: string;
+    view: TimelineView;
+  } | null>(
+    initialSessionId
+      ? { nodeId: activeNodeId, sessionId: initialSessionId, view: 'full' }
+      : null,
   );
   const hasSnapshotRef = useRef(false);
   const snapshotSessionIdRef = useRef<string | null>(null);
+  const snapshotViewRef = useRef<TimelineView>('full');
   const activeSessionIdRef = useRef<string | null>(initialSessionId);
+  const activeViewRef = useRef<TimelineView>('full');
   const stopWsReconnectRef = useRef(false);
   const expandedSessionsRef = useRef<Set<string>>(new Set());
   const manualHistorySessionsRef = useRef<Set<string>>(new Set());
@@ -451,8 +489,14 @@ export function useWorkbench(
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
   const putSnapshotCache = useCallback(
-    (nodeId: string | null, snap: SessionSnapshot, seq: number) => {
-      const key = snapshotCacheKey(nodeId, snap.session_id);
+    (
+      nodeId: string | null,
+      snap: SessionSnapshot,
+      seq: number,
+      viewOverride?: TimelineView,
+    ) => {
+      const view: TimelineView = viewOverride ?? snap.timeline.view ?? activeViewRef.current;
+      const key = snapshotCacheKey(nodeId, snap.session_id, view);
       const map = snapshotCacheRef.current;
       map.delete(key);
       map.set(key, { snapshot: snap, lastSeq: seq });
@@ -465,15 +509,18 @@ export function useWorkbench(
     [],
   );
 
-  const getSnapshotCache = useCallback((nodeId: string | null, sessionId: string) => {
-    const key = snapshotCacheKey(nodeId, sessionId);
-    const map = snapshotCacheRef.current;
-    const hit = map.get(key);
-    if (!hit) return null;
-    map.delete(key);
-    map.set(key, hit);
-    return hit;
-  }, []);
+  const getSnapshotCache = useCallback(
+    (nodeId: string | null, sessionId: string, view: TimelineView = 'full') => {
+      const key = snapshotCacheKey(nodeId, sessionId, view);
+      const map = snapshotCacheRef.current;
+      const hit = map.get(key);
+      if (!hit) return null;
+      map.delete(key);
+      map.set(key, hit);
+      return hit;
+    },
+    [],
+  );
 
   snapshotRef.current = snapshot;
 
@@ -547,9 +594,12 @@ export function useWorkbench(
     setRetryEpoch((n) => n + 1);
   }, []);
 
-  const primeTargetSession = useCallback((nodeId: string | null, sessionId: string) => {
-    primedTargetRef.current = { nodeId, sessionId };
-  }, []);
+  const primeTargetSession = useCallback(
+    (nodeId: string | null, sessionId: string, view: TimelineView = 'full') => {
+      primedTargetRef.current = { nodeId, sessionId, view };
+    },
+    [],
+  );
 
   const runRefreshSessions = useCallback(
     async (includeHost: boolean) => {
@@ -667,25 +717,19 @@ export function useWorkbench(
       const forked = await apiForkSession(sessionId, opts, targetNode);
       if (nodeEpochRef.current !== epoch) return forked;
       activeSessionIdRef.current = forked.session_id;
+      activeViewRef.current = 'full';
       snapshotSessionIdRef.current = forked.session_id;
+      snapshotViewRef.current = 'full';
       hasSnapshotRef.current = true;
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(null);
       setSnapshot(forked);
       setSnapshotNodeId(targetNode);
-      putSnapshotCache(targetNode, forked, 0);
+      putSnapshotCache(targetNode, forked, 0, 'full');
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: 'subscribe',
-            session_id: forked.session_id,
-            limit_turns: DEFAULT_TURN_WINDOW,
-            limit_items: DEFAULT_ITEM_CAP,
-            slim: true,
-          }),
-        );
+        ws.send(JSON.stringify(buildSubscribePayload(forked.session_id, 'full')));
       }
       scheduleRefreshSessions();
       return forked;
@@ -742,9 +786,15 @@ export function useWorkbench(
           items: compacted.items,
           truncated: hadReset ? false : prev.timeline.truncated || compacted.trimmed,
           total_items: hadReset ? compacted.items.length : Math.max(compacted.items.length, prevTotal + deltaLen),
+          view: prev.timeline.view,
         },
       };
-      putSnapshotCache(activeNodeIdRef.current, nextSnap, lastSeqRef.current);
+      putSnapshotCache(
+        activeNodeIdRef.current,
+        nextSnap,
+        lastSeqRef.current,
+        prev.timeline.view ?? activeViewRef.current,
+      );
       return nextSnap;
     });
   }, [putSnapshotCache]);
@@ -806,13 +856,16 @@ export function useWorkbench(
     (sessionId: string, rawText: string, expectedNodeId: string | null) => {
       const text = normalizeDraftText(rawText);
       const preview = formatDraftPreview(text);
-      const cached = getSnapshotCache(expectedNodeId, sessionId);
-      if (cached) {
-        putSnapshotCache(
-          expectedNodeId,
-          { ...cached.snapshot, draft_text: text },
-          cached.lastSeq,
-        );
+      for (const view of ['full', 'bot_pure'] as const) {
+        const cached = getSnapshotCache(expectedNodeId, sessionId, view);
+        if (cached) {
+          putSnapshotCache(
+            expectedNodeId,
+            { ...cached.snapshot, draft_text: text },
+            cached.lastSeq,
+            view,
+          );
+        }
       }
       if (activeNodeIdRef.current === expectedNodeId) {
         setSessions((prev) => {
@@ -857,15 +910,7 @@ export function useWorkbench(
         if (activeSessionIdRef.current !== sessionId) return;
         const ws = wsRef.current;
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'subscribe',
-              session_id: sessionId,
-              limit_turns: DEFAULT_TURN_WINDOW,
-              limit_items: DEFAULT_ITEM_CAP,
-              slim: true,
-            }),
-          );
+          ws.send(JSON.stringify(buildSubscribePayload(sessionId, activeViewRef.current)));
         } else {
           forceReconnectRef.current?.();
         }
@@ -881,15 +926,19 @@ export function useWorkbench(
   );
 
   const selectSession = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, opts?: { view?: TimelineView }) => {
+      const targetView: TimelineView = opts?.view ?? 'full';
       if (
         activeSessionIdRef.current === sessionId &&
+        activeViewRef.current === targetView &&
         snapshot?.session_id === sessionId &&
+        snapshotViewRef.current === targetView &&
         switchingSessionId === null
       ) {
         return;
       }
       activeSessionIdRef.current = sessionId;
+      activeViewRef.current = targetView;
       followingBottomRef.current = true;
       hydratedItemIdsRef.current.clear();
       // Always reset session seq cursor on explicit switch and request an authoritative slim
@@ -898,9 +947,10 @@ export function useWorkbench(
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       const targetNode = activeNodeIdRef.current;
-      const cached = getSnapshotCache(targetNode, sessionId);
+      const cached = getSnapshotCache(targetNode, sessionId, targetView);
       if (cached) {
         snapshotSessionIdRef.current = sessionId;
+        snapshotViewRef.current = targetView;
         hasSnapshotRef.current = true;
         setSnapshot(cached.snapshot);
         setSnapshotNodeId(targetNode);
@@ -911,18 +961,10 @@ export function useWorkbench(
       armRevalidateWatchdog(sessionId);
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: 'subscribe',
-            session_id: sessionId,
-            limit_turns: DEFAULT_TURN_WINDOW,
-            limit_items: DEFAULT_ITEM_CAP,
-            slim: true,
-          }),
-        );
+        ws.send(JSON.stringify(buildSubscribePayload(sessionId, targetView)));
       } else if (!ws || ws.readyState !== WebSocket.CONNECTING) {
         // If WS is closed/reconnecting, kick it immediately; if already CONNECTING, `ws.onopen`
-        // detects `activeSessionIdRef.current !== bootSessionId` and sends `subscribe`.
+        // detects `activeSessionIdRef.current !== bootSessionId` or view mismatch and subscribes.
         forceReconnectRef.current?.();
       }
     },
@@ -1100,6 +1142,7 @@ export function useWorkbench(
     if (!sid || !curSnap || curSnap.session_id !== sid || loadingEarlierRef.current) return;
     const beforeId = curSnap.timeline.items[0]?.id;
     const targetNode = activeNodeIdRef.current;
+    const targetView: TimelineView = curSnap.timeline.view ?? activeViewRef.current;
     const epoch = nodeEpochRef.current;
     loadingEarlierRef.current = true;
     setLoadingEarlier(true);
@@ -1107,14 +1150,27 @@ export function useWorkbench(
       const page = await fetchSessionHistory(
         sid,
         beforeId,
-        {
-          limitTurns: DEFAULT_TURN_WINDOW,
-          limitItems: DEFAULT_ITEM_CAP,
-          slim: true,
-        },
+        targetView === 'bot_pure'
+          ? {
+              limitItems: BOT_PURE_ITEM_CAP,
+              slim: true,
+              view: 'bot_pure',
+            }
+          : {
+              limitTurns: DEFAULT_TURN_WINDOW,
+              limitItems: DEFAULT_ITEM_CAP,
+              slim: true,
+              view: 'full',
+            },
         targetNode,
       );
-      if (nodeEpochRef.current !== epoch || activeSessionIdRef.current !== sid) return;
+      if (
+        nodeEpochRef.current !== epoch ||
+        activeSessionIdRef.current !== sid ||
+        activeViewRef.current !== targetView
+      ) {
+        return;
+      }
       setSnapshot((prev) => {
         if (!prev || prev.session_id !== sid) return prev;
         const existingIds = new Set(prev.timeline.items.map((it) => it.id));
@@ -1135,7 +1191,7 @@ export function useWorkbench(
         if (!page.has_more) {
           expandedSessionsRef.current.add(sid);
         }
-        putSnapshotCache(targetNode, nextSnap, lastSeqRef.current);
+        putSnapshotCache(targetNode, nextSnap, lastSeqRef.current, targetView);
         return nextSnap;
       });
     } catch (err) {
@@ -1145,7 +1201,7 @@ export function useWorkbench(
         expandedSessionsRef.current.add(sid);
         lastSeqRef.current = 0;
         pendingPatchesRef.current.clear();
-        sendCommand({ type: 'subscribe', session_id: sid });
+        sendCommand({ type: 'subscribe', session_id: sid, view: targetView });
       } else {
         const msg = err instanceof Error ? err.message : 'Failed loading earlier history';
         pushToast(msg, 'error');
@@ -1200,26 +1256,20 @@ export function useWorkbench(
       const created = await apiCreateSession(req);
       if (nodeEpochRef.current !== epoch) return created;
       activeSessionIdRef.current = created.session_id;
+      activeViewRef.current = 'full';
       snapshotSessionIdRef.current = created.session_id;
+      snapshotViewRef.current = 'full';
       hasSnapshotRef.current = true;
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(null);
       setSnapshot(created);
       setSnapshotNodeId(activeNodeIdRef.current);
-      putSnapshotCache(activeNodeIdRef.current, created, 0);
+      putSnapshotCache(activeNodeIdRef.current, created, 0, 'full');
       // Subscribe via WS so live ACP RunStart / SessionReplay / streaming patches arrive.
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: 'subscribe',
-            session_id: created.session_id,
-            limit_turns: DEFAULT_TURN_WINDOW,
-            limit_items: DEFAULT_ITEM_CAP,
-            slim: true,
-          }),
-        );
+        ws.send(JSON.stringify(buildSubscribePayload(created.session_id, 'full')));
       }
       scheduleRefreshSessions();
       return created;
@@ -1234,7 +1284,8 @@ export function useWorkbench(
       const cacheKey = targetNode ?? '__local__';
       await apiDeleteSession(sessionId, targetNode);
       if (nodeEpochRef.current !== epoch) return;
-      snapshotCacheRef.current.delete(snapshotCacheKey(targetNode, sessionId));
+      snapshotCacheRef.current.delete(snapshotCacheKey(targetNode, sessionId, 'full'));
+      snapshotCacheRef.current.delete(snapshotCacheKey(targetNode, sessionId, 'bot_pure'));
       setSessions((prev) => {
         const next = prev.filter((s) => s.id !== sessionId);
         sessionsCacheRef.current.set(cacheKey, next);
@@ -1250,26 +1301,30 @@ export function useWorkbench(
     const epoch = ++nodeEpochRef.current;
     stopWsReconnectRef.current = false;
     setActiveApiNode(activeNodeId);
-    const primed =
+    const primedEntry =
       primedTargetRef.current && primedTargetRef.current.nodeId === activeNodeId
-        ? primedTargetRef.current.sessionId
+        ? primedTargetRef.current
         : null;
-    if (primed) {
+    const primed = primedEntry?.sessionId ?? null;
+    const primedView: TimelineView = primedEntry?.view ?? 'full';
+    if (primedEntry) {
       primedTargetRef.current = null;
     }
     activeSessionIdRef.current = primed;
+    activeViewRef.current = primedView;
     pendingPatchesRef.current.clear();
     loadingEarlierRef.current = false;
     setLoadingEarlier(false);
     const cacheKey = activeNodeId ?? '__local__';
     const cachedSessions = sessionsCacheRef.current.get(cacheKey);
     const cachedHost = hostCacheRef.current.get(cacheKey);
-    const cachedSnap = primed ? getSnapshotCache(activeNodeId, primed) : null;
+    const cachedSnap = primed ? getSnapshotCache(activeNodeId, primed, primedView) : null;
     // Always reset `lastSeqRef` on cross-node switch so the new WS handshake fetches a fresh
     // authoritative slim snapshot (stale-while-revalidate) while cached preview renders in 0ms.
     lastSeqRef.current = 0;
     if (cachedSnap && primed) {
       snapshotSessionIdRef.current = primed;
+      snapshotViewRef.current = primedView;
       hasSnapshotRef.current = true;
       setSwitchingSessionId(null);
       setSnapshot(cachedSnap.snapshot);
@@ -1277,6 +1332,7 @@ export function useWorkbench(
       armRevalidateWatchdog(primed);
     } else {
       snapshotSessionIdRef.current = null;
+      snapshotViewRef.current = primedView;
       hasSnapshotRef.current = false;
       setSwitchingSessionId(primed);
       setSnapshot(null);
@@ -1367,6 +1423,7 @@ export function useWorkbench(
       // default-session dump and zero extra subscribe RTT. Only pass `since_seq` on an in-place
       // reconnect (`attempt > 0`) when we aren't revalidating a stale switch.
       const bootSessionId = activeSessionIdRef.current;
+      const bootView = activeViewRef.current;
       const bootSinceSeq =
         attempt > 0 &&
         bootSessionId &&
@@ -1378,10 +1435,11 @@ export function useWorkbench(
         buildWsUrl(activeNodeId, {
           sessionId: bootSessionId,
           sinceSeq: bootSinceSeq,
-          limitTurns: DEFAULT_TURN_WINDOW,
-          limitItems: DEFAULT_ITEM_CAP,
+          limitTurns: bootView === 'bot_pure' ? undefined : DEFAULT_TURN_WINDOW,
+          limitItems: bootView === 'bot_pure' ? BOT_PURE_ITEM_CAP : DEFAULT_ITEM_CAP,
           slim: true,
           gz: SUPPORTS_WS_GZIP,
+          view: bootView,
         }),
       );
       wsRef.current = ws;
@@ -1396,20 +1454,13 @@ export function useWorkbench(
         attempt = 0;
         setWsStatus('connected');
         const wanted = activeSessionIdRef.current;
-        // Only send an explicit `subscribe` if the user switched sessions while WS was still
-        // connecting (otherwise the handshake URL already subscribed to `bootSessionId`).
-        if (wanted && wanted !== bootSessionId) {
+        const wantedView = activeViewRef.current;
+        // Only send an explicit `subscribe` if the user switched sessions or views while WS was
+        // still connecting (otherwise the handshake URL already subscribed to `bootSessionId`).
+        if (wanted && (wanted !== bootSessionId || wantedView !== bootView)) {
           lastSeqRef.current = 0;
           armRevalidateWatchdog(wanted);
-          ws.send(
-            JSON.stringify({
-              type: 'subscribe',
-              session_id: wanted,
-              limit_turns: DEFAULT_TURN_WINDOW,
-              limit_items: DEFAULT_ITEM_CAP,
-              slim: true,
-            }),
-          );
+          ws.send(JSON.stringify(buildSubscribePayload(wanted, wantedView)));
         }
         // Only re-fetch host/sessions on actual reconnects; initial open already fetched them.
         if (wasReconnect) {
@@ -1454,14 +1505,21 @@ export function useWorkbench(
         switch (msg.type) {
           case 'snapshot': {
             const incoming = msg.snapshot;
+            // Ignore stale in-flight snapshots from a previous view after rapid `bot_pure` <-> `full` toggle.
+            if (incoming.timeline.view && incoming.timeline.view !== activeViewRef.current) {
+              break;
+            }
             if (
               activeSessionIdRef.current === null ||
               activeSessionIdRef.current === incoming.session_id
             ) {
+              const resolvedView: TimelineView = incoming.timeline.view ?? activeViewRef.current;
               const prevSame =
-                snapshotRef.current?.session_id === incoming.session_id
+                snapshotRef.current?.session_id === incoming.session_id &&
+                snapshotViewRef.current === resolvedView
                   ? snapshotRef.current.timeline.items
-                  : getSnapshotCache(activeNodeId, incoming.session_id)?.snapshot.timeline.items;
+                  : getSnapshotCache(activeNodeId, incoming.session_id, resolvedView)?.snapshot
+                      .timeline.items;
               const mergedItems = preserveHydratedItems(prevSame, incoming.timeline.items);
               const snap: SessionSnapshot =
                 mergedItems === incoming.timeline.items
@@ -1472,6 +1530,7 @@ export function useWorkbench(
                     };
               activeSessionIdRef.current = snap.session_id;
               snapshotSessionIdRef.current = snap.session_id;
+              snapshotViewRef.current = resolvedView;
               hasSnapshotRef.current = true;
               pendingPatchesRef.current.clear();
               clearRevalidateWatchdog();
@@ -1479,7 +1538,7 @@ export function useWorkbench(
               setNodeError(null);
               setSnapshot(snap);
               setSnapshotNodeId(activeNodeId);
-              putSnapshotCache(activeNodeId, snap, lastSeqRef.current);
+              putSnapshotCache(activeNodeId, snap, lastSeqRef.current, resolvedView);
             }
             break;
           }
@@ -1616,18 +1675,12 @@ export function useWorkbench(
               // Failed switching to a missing session while another session is still rendered:
               // re-anchor `activeSessionIdRef` and re-subscribe so the rendered session stays live.
               const prevSid = snapshotSessionIdRef.current;
+              const prevView = snapshotViewRef.current;
               activeSessionIdRef.current = prevSid;
+              activeViewRef.current = prevView;
               if (ws.readyState === WebSocket.OPEN) {
                 const isExpanded = expandedSessionsRef.current.has(prevSid);
-                ws.send(
-                  JSON.stringify({
-                    type: 'subscribe',
-                    session_id: prevSid,
-                    limit_turns: isExpanded ? undefined : DEFAULT_TURN_WINDOW,
-                    limit_items: isExpanded ? undefined : DEFAULT_ITEM_CAP,
-                    slim: true,
-                  }),
-                );
+                ws.send(JSON.stringify(buildSubscribePayload(prevSid, prevView, isExpanded)));
               }
             }
             break;
@@ -1705,15 +1758,7 @@ export function useWorkbench(
       if (sid && hiddenForMs > 3000 && cur.readyState === WebSocket.OPEN) {
         lastSeqRef.current = 0;
         armRevalidateWatchdog(sid);
-        cur.send(
-          JSON.stringify({
-            type: 'subscribe',
-            session_id: sid,
-            limit_turns: DEFAULT_TURN_WINDOW,
-            limit_items: DEFAULT_ITEM_CAP,
-            slim: true,
-          }),
-        );
+        cur.send(JSON.stringify(buildSubscribePayload(sid, activeViewRef.current)));
       }
     };
     window.addEventListener('online', onOnlineOrWake);

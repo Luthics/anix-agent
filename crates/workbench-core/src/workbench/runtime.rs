@@ -1330,6 +1330,7 @@ impl SessionRuntime {
                 limit_turns,
                 limit_items: None,
                 slim: false,
+                view: workbench_proto::TimelineView::Full,
             },
         )
     }
@@ -2858,6 +2859,7 @@ mod tests {
             visual_ui_spec_version: 0,
             injected_contexts: std::collections::BTreeMap::new(),
             auto_resume: None,
+            prev_session_id: None,
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),

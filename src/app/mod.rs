@@ -1669,6 +1669,21 @@ impl Workbench {
                             )?;
                         }
                     }
+                    TimelineItemKind::BotSay { title, text, .. } => {
+                        if self.printed_items.insert(item_id) {
+                            let label = match title {
+                                Some(t) if !t.trim().is_empty() => format!("🤖 [{t}] {text}"),
+                                _ => format!("🤖 {text}"),
+                            };
+                            self.push_notice(terminal, Color::Cyan, label)?;
+                        }
+                    }
+                    TimelineItemKind::BotRollover { note, .. } => {
+                        if self.printed_items.insert(item_id) {
+                            let label = note.unwrap_or_else(|| "Started fresh working session".into());
+                            self.push_notice(terminal, Color::DarkGray, format!("↻ {label}"))?;
+                        }
+                    }
                 }
             }
             TimelinePatch::AppendDelta {

@@ -25,6 +25,7 @@ describe('Rust <-> TypeScript wire contract', () => {
     expect(sessions).toHaveLength(2);
     expect(sessions[0]?.draft_preview).toBe('Draft follow-up');
     expect(snapshot.session_id).toBe('s-root-01');
+    expect(snapshot.timeline.view).toBe('full');
     expect(snapshot.draft_text).toBe('Draft follow-up');
     expect(snapshot.draft_rev).toBe(1);
     expect(snapshot.workers[0]?.plan_steps).toHaveLength(2);

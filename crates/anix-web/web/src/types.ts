@@ -302,6 +302,19 @@ export type TimelineItem =
       from_turn: number;
       to_turn: number;
       summary: string;
+    })
+  | (TimelineItemBase & {
+      kind: 'bot_say';
+      message_id: string;
+      text: string;
+      title?: string | null;
+      level?: string | null;
+      goal_id?: string | null;
+    })
+  | (TimelineItemBase & {
+      kind: 'bot_rollover';
+      from_session_id: string;
+      note?: string | null;
     });
 
 export type TimelinePatch =
@@ -348,11 +361,14 @@ export type ElicitationDecision =
   | { action: 'decline' }
   | { action: 'cancel' };
 
+export type TimelineView = 'full' | 'bot_pure';
+
 export interface TimelineSnapshot {
   seq: number;
   items: TimelineItem[];
   total_items?: number;
   truncated?: boolean;
+  view?: TimelineView;
 }
 
 export interface SessionSnapshot {
@@ -575,6 +591,7 @@ export type ClientCommand =
       limit_turns?: number;
       limit_items?: number;
       slim?: boolean;
+      view?: TimelineView;
     }
   | {
       type: 'send_prompt';
