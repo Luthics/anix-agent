@@ -2726,4 +2726,148 @@ mod light_node_tests {
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn api_list_plugins_returns_sanitized_ui_slots_dto() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-web-ui-slots-api-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let plugins_dir = tmp.join("plugins");
+        let ok_dir = plugins_dir.join("voice-slot");
+        std::fs::create_dir_all(ok_dir.join("ui")).unwrap();
+        std::fs::write(ok_dir.join("ui/mic.html"), "<p>mic</p>").unwrap();
+        std::fs::write(
+            ok_dir.join("manifest.json"),
+            r#"{
+              "id": "voice-slot",
+              "name": "Voice Slot",
+              "version": "1.2.0",
+              "ui_slots": {
+                "composer_actions": [
+                  {
+                    "id": "mic",
+                    "label": "Voice",
+                    "icon": "mic",
+                    "align": "right",
+                    "mobile_pinned": true,
+                    "when": "conversations",
+                    "kind": "popover_iframe",
+                    "entry_path": "ui/mic.html",
+                    "width": 280,
+                    "height": 220,
+                    "permissions": ["microphone", "composer:send"]
+                  },
+                  {
+                    "id": "blocked-escape",
+                    "label": "Blocked",
+                    "kind": "post",
+                    "endpoint": "/api/sessions/s-1/send"
+                  }
+                ],
+                "composer_file_ingest": {
+                  "endpoint": "/ingest",
+                  "accept": ["*"],
+                  "mode": "intercept"
+                },
+                "composer_slash": [
+                  {
+                    "command": "/note",
+                    "description": "Quick note",
+                    "endpoint": "/slash/note"
+                  }
+                ],
+                "status_bar": {
+                  "path": "/status",
+                  "interval_secs": 2,
+                  "when": "all"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let legacy_dir = plugins_dir.join("legacy-plain");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("manifest.json"),
+            r#"{ "id": "legacy-plain", "name": "Legacy Plain" }"#,
+        )
+        .unwrap();
+
+        let engine = WorkbenchEngine::start(workbench_host::EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: None,
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(workbench_proto::ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                plugins_dir.clone(),
+                tmp.join("plugin-permissions.json"),
+                tmp.join("store"),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+
+        let resp = super::plugins::api_list_plugins_in_dir(
+            state,
+            plugins_dir,
+            HeaderMap::new(),
+            TokenQuery { token: None },
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["ok"], true);
+        let list = json["plugins"].as_array().expect("plugins array");
+        assert_eq!(list.len(), 2);
+
+        let legacy = list
+            .iter()
+            .find(|p| p["id"] == "legacy-plain")
+            .expect("legacy plugin");
+        assert!(legacy["ui_slots"].is_null());
+
+        let voice = list
+            .iter()
+            .find(|p| p["id"] == "voice-slot")
+            .expect("voice plugin");
+        let slots = &voice["ui_slots"];
+        assert!(slots.is_object());
+        let actions = slots["composer_actions"].as_array().expect("actions");
+        assert_eq!(actions.len(), 1, "unsafe /api/sessions action must be rejected");
+        assert_eq!(actions[0]["id"], "mic");
+        assert_eq!(actions[0]["mobile_pinned"], true);
+        assert_eq!(actions[0]["entry_path"], "ui/mic.html");
+        assert_eq!(slots["composer_file_ingest"]["endpoint"], "/ingest");
+        assert_eq!(slots["composer_slash"][0]["command"], "/note");
+        assert_eq!(slots["status_bar"]["path"], "/status");
+        assert_eq!(slots["status_bar"]["interval_secs"], 5);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

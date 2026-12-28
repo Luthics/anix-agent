@@ -127,11 +127,20 @@ pub(super) async fn api_list_plugins(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
+    let plugins_dir = state.engine.plugins_dir();
+    api_list_plugins_in_dir(state, plugins_dir, headers, q).await
+}
+
+pub(super) async fn api_list_plugins_in_dir(
+    state: AppState,
+    plugins_dir: std::path::PathBuf,
+    headers: HeaderMap,
+    q: TokenQuery,
+) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
     let local_can_edit = !is_remote_hive_caller(&headers);
-    let plugins_dir = state.engine.plugins_dir();
     let store_dir = state.engine.peer_store_dir();
     let perms_path = state.engine.plugin_permissions_path();
     let provides_status = state.plugin_caps.status_snapshot();
@@ -171,6 +180,7 @@ pub(super) async fn api_list_plugins(
                     "default_pinned": p.manifest.default_pinned,
                     "status": p.manifest.status,
                     "attention": p.manifest.attention,
+                    "ui_slots": p.manifest.ui_slots,
                     "bin": p.manifest.bin,
                     "context": p.manifest.context,
                     "auto_context": p.manifest.auto_context,

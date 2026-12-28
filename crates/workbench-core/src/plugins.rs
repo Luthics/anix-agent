@@ -49,6 +49,236 @@ fn default_status_interval_secs() -> u64 {
     30
 }
 
+fn default_file_ingest_mode() -> String {
+    "intercept".to_owned()
+}
+
+/// Maximum number of `composer_actions` a single plugin may declare in `ui_slots`.
+pub const MAX_PLUGIN_COMPOSER_ACTIONS: usize = 8;
+
+/// Maximum number of `composer_slash` commands a single plugin may declare in `ui_slots`.
+pub const MAX_PLUGIN_COMPOSER_SLASH: usize = 16;
+
+/// Maximum number of `accept` patterns in `composer_file_ingest`.
+pub const MAX_PLUGIN_FILE_INGEST_ACCEPT: usize = 32;
+
+/// Explicit allowlist of permissions that `ui_slots.composer_actions` may declare.
+pub const ALLOWED_PLUGIN_SLOT_PERMISSIONS: &[&str] =
+    &["microphone", "clipboard-write", "composer:send"];
+
+/// Declarative button action contributed to the Workbench composer toolbar (`ui_slots.composer_actions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginComposerActionSlot {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    /// Toolbar alignment (`"left"` | `"right"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    /// Keep visible on the primary mobile composer row (default `false`; unpinned actions fold into mobile `+`/more menu).
+    #[serde(default)]
+    pub mobile_pinned: bool,
+    /// Optional scope expression (`"bots"`, `"chat"`, `"conversations"`, `"all"`, `!`, `&&`, `||`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// Action execution kind (`"post"` | `"popover_iframe"` | `"navigate"`).
+    pub kind: String,
+    /// Relative plugin service endpoint for `kind == "post"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Optional single-line host prompt placeholder for `kind == "post"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_placeholder: Option<String>,
+    /// Relative static UI asset path inside plugin root for `kind == "popover_iframe"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_path: Option<String>,
+    /// Optional popover iframe width in pixels (clamped `200..=640`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Optional popover iframe height in pixels (clamped `120..=560`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Explicit permission allowlist (`"microphone"`, `"clipboard-write"`, `"composer:send"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+    /// Optional same-origin internal UI route for `kind == "navigate"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional plugin menu ID for `kind == "navigate"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_id: Option<String>,
+}
+
+/// Declarative file ingest hook contributed to the Workbench composer (`ui_slots.composer_file_ingest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginComposerFileIngestSlot {
+    /// Relative plugin service endpoint receiving uploaded files.
+    pub endpoint: String,
+    /// Accepted file patterns (`["*"]`, MIME prefixes like `"image/*"`, exact MIME, or extensions like `".pdf"`).
+    #[serde(default)]
+    pub accept: Vec<String>,
+    /// `"intercept"` (default) or `"mirror"`.
+    #[serde(default = "default_file_ingest_mode")]
+    pub mode: String,
+    /// Optional scope expression (`when`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}
+
+/// Declarative `/` slash command contributed to the Workbench composer (`ui_slots.composer_slash`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginComposerSlashSlot {
+    /// Slash command name (normalized with leading `/`, e.g. `"/ticket"`).
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+    /// Relative plugin service endpoint invoked on submit.
+    pub endpoint: String,
+    /// Optional scope expression (`when`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}
+
+/// Declarative bottom status bar slot (`ui_slots.status_bar`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginStatusBarSlot {
+    /// Relative plugin service endpoint returning `{ items: [...] }`.
+    pub path: String,
+    /// Fallback polling interval in seconds (default `30`, clamped `5..=300`).
+    #[serde(default = "default_status_interval_secs")]
+    pub interval_secs: u64,
+    /// Optional scope expression (`when`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}
+
+/// VS Code-inspired declarative UI extension slots (`manifest.ui_slots`), 100% optional and domain-agnostic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUiSlotsSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composer_actions: Vec<PluginComposerActionSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer_file_ingest: Option<PluginComposerFileIngestSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composer_slash: Vec<PluginComposerSlashSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_bar: Option<PluginStatusBarSlot>,
+}
+
+impl PluginUiSlotsSpec {
+    pub fn is_empty(&self) -> bool {
+        self.composer_actions.is_empty()
+            && self.composer_file_ingest.is_none()
+            && self.composer_slash.is_empty()
+            && self.status_bar.is_none()
+    }
+
+    /// Strict validation & normalization of all `ui_slots` entries.
+    ///
+    /// Rejects any absolute URL (`http://`, `https://`, `//`), path traversal (`..`, `%2e`),
+    /// or path targeting host/external namespaces outside the plugin's own service or UI directory.
+    pub fn validate_and_normalize(
+        &self,
+        plugin_dir: Option<&Path>,
+    ) -> Result<PluginUiSlotsSpec, String> {
+        let mut seen_action_ids = BTreeSet::new();
+        let mut composer_actions = Vec::new();
+        for action in self.composer_actions.iter().take(MAX_PLUGIN_COMPOSER_ACTIONS) {
+            let clean = validate_composer_action_slot(action, plugin_dir)?;
+            if !seen_action_ids.insert(clean.id.clone()) {
+                return Err(format!(
+                    "duplicate ui_slots.composer_actions id `{}`",
+                    clean.id
+                ));
+            }
+            composer_actions.push(clean);
+        }
+
+        let composer_file_ingest = match &self.composer_file_ingest {
+            Some(spec) => Some(validate_composer_file_ingest_slot(spec)?),
+            None => None,
+        };
+
+        let mut seen_slash = BTreeSet::new();
+        let mut composer_slash = Vec::new();
+        for slash in self.composer_slash.iter().take(MAX_PLUGIN_COMPOSER_SLASH) {
+            let clean = validate_composer_slash_slot(slash)?;
+            if !seen_slash.insert(clean.command.clone()) {
+                return Err(format!(
+                    "duplicate ui_slots.composer_slash command `{}`",
+                    clean.command
+                ));
+            }
+            composer_slash.push(clean);
+        }
+
+        let status_bar = match &self.status_bar {
+            Some(spec) => Some(validate_status_bar_slot(spec)?),
+            None => None,
+        };
+
+        Ok(PluginUiSlotsSpec {
+            composer_actions,
+            composer_file_ingest,
+            composer_slash,
+            status_bar,
+        })
+    }
+
+    /// Per-entry resilient sanitization used during filesystem discovery: rejects any invalid
+    /// individual slot/action without breaking unrelated valid entries in the manifest.
+    pub fn sanitize(&self, plugin_dir: Option<&Path>) -> Option<PluginUiSlotsSpec> {
+        let mut seen_action_ids = BTreeSet::new();
+        let composer_actions: Vec<PluginComposerActionSlot> = self
+            .composer_actions
+            .iter()
+            .filter_map(|action| {
+                let clean = validate_composer_action_slot(action, plugin_dir).ok()?;
+                if !seen_action_ids.insert(clean.id.clone()) {
+                    return None;
+                }
+                Some(clean)
+            })
+            .take(MAX_PLUGIN_COMPOSER_ACTIONS)
+            .collect();
+
+        let composer_file_ingest = self
+            .composer_file_ingest
+            .as_ref()
+            .and_then(|spec| validate_composer_file_ingest_slot(spec).ok());
+
+        let mut seen_slash = BTreeSet::new();
+        let composer_slash: Vec<PluginComposerSlashSlot> = self
+            .composer_slash
+            .iter()
+            .filter_map(|slash| {
+                let clean = validate_composer_slash_slot(slash).ok()?;
+                if !seen_slash.insert(clean.command.clone()) {
+                    return None;
+                }
+                Some(clean)
+            })
+            .take(MAX_PLUGIN_COMPOSER_SLASH)
+            .collect();
+
+        let status_bar = self
+            .status_bar
+            .as_ref()
+            .and_then(|spec| validate_status_bar_slot(spec).ok());
+
+        let out = PluginUiSlotsSpec {
+            composer_actions,
+            composer_file_ingest,
+            composer_slash,
+            status_bar,
+        };
+        if out.is_empty() { None } else { Some(out) }
+    }
+}
+
 fn default_auth_verify_cache_secs() -> u64 {
     30
 }
@@ -360,6 +590,10 @@ pub struct PluginManifest {
     /// Optional declarative Attention tracking policy (100% optional & backwards-compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<PluginAttentionSpec>,
+    /// Optional declarative UI extension slots (`composer_actions`, `composer_file_ingest`,
+    /// `composer_slash`, `status_bar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_slots: Option<PluginUiSlotsSpec>,
     /// Optional relative path to executable CLI script/binary (e.g. `bin/tech-tree`).
     #[serde(default)]
     pub bin: Option<String>,
@@ -608,6 +842,416 @@ pub fn validate_plugin_status_path(raw: &str) -> Result<String, String> {
         return Err(format!("invalid plugin status path `{raw}`"));
     }
     Ok(clean.to_owned())
+}
+
+fn contains_encoded_traversal(lower: &str) -> bool {
+    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
+}
+
+/// Validate a relative plugin service endpoint for `ui_slots` (`composer_actions[].endpoint`,
+/// `composer_file_ingest.endpoint`, `composer_slash[].endpoint`, `status_bar.path`).
+///
+/// Security invariants:
+/// - Rejects absolute URLs (`http://`, `https://`, any scheme `:`, protocol-relative `//`).
+/// - Rejects path traversal (`..`, `.` segments, percent-encoded `%2e`/`%2f`/`%5c`, backslashes).
+/// - Rejects paths targeting host/external namespaces (`/api/...`, `/plugins/...`, `/auth/...`,
+///   `/ws/...`, `/nodes/...`).
+/// - Returns a normalized path with a single leading `/` scoped strictly under
+///   `/api/plugins/<id>/service<endpoint>`.
+pub fn validate_plugin_service_endpoint(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.len() > 240
+        || clean.contains('\\')
+        || clean.contains('#')
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("invalid plugin service endpoint `{raw}`"));
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("//")
+        || lower.contains("://")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || clean.contains("..")
+        || contains_encoded_traversal(&lower)
+    {
+        return Err(format!(
+            "unsafe plugin service endpoint `{raw}`: absolute URLs and path traversal are forbidden"
+        ));
+    }
+    let (path_part, query_part) = match clean.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (clean, None),
+    };
+    if path_part.contains(':') || path_part.contains("//") {
+        return Err(format!("invalid plugin service endpoint `{raw}`"));
+    }
+    let normalized_path = if path_part.starts_with('/') {
+        path_part.to_owned()
+    } else {
+        format!("/{path_part}")
+    };
+    let lower_path = normalized_path.to_ascii_lowercase();
+    const FORBIDDEN_HOST_PREFIXES: &[&str] =
+        &["/api", "/plugins", "/auth", "/ws", "/nodes", "/eidren-api"];
+    for prefix in FORBIDDEN_HOST_PREFIXES {
+        if lower_path == *prefix || lower_path.starts_with(&format!("{prefix}/")) {
+            return Err(format!(
+                "plugin service endpoint `{raw}` cannot target reserved host namespace `{prefix}`"
+            ));
+        }
+    }
+    for seg in normalized_path.split('/') {
+        if seg == "." || seg == ".." {
+            return Err(format!(
+                "unsafe plugin service endpoint `{raw}`: dot segments are forbidden"
+            ));
+        }
+    }
+    match query_part {
+        Some(q) => Ok(format!("{normalized_path}?{q}")),
+        None => Ok(normalized_path),
+    }
+}
+
+/// Validate a relative static UI asset path inside a plugin directory for `popover_iframe.entry_path`.
+pub fn validate_plugin_ui_entry_path(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    let lower = clean.to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 240
+        || clean.starts_with('/')
+        || clean.starts_with("//")
+        || lower.contains("://")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || clean.contains("..")
+        || clean.contains('\\')
+        || clean.contains('?')
+        || clean.contains('#')
+        || clean.chars().any(char::is_control)
+        || contains_encoded_traversal(&lower)
+    {
+        return Err(format!("invalid plugin UI entry_path `{raw}`"));
+    }
+    let rel = validate_plugin_rel_path(clean)?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("non-UTF8 plugin UI entry_path `{raw}`"))?;
+                parts.push(s);
+            }
+            _ => return Err(format!("unsafe plugin UI entry_path `{raw}`")),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("empty plugin UI entry_path `{raw}`"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Validate a same-origin internal UI navigation path for `composer_actions` (`kind == "navigate"`).
+pub fn validate_plugin_navigate_path(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    let lower = clean.to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 240
+        || !clean.starts_with('/')
+        || clean.starts_with("//")
+        || lower.contains("://")
+        || clean.contains("..")
+        || clean.contains('\\')
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+        || contains_encoded_traversal(&lower)
+    {
+        return Err(format!("invalid plugin navigate path `{raw}`"));
+    }
+    let path_only = lower.split(['?', '#']).next().unwrap_or(&lower);
+    if path_only.contains("//")
+        || path_only == "/api"
+        || path_only.starts_with("/api/")
+        || path_only == "/ws"
+        || path_only.starts_with("/ws/")
+        || path_only == "/auth"
+        || path_only.starts_with("/auth/")
+    {
+        return Err(format!(
+            "plugin navigate path `{raw}` must target an internal UI route"
+        ));
+    }
+    Ok(clean.to_owned())
+}
+
+/// Validate a declared `ui_slots` permission against the strict host allowlist.
+pub fn validate_plugin_slot_permission(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if ALLOWED_PLUGIN_SLOT_PERMISSIONS.contains(&clean.as_str()) {
+        Ok(clean)
+    } else {
+        Err(format!(
+            "unsupported ui_slots permission `{raw}` (allowed: {})",
+            ALLOWED_PLUGIN_SLOT_PERMISSIONS.join(", ")
+        ))
+    }
+}
+
+/// Validate and normalize a `composer_slash` command (e.g. `ticket` or `/ticket` -> `"/ticket"`).
+pub fn validate_plugin_slash_command(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let bare = trimmed.strip_prefix('/').unwrap_or(trimmed).to_ascii_lowercase();
+    if bare.is_empty() || bare.len() > 32 {
+        return Err(format!("invalid plugin slash command `{raw}`"));
+    }
+    let bytes = bare.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!(
+            "invalid plugin slash command `{raw}` (expected `/[a-z0-9][a-z0-9_-]{{0,31}}`)"
+        ));
+    }
+    Ok(format!("/{bare}"))
+}
+
+fn validate_optional_when(raw: &Option<String>) -> Result<Option<String>, String> {
+    let Some(s) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 160 || s.chars().any(char::is_control) {
+        return Err(format!("invalid ui_slots `when` expression `{s}`"));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+fn validate_composer_action_slot(
+    action: &PluginComposerActionSlot,
+    plugin_dir: Option<&Path>,
+) -> Result<PluginComposerActionSlot, String> {
+    let id = validate_plugin_scope(&action.id)?;
+    let label = action.label.trim();
+    let label = if label.is_empty() {
+        id.clone()
+    } else {
+        label.chars().take(64).collect()
+    };
+    let icon = action
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 48 && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    let tooltip = action
+        .tooltip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(|s| s.chars().take(160).collect());
+    let align = match action.align.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "left" | "right" => Some(lower),
+                _ => {
+                    return Err(format!(
+                        "invalid ui_slots.composer_actions `{id}` align `{raw}` (expected `left` or `right`)"
+                    ));
+                }
+            }
+        }
+    };
+    let when = validate_optional_when(&action.when)?;
+    let kind = action.kind.trim().to_ascii_lowercase();
+
+    let mut seen_perms = BTreeSet::new();
+    let mut permissions = Vec::new();
+    for raw_perm in &action.permissions {
+        let p = validate_plugin_slot_permission(raw_perm)?;
+        if seen_perms.insert(p.clone()) {
+            permissions.push(p);
+        }
+    }
+
+    match kind.as_str() {
+        "post" => {
+            let raw_ep = action.endpoint.as_deref().ok_or_else(|| {
+                format!("ui_slots.composer_actions `{id}` (kind=post) requires `endpoint`")
+            })?;
+            let endpoint = validate_plugin_service_endpoint(raw_ep)?;
+            let prompt_placeholder = action
+                .prompt_placeholder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(|s| s.chars().take(120).collect());
+            Ok(PluginComposerActionSlot {
+                id,
+                label,
+                icon,
+                tooltip,
+                align,
+                mobile_pinned: action.mobile_pinned,
+                when,
+                kind,
+                endpoint: Some(endpoint),
+                prompt_placeholder,
+                entry_path: None,
+                width: None,
+                height: None,
+                permissions,
+                path: None,
+                menu_id: None,
+            })
+        }
+        "popover_iframe" => {
+            let raw_entry = action.entry_path.as_deref().ok_or_else(|| {
+                format!(
+                    "ui_slots.composer_actions `{id}` (kind=popover_iframe) requires `entry_path`"
+                )
+            })?;
+            let entry_path = validate_plugin_ui_entry_path(raw_entry)?;
+            if let Some(dir) = plugin_dir {
+                resolve_contained_plugin_path(dir, &entry_path)?;
+            }
+            Ok(PluginComposerActionSlot {
+                id,
+                label,
+                icon,
+                tooltip,
+                align,
+                mobile_pinned: action.mobile_pinned,
+                when,
+                kind,
+                endpoint: None,
+                prompt_placeholder: None,
+                entry_path: Some(entry_path),
+                width: action.width.map(|w| w.clamp(200, 640)),
+                height: action.height.map(|h| h.clamp(120, 560)),
+                permissions,
+                path: None,
+                menu_id: None,
+            })
+        }
+        "navigate" => {
+            let path = match action.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_p) => Some(validate_plugin_navigate_path(raw_p)?),
+                None => None,
+            };
+            let menu_id = match action
+                .menu_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_m) => Some(validate_plugin_scope(raw_m)?),
+                None => None,
+            };
+            if path.is_none() && menu_id.is_none() {
+                return Err(format!(
+                    "ui_slots.composer_actions `{id}` (kind=navigate) requires `path` or `menu_id`"
+                ));
+            }
+            Ok(PluginComposerActionSlot {
+                id,
+                label,
+                icon,
+                tooltip,
+                align,
+                mobile_pinned: action.mobile_pinned,
+                when,
+                kind,
+                endpoint: None,
+                prompt_placeholder: None,
+                entry_path: None,
+                width: None,
+                height: None,
+                permissions,
+                path,
+                menu_id,
+            })
+        }
+        other => Err(format!(
+            "invalid ui_slots.composer_actions `{id}` kind `{other}` (expected `post`, `popover_iframe`, or `navigate`)"
+        )),
+    }
+}
+
+fn validate_composer_file_ingest_slot(
+    spec: &PluginComposerFileIngestSlot,
+) -> Result<PluginComposerFileIngestSlot, String> {
+    let endpoint = validate_plugin_service_endpoint(&spec.endpoint)?;
+    let mode = spec.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "intercept" | "mirror") {
+        return Err(format!(
+            "invalid ui_slots.composer_file_ingest mode `{}` (expected `intercept` or `mirror`)",
+            spec.mode
+        ));
+    }
+    let when = validate_optional_when(&spec.when)?;
+    let mut accept = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in spec.accept.iter().take(MAX_PLUGIN_FILE_INGEST_ACCEPT) {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() || pat.len() > 64 || pat.chars().any(char::is_control) {
+            return Err(format!(
+                "invalid ui_slots.composer_file_ingest accept pattern `{raw}`"
+            ));
+        }
+        if seen.insert(pat.clone()) {
+            accept.push(pat);
+        }
+    }
+    if accept.is_empty() {
+        accept.push("*".to_owned());
+    }
+    Ok(PluginComposerFileIngestSlot {
+        endpoint,
+        accept,
+        mode,
+        when,
+    })
+}
+
+fn validate_composer_slash_slot(
+    spec: &PluginComposerSlashSlot,
+) -> Result<PluginComposerSlashSlot, String> {
+    let command = validate_plugin_slash_command(&spec.command)?;
+    let endpoint = validate_plugin_service_endpoint(&spec.endpoint)?;
+    let description = spec
+        .description
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    let when = validate_optional_when(&spec.when)?;
+    Ok(PluginComposerSlashSlot {
+        command,
+        description,
+        endpoint,
+        when,
+    })
+}
+
+fn validate_status_bar_slot(spec: &PluginStatusBarSlot) -> Result<PluginStatusBarSlot, String> {
+    let path = validate_plugin_service_endpoint(&spec.path)?;
+    let interval_secs = spec.interval_secs.clamp(5, 300);
+    let when = validate_optional_when(&spec.when)?;
+    Ok(PluginStatusBarSlot {
+        path,
+        interval_secs,
+        when,
+    })
 }
 
 /// Validate a plugin permission scope identifier (`[a-z0-9][a-z0-9._-]{0,31}`).
@@ -1131,6 +1775,10 @@ fn load_plugin_from_dir(dir: &Path) -> Result<InstalledPlugin, String> {
             .map(|s| s.chars().take(80).collect());
         att
     });
+    manifest.ui_slots = manifest
+        .ui_slots
+        .as_ref()
+        .and_then(|slots| slots.sanitize(Some(dir)));
 
     let has_ui = manifest
         .entry
@@ -1659,6 +2307,203 @@ mod tests {
         .unwrap();
         let p_legacy = install_plugin_dir(&src_legacy, &plugins_dir, None).unwrap();
         assert!(p_legacy.manifest.attention.is_none());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manifest_ui_slots_deserializes_validates_and_rejects_unsafe_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "anix-plugin-ui-slots-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let plugins_dir = root.join("plugins");
+
+        // 1. Legacy manifest omitting `ui_slots` loads cleanly with `ui_slots: None`.
+        let legacy_src = root.join("legacy-no-slots");
+        fs::create_dir_all(&legacy_src).unwrap();
+        fs::write(
+            legacy_src.join("manifest.json"),
+            r#"{ "id": "legacy-no-slots", "name": "Legacy" }"#,
+        )
+        .unwrap();
+        let legacy = install_plugin_dir(&legacy_src, &plugins_dir, None).unwrap();
+        assert!(legacy.manifest.ui_slots.is_none());
+
+        // 2. Full valid `ui_slots` deserializes, clamps interval & dimensions, and keeps allowlisted perms.
+        let full_src = root.join("voice-kit");
+        fs::create_dir_all(full_src.join("ui")).unwrap();
+        fs::write(full_src.join("ui/mic.html"), "<p>mic</p>").unwrap();
+        fs::write(
+            full_src.join("manifest.json"),
+            r#"{
+              "id": "voice-kit",
+              "name": "Voice Kit",
+              "ui_slots": {
+                "composer_actions": [
+                  {
+                    "id": "mic",
+                    "label": "Voice Input",
+                    "icon": "mic",
+                    "tooltip": "Hold to speak",
+                    "align": "right",
+                    "mobile_pinned": true,
+                    "when": "bots || chat",
+                    "kind": "popover_iframe",
+                    "entry_path": "ui/mic.html",
+                    "width": 120,
+                    "height": 900,
+                    "permissions": ["microphone", "composer:send"]
+                  },
+                  {
+                    "id": "quick-note",
+                    "label": "Quick Note",
+                    "icon": "sparkles",
+                    "kind": "post",
+                    "endpoint": "actions/note",
+                    "prompt_placeholder": "Enter note..."
+                  },
+                  {
+                    "id": "open-panel",
+                    "label": "Open Panel",
+                    "kind": "navigate",
+                    "path": "/p/voice-kit/history"
+                  }
+                ],
+                "composer_file_ingest": {
+                  "endpoint": "/ingest/file",
+                  "accept": ["*", "image/*", ".pdf"],
+                  "mode": "intercept",
+                  "when": "conversations"
+                },
+                "composer_slash": [
+                  {
+                    "command": "voice-summary",
+                    "description": "Summarize recent voice clips",
+                    "endpoint": "/slash/summary",
+                    "when": "all"
+                  }
+                ],
+                "status_bar": {
+                  "path": "/status-bar",
+                  "interval_secs": 1,
+                  "when": "all"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let full = install_plugin_dir(&full_src, &plugins_dir, None).unwrap();
+        let slots = full.manifest.ui_slots.expect("parsed ui_slots");
+        assert_eq!(slots.composer_actions.len(), 3);
+        assert_eq!(slots.composer_actions[0].id, "mic");
+        assert!(slots.composer_actions[0].mobile_pinned);
+        assert_eq!(slots.composer_actions[0].width, Some(200));
+        assert_eq!(slots.composer_actions[0].height, Some(560));
+        assert_eq!(
+            slots.composer_actions[0].permissions,
+            vec!["microphone", "composer:send"]
+        );
+        assert_eq!(
+            slots.composer_actions[1].endpoint.as_deref(),
+            Some("/actions/note")
+        );
+        assert_eq!(
+            slots.composer_actions[1].prompt_placeholder.as_deref(),
+            Some("Enter note...")
+        );
+        assert_eq!(
+            slots.composer_actions[2].path.as_deref(),
+            Some("/p/voice-kit/history")
+        );
+        let ingest = slots.composer_file_ingest.expect("ingest slot");
+        assert_eq!(ingest.endpoint, "/ingest/file");
+        assert_eq!(ingest.mode, "intercept");
+        assert_eq!(ingest.accept, vec!["*", "image/*", ".pdf"]);
+        assert_eq!(slots.composer_slash.len(), 1);
+        assert_eq!(slots.composer_slash[0].command, "/voice-summary");
+        let sb = slots.status_bar.expect("status_bar slot");
+        assert_eq!(sb.path, "/status-bar");
+        assert_eq!(sb.interval_secs, 5); // clamped floor 5s
+
+        // 3. Strict path & permission validators reject traversal, absolute URLs, and host API paths.
+        for bad in [
+            "http://evil.example/hook",
+            "https://evil.example/hook",
+            "//evil.example/hook",
+            "../other-plugin/service/x",
+            "/a/../b",
+            "/%2e%2e/secret",
+            "/api/sessions/s-123/send",
+            "/api/plugins/other/service/foo",
+            "/plugins/other/ui/index.html",
+            "/ws/events",
+            "/auth/callback",
+        ] {
+            assert!(
+                validate_plugin_service_endpoint(bad).is_err(),
+                "expected service endpoint `{bad}` to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_plugin_service_endpoint("actions/run?mode=fast").unwrap(),
+            "/actions/run?mode=fast"
+        );
+        for bad_entry in [
+            "http://evil.example/mic.html",
+            "//evil.example/mic.html",
+            "/ui/mic.html",
+            "../manifest.json",
+            "ui/../../etc/passwd",
+            "ui/%2e%2e/secret.html",
+        ] {
+            assert!(
+                validate_plugin_ui_entry_path(bad_entry).is_err(),
+                "expected entry_path `{bad_entry}` to be rejected"
+            );
+        }
+        assert!(validate_plugin_navigate_path("https://evil.example").is_err());
+        assert!(validate_plugin_navigate_path("//evil.example").is_err());
+        assert!(validate_plugin_navigate_path("/api/sessions/s-1").is_err());
+        assert!(validate_plugin_navigate_path("/bots/main").is_ok());
+        assert!(validate_plugin_slot_permission("camera").is_err());
+        assert!(validate_plugin_slot_permission("microphone").is_ok());
+
+        // 4. Pure `validate_and_normalize` returns explicit Err on illegal manifest slots,
+        //    and `install_plugin_dir` strips invalid slots cleanly.
+        let bad_slots: PluginUiSlotsSpec = serde_json::from_str(
+            r#"{
+              "composer_actions": [
+                { "id": "evil-post", "label": "Evil", "kind": "post", "endpoint": "/api/sessions/s-1/send" },
+                { "id": "evil-url", "label": "Evil2", "kind": "post", "endpoint": "https://evil.com/x" },
+                { "id": "evil-iframe", "label": "Evil3", "kind": "popover_iframe", "entry_path": "../manifest.json" },
+                { "id": "evil-perm", "label": "Evil4", "kind": "popover_iframe", "entry_path": "ui/ok.html", "permissions": ["geolocation"] }
+              ],
+              "composer_file_ingest": { "endpoint": "../escape", "accept": ["*"] },
+              "composer_slash": [{ "command": "/bad", "endpoint": "http://evil.com/slash" }],
+              "status_bar": { "path": "/api/sessions/all" }
+            }"#,
+        )
+        .unwrap();
+        assert!(bad_slots.validate_and_normalize(None).is_err());
+        assert!(bad_slots.sanitize(None).is_none());
+
+        let bad_src = root.join("evil-plug");
+        fs::create_dir_all(bad_src.join("ui")).unwrap();
+        fs::write(bad_src.join("ui/ok.html"), "<p>ok</p>").unwrap();
+        fs::write(
+            bad_src.join("manifest.json"),
+            serde_json::json!({
+                "id": "evil-plug",
+                "name": "Evil Plug",
+                "ui_slots": bad_slots,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded_bad = install_plugin_dir(&bad_src, &plugins_dir, None).unwrap();
+        assert!(loaded_bad.manifest.ui_slots.is_none());
 
         let _ = fs::remove_dir_all(root);
     }
