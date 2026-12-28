@@ -1,12 +1,11 @@
-import { Bot, LayoutGrid, MessageSquare, Puzzle } from 'lucide-react';
+import { LayoutGrid, MessageSquare, Puzzle } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import type { MobileTabId } from '../lib/mobileNav';
 
 interface MobileBottomTabsProps {
   activeTab: MobileTabId;
   onSelectTab: (tab: MobileTabId) => void;
-  botUnreadCount: number;
-  chatUnreadCount: number;
+  conversationsUnreadCount: number;
   pluginBadgeCount: number;
   pluginBadgeDot: boolean;
   moreUnreadCount: number;
@@ -20,8 +19,7 @@ function fmtTabBadge(count: number): string | null {
 export function MobileBottomTabs({
   activeTab,
   onSelectTab,
-  botUnreadCount,
-  chatUnreadCount,
+  conversationsUnreadCount,
   pluginBadgeCount,
   pluginBadgeDot,
   moreUnreadCount,
@@ -31,22 +29,15 @@ export function MobileBottomTabs({
   const tabs: Array<{
     id: MobileTabId;
     label: string;
-    icon: typeof Bot;
+    icon: typeof MessageSquare;
     badge: string | null;
     dot: boolean;
   }> = [
     {
-      id: 'bots',
-      label: t('nav.bots'),
-      icon: Bot,
-      badge: fmtTabBadge(botUnreadCount),
-      dot: false,
-    },
-    {
-      id: 'chat',
+      id: 'conversations',
       label: t('nav.chat'),
       icon: MessageSquare,
-      badge: fmtTabBadge(chatUnreadCount),
+      badge: fmtTabBadge(conversationsUnreadCount),
       dot: false,
     },
     {

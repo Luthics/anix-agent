@@ -517,14 +517,9 @@ export function CommandPaletteModal({
           id: 'act:bots',
           title: activeView === 'bots' ? t('cmdk.act_chat') : t('cmdk.act_bots'),
           subtitle: activeView === 'bots' ? t('cmdk.act_chat_sub') : t('cmdk.act_bots_sub'),
-          shortcut:
-            activeView === 'bots'
-              ? 'Ctrl+1'
-              : formatCtrlDigitShortcut(
-                  getCtrlDigitForNavId(installedPlugins, sidebarPinnedNavIds, 'core:bots', hostDefaultPinnedNav),
-                ),
+          shortcut: 'Ctrl+1',
           icon: activeView === 'bots' ? <MessageSquare size={15} /> : <Bot size={15} />,
-          searchText: 'bots always on autonomous daemon schedule cron webhook a2a agent card memory',
+          searchText: 'bots chats conversations always on autonomous daemon schedule cron webhook a2a agent card memory',
           onSelect: () => runAndClose(() => onChangeView(activeView === 'bots' ? 'chat' : 'bots')),
         },
         ...(canPromoteToBot && onPromoteToBot

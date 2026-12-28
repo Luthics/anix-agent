@@ -64,7 +64,7 @@ describe('Lark rail Recent Dock', () => {
     // BOTH `plugin:tech-tree` and `plugin:tech-tree:/graph/anix` must be excluded!
     const whileTechTreeActive = selectVisibleRecentDockItems(
       items,
-      new Set(['core:bots', 'plugin:eidren:im']),
+      new Set(['core:schedules', 'plugin:eidren:im']),
       5,
       'plugin:tech-tree',
     );

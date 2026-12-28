@@ -5,6 +5,8 @@ import { AsyncQuestionsBanner } from './components/AsyncQuestionsBanner';
 import { AuthTokenModal } from './components/AuthTokenModal';
 import { BotsView } from './components/BotsView';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { CreateBotModal } from './components/CreateBotModal';
+import { ImConversationsPane } from './components/ImConversationsPane';
 import { PrimaryRail } from './components/PrimaryRail';
 import { PromoteBotModal } from './components/PromoteBotModal';
 import { SchedulesView } from './components/SchedulesView';
@@ -77,6 +79,11 @@ import {
   writeLocalBotOrder,
 } from './lib/botOrder';
 import { isBotSessionBound } from './lib/botViewState';
+import {
+  collectBotSessionIds,
+  filterDirectorySessions,
+  filterHumanTempSessions,
+} from './lib/conversationClassify';
 import {
   computeBotBadgeTotals,
   computeChatUnreadTotals,
@@ -194,8 +201,36 @@ export function App() {
             ? 'tasks'
             : initialRoute.view === 'usage'
               ? 'usage'
-              : 'chat',
+              : initialRoute.view === 'chat' && !initialRoute.sessionId && !initialRoute.nodeId
+                ? 'bots'
+                : 'chat',
   );
+  const lastConversationViewRef = useRef<'bots' | 'chat'>(
+    initialRoute.view === 'chat' && (initialRoute.sessionId || initialRoute.nodeId) ? 'chat' : 'bots',
+  );
+  const [conversationsListMode, setConversationsListMode] = useState<'im' | 'directory'>(() => {
+    try {
+      const saved = window.localStorage.getItem('anix.conversations_list_mode.v1');
+      return saved === 'directory' ? 'directory' : 'im';
+    } catch {
+      return 'im';
+    }
+  });
+  const handleChangeConversationsListMode = useCallback((mode: 'im' | 'directory') => {
+    setConversationsListMode(mode);
+    try {
+      window.localStorage.setItem('anix.conversations_list_mode.v1', mode);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+  const [dirIncludeBotInternals, setDirIncludeBotInternals] = useState(false);
+  const [createBotModalOpen, setCreateBotModalOpen] = useState(false);
+  const [createBotDefaultNodeId, setCreateBotDefaultNodeId] = useState<string | null>(null);
+  const handleOpenCreateBotModal = useCallback((defaultHostNodeId?: string | null) => {
+    setCreateBotDefaultNodeId(defaultHostNodeId ?? null);
+    setCreateBotModalOpen(true);
+  }, []);
   const [selectedBotId, setSelectedBotId] = useState<string | null>(() =>
     initialRoute.view === 'bots' ? initialRoute.botId : null,
   );
@@ -1273,6 +1308,9 @@ export function App() {
 
   const handleChangeView = useCallback(
     (view: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
+      if (view === 'bots' || view === 'chat') {
+        lastConversationViewRef.current = view;
+      }
       setActiveView(view);
       setSettingsModalOpen(false);
       setMobileTab(mobileTabForView(view));
@@ -1283,17 +1321,25 @@ export function App() {
     [],
   );
 
+  const handleOpenConversations = useCallback(() => {
+    setActiveLightNodeId(null);
+    setSettingsModalOpen(false);
+    const target = lastConversationViewRef.current;
+    setActiveView(target);
+    setMobileTab('conversations');
+    if (isMobile) {
+      setMobileSurface('list');
+    }
+  }, [isMobile]);
+
   const handleMobileSelectTab = useCallback((tab: MobileTabId) => {
     setMobileTab(tab);
     setMobileSurface('list');
     setActiveLightNodeId(null);
     setMobileSidebarOpen(false);
     setSettingsModalOpen(false);
-    if (tab === 'bots') {
+    if (tab === 'conversations') {
       setSelectedBotId(null);
-      setActiveView('bots');
-    } else if (tab === 'chat') {
-      setActiveView('chat');
     }
   }, []);
 
@@ -1302,11 +1348,8 @@ export function App() {
     setMobileSurface('list');
     setActiveLightNodeId(null);
     setMobileSidebarOpen(false);
-    if (tab === 'bots') {
+    if (tab === 'conversations') {
       setSelectedBotId(null);
-      setActiveView('bots');
-    } else if (tab === 'chat') {
-      setActiveView('chat');
     }
   }, []);
 
@@ -1388,7 +1431,7 @@ export function App() {
       if (target.view === 'bots') {
         if (target.botId) {
           setSelectedBotId(target.botId);
-          setMobileTab('bots');
+          setMobileTab('conversations');
           setMobileSurface('detail');
         }
         handleChangeView('bots');
@@ -1396,7 +1439,7 @@ export function App() {
       }
       if (target.view === 'chat') {
         setActiveLightNodeId(null);
-        setMobileTab('chat');
+        setMobileTab('conversations');
         setMobileSurface('detail');
       }
       handleChangeView(target.view);
@@ -1409,9 +1452,7 @@ export function App() {
   useEffect(() => {
     const targetPath =
       isMobile && mobileSurface === 'list'
-        ? mobileTab === 'bots'
-          ? formatAppRoute({ view: 'bots', nodeId: botNodeId, botId: null })
-          : '/'
+        ? '/'
         : activeView === 'bots'
         ? formatAppRoute({ view: 'bots', nodeId: botNodeId, botId: selectedBotId })
         : activeView === 'schedules'
@@ -1451,7 +1492,8 @@ export function App() {
     const nextUrl = `${targetPath}${search}`;
     const isInitialHydration =
       lastSyncedPathRef.current === null ||
-      (curPath === '/' && targetPath.startsWith('/s/')) ||
+      (curPath === '/' && (targetPath.startsWith('/s/') || targetPath.startsWith('/bots'))) ||
+      (curPath === '/bots' && targetPath.startsWith('/bots/')) ||
       (activeNodeId !== null &&
         curPath === formatAppRoute({ view: 'chat', nodeId: activeNodeId, sessionId: null }) &&
         targetPath.startsWith(`/nodes/${encodeURIComponent(activeNodeId)}/s/`));
@@ -1524,6 +1566,11 @@ export function App() {
       if (route.view === 'iot') {
         setActiveView('chat');
         setActiveLightNodeId(route.lightNodeId);
+        return;
+      }
+      if (route.view === 'chat' && !route.sessionId && !route.nodeId) {
+        setActiveView('bots');
+        setActiveLightNodeId(null);
         return;
       }
       setActiveView('chat');
@@ -1676,7 +1723,7 @@ export function App() {
       setSelectedBotId(botId);
       setBotTimelineView('bot_pure');
       setBotChildThread(null);
-      setMobileTab('bots');
+      setMobileTab('conversations');
       setMobileSurface('detail');
       handleChangeView('bots');
       const matched = botsList.find((e) => botEntryMatches(e, botId, resolvedNode));
@@ -1708,7 +1755,7 @@ export function App() {
         handleBindBotSession(null, null, null, 'bot_pure');
       }
       if (isMobile) {
-        setMobileTab('bots');
+        setMobileTab('conversations');
         setMobileSurface(bid ? 'detail' : 'list');
         if (bid) {
           setActiveView('bots');
@@ -1879,7 +1926,7 @@ export function App() {
     (hostNodeId: string | null, sessionId: string) => {
       manuallyUnreadKeysRef.current.delete(`${hostNodeId ?? '__local__'}:${sessionId}`);
       setActiveLightNodeId(null);
-      setMobileTab('chat');
+      setMobileTab('conversations');
       setMobileSurface('detail');
       if (hostNodeId === activeNodeId) {
         selectSession(sessionId, { view: 'full' });
@@ -2140,8 +2187,7 @@ export function App() {
           if (target) {
             e.preventDefault();
             if (target.kind === 'chat') {
-              setActiveLightNodeId(null);
-              handleChangeView('chat');
+              handleOpenConversations();
             } else if (target.kind === 'core') {
               handleChangeView(target.view);
             } else if (target.kind === 'bot') {
@@ -2880,26 +2926,45 @@ export function App() {
     return new Set(resolved.pinned.map((i) => i.id));
   }, [botsList, displayPrefs.sidebarPinnedNavIds, host?.default_pinned_nav, installedPlugins]);
 
+  const botSessionIdSet = useMemo(() => collectBotSessionIds(botsList), [botsList]);
+
+  const humanTempSessions = useMemo(
+    () => filterHumanTempSessions(allClusterSessions, botSessionIdSet),
+    [allClusterSessions, botSessionIdSet],
+  );
+
+  const { visible: directorySessions, hiddenCount: hiddenBotInternalsCount } = useMemo(
+    () => filterDirectorySessions(allClusterSessions, botSessionIdSet, dirIncludeBotInternals),
+    [allClusterSessions, botSessionIdSet, dirIncludeBotInternals],
+  );
+
   const chatBadgeTotals = useMemo(
     () =>
-      computeChatUnreadTotals(allClusterSessions, manuallyUnreadKeysRef.current, {
+      computeChatUnreadTotals(humanTempSessions, manuallyUnreadKeysRef.current, {
         hostNodeId: activeNodeId,
-        sessionId: snapshot?.session_id ?? null,
+        sessionId: activeView === 'chat' ? (snapshot?.session_id ?? null) : null,
         localGatewayId,
       }),
-    [allClusterSessions, activeNodeId, snapshot?.session_id, localGatewayId],
+    [humanTempSessions, activeNodeId, activeView, snapshot?.session_id, localGatewayId],
   );
-  const chatUnreadCount = chatBadgeTotals.totalUnread;
 
   const botBadgeTotals = useMemo(
     () =>
       computeBotBadgeTotals(botsList, {
-        botId: selectedBotId,
+        botId: activeView === 'bots' ? selectedBotId : null,
         hostNodeId: effectiveBotNodeId,
         localGatewayId,
       }),
-    [botsList, selectedBotId, effectiveBotNodeId, localGatewayId],
+    [botsList, activeView, selectedBotId, effectiveBotNodeId, localGatewayId],
   );
+
+  const conversationsUnreadCount = botBadgeTotals.totalUnread + chatBadgeTotals.totalUnread;
+  const conversationsHasWarnBadge = useMemo(
+    () => botsList.some((b) => (b.item.pending_requests ?? 0) > 0),
+    [botsList],
+  );
+  const otherUnreadForBotBack = botBadgeTotals.otherUnread + chatBadgeTotals.totalUnread;
+  const otherUnreadForChatBack = botBadgeTotals.totalUnread + chatBadgeTotals.otherUnread;
 
   const pluginBadgeSummary = useMemo(
     () => computePluginBadgeSummary(installedPlugins, pluginBadges),
@@ -2919,141 +2984,165 @@ export function App() {
     snapshotSessionId: snapshot?.session_id,
   });
 
-  const renderMobileTier1List = () => {
-    if (mobileTab === 'bots') {
+  const renderConversationsListPane = (mobileFull: boolean) => {
+    if (conversationsListMode === 'im') {
       return (
-        <main className="anix-center anix-mobile-list-stage">
-          <BotsView
-            isMobile={true}
-            mobileMode="list"
-            otherBotsUnreadCount={botBadgeTotals.otherUnread}
-            onMobileBackToList={() => handleMobileBackToTab('bots')}
-            onOpenMobileMenu={() => handleMobileBackToTab('bots')}
-            gateways={hiveMesh.gateways}
-            localGatewayId={localGatewayId}
-            selectedNodeId={botNodeId}
-            selectedBotId={selectedBotId}
-            onSelectBot={handleBotsViewSelectBot}
-            bots={botsList}
-            botsLoading={botsLoading}
-            customOrder={botOrder}
-            onReorderBots={handleReorderBots}
-            clusterSessions={allClusterSessions}
-            botTimelineView={botTimelineView}
-            onChangeBotTimelineView={handleChangeBotTimelineView}
-            activeChildThread={botChildThread}
-            onOpenChildThread={handleOpenBotChildThread}
-            onCloseChildThread={handleCloseBotChildThread}
-            onRefreshBots={(target) => refreshBotsList(target)}
-            onMarkBotRead={handleMarkBotRead}
-            pinnedNavIds={pinnedRailIdSet}
-            onTogglePinBot={handleTogglePinBot}
-            onBindBotSession={handleBindBotSession}
-            onOpenUnderlyingSession={handleOpenAgentSession}
-            activeSnapshot={null}
-            liveChatBound={false}
-            liveOverlaysSlot={null}
-            liveComposerSlot={null}
-            refreshTick={botRefreshTick}
-            sessionQuestions={sessionQuestions}
-            onRespondSessionQuestion={handleRespondSessionQuestion}
-            onSendFirstBotMessage={handleSendFirstBotMessage}
-            onToast={pushToast}
-          />
-        </main>
+        <ImConversationsPane
+          width={sidebarWidth}
+          dragging={sidebarDragging}
+          collapsed={mobileFull ? false : sidebarCollapsed}
+          isMobile={isMobile}
+          mobileFullPage={mobileFull}
+          gateways={hiveMesh.gateways}
+          localGatewayId={localGatewayId}
+          bots={botsList}
+          botsLoading={botsLoading}
+          customOrder={botOrder}
+          onReorderBots={handleReorderBots}
+          tempSessions={humanTempSessions}
+          activeView={activeView}
+          selectedBotId={selectedBotId}
+          selectedBotNodeId={botNodeId}
+          activeSessionId={activeLightNode ? null : (snapshot?.session_id ?? null)}
+          activeSessionNodeId={activeNodeId}
+          switchingSessionId={switchingSessionId}
+          onSelectBot={handleSelectBot}
+          onSelectTempSession={(hostNodeId, sid) => {
+            setActiveLightNodeId(null);
+            const matched = allClusterSessions.find(
+              (e) => e.hostNodeId === hostNodeId && e.session.id === sid,
+            );
+            if (matched && !matched.session.source?.startsWith('bot:')) {
+              recordRecent({
+                kind: 'session',
+                hostNodeId,
+                sessionId: sid,
+                label: cleanSessionTitle(matched.session.title || sid),
+                subtitle: matched.session.cwd || undefined,
+              });
+            }
+            handleOpenAgentSession(hostNodeId, sid);
+          }}
+          onRefresh={() => {
+            void refreshBotsList('all');
+          }}
+          onOpenCreateBot={handleOpenCreateBotModal}
+          onOpenNewTempSession={(hostNodeId) => {
+            setActiveLightNodeId(null);
+            setNewModalTab('new');
+            setNewModalCwd(null);
+            setNewModalNodeId(hostNodeId !== undefined ? hostNodeId : activeNodeId);
+            setNewModalOpen(true);
+          }}
+          onSwitchToDirectoryView={() => handleChangeConversationsListMode('directory')}
+          pinnedNavIds={pinnedRailIdSet}
+          onTogglePinBot={handleTogglePinBot}
+        />
       );
     }
-    if (mobileTab === 'chat') {
+
+    return (
+      <Sidebar
+        width={sidebarWidth}
+        dragging={mobileFull ? false : sidebarDragging}
+        hidePrimaryNav={true}
+        onSelectBot={handleSelectBot}
+        collapsed={mobileFull ? false : sidebarCollapsed}
+        isMobile={isMobile}
+        mobileOpen={mobileFull ? true : mobileSidebarOpen}
+        mobileFullPage={mobileFull}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        activeView={activeView}
+        onChangeView={handleChangeView}
+        installedPlugins={installedPlugins}
+        activePluginId={activePluginId}
+        activePluginMenuId={activePluginMenuId}
+        pluginBadges={pluginBadges}
+        onSelectPlugin={handleSelectPlugin}
+        hiveOnlineCount={hiveOnlineCount}
+        activeNodeId={activeNodeId}
+        localGatewayId={localGatewayId}
+        gateways={hiveMesh.gateways}
+        sidebarNodeScope={sidebarNodeScope}
+        onChangeSidebarNodeScope={handleChangeSidebarNodeScope}
+        sidebarViewMode={sidebarViewMode}
+        onChangeSidebarViewMode={handleChangeSidebarViewMode}
+        clusterSessions={directorySessions}
+        syncProgress={clusterSyncProgress}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onSwitchLocalNode={() => handleSwitchNode(null)}
+        host={host}
+        activeSessionId={activeLightNode ? null : (snapshot?.session_id ?? null)}
+        switchingSessionId={switchingSessionId}
+        onSelectClusterSession={(hostNodeId, sid) => {
+          setActiveLightNodeId(null);
+          const matched = allClusterSessions.find(
+            (e) => e.hostNodeId === hostNodeId && e.session.id === sid,
+          );
+          if (matched && !matched.session.source?.startsWith('bot:')) {
+            recordRecent({
+              kind: 'session',
+              hostNodeId,
+              sessionId: sid,
+              label: cleanSessionTitle(matched.session.title || sid),
+              subtitle: matched.session.cwd || undefined,
+            });
+          }
+          handleOpenAgentSession(hostNodeId, sid);
+        }}
+        onOpenNewModal={(cwd, hostNodeId) => {
+          setActiveLightNodeId(null);
+          setNewModalTab('new');
+          setNewModalCwd(cwd ?? null);
+          setNewModalNodeId(hostNodeId !== undefined ? hostNodeId : activeNodeId);
+          setNewModalOpen(true);
+        }}
+        onOpenCreateBot={handleOpenCreateBotModal}
+        onSwitchToImView={() => handleChangeConversationsListMode('im')}
+        includeBotInternals={dirIncludeBotInternals}
+        hiddenBotInternalsCount={hiddenBotInternalsCount}
+        onToggleIncludeBotInternals={() => setDirIncludeBotInternals((v) => !v)}
+        onDeleteClusterSession={handleDeleteClusterSession}
+        onDetachClusterSession={handleDetachClusterSession}
+        onMarkReadClusterSession={handleMarkReadClusterSession}
+        onMarkAllReadClusterSessions={handleMarkAllReadClusterSessions}
+        onMarkUnreadClusterSession={handleMarkUnreadClusterSession}
+        onToast={pushToast}
+        themePref={themePref}
+        onChangeTheme={setThemePref}
+        onOpenSettings={(tab) => {
+          setSettingsTargetNodeId(activeNodeId);
+          setSettingsInitialTab(tab ?? 'display');
+          setSettingsModalOpen(true);
+        }}
+        onOpenSecurity={() => {
+          setSecurityInitialTab('nodes');
+          setSecurityModalOpen(true);
+        }}
+        activeSettingsSection={
+          securityModalOpen ? 'security' : settingsModalOpen ? settingsInitialTab : null
+        }
+        displayPrefs={displayPrefs}
+        onChangeSidebarPinnedNavIds={(ids) =>
+          updateDisplayPrefs({ sidebarPinnedNavIds: ids })
+        }
+        activeLightNodeId={activeLightNode?.id ?? null}
+        onSelectLightNode={(nid) => {
+          setActiveLightNodeId(nid);
+          setMobileTab('conversations');
+          setMobileSurface('detail');
+          handleChangeView('chat');
+        }}
+      />
+    );
+  };
+
+  const renderMobileTier1List = () => {
+    if (mobileTab === 'conversations') {
       return (
         <main className="anix-center anix-mobile-list-stage">
-          <Sidebar
-            width={sidebarWidth}
-            dragging={false}
-            hidePrimaryNav={true}
-            onSelectBot={handleSelectBot}
-            collapsed={false}
-            isMobile={true}
-            mobileOpen={true}
-            mobileFullPage={true}
-            onCloseMobile={() => setMobileSidebarOpen(false)}
-            onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-            activeView={activeView}
-            onChangeView={handleChangeView}
-            installedPlugins={installedPlugins}
-            activePluginId={activePluginId}
-            activePluginMenuId={activePluginMenuId}
-            pluginBadges={pluginBadges}
-            onSelectPlugin={handleSelectPlugin}
-            hiveOnlineCount={hiveOnlineCount}
-            activeNodeId={activeNodeId}
-            localGatewayId={localGatewayId}
-            gateways={hiveMesh.gateways}
-            sidebarNodeScope={sidebarNodeScope}
-            onChangeSidebarNodeScope={handleChangeSidebarNodeScope}
-            sidebarViewMode={sidebarViewMode}
-            onChangeSidebarViewMode={handleChangeSidebarViewMode}
-            clusterSessions={allClusterSessions}
-            syncProgress={clusterSyncProgress}
-            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-            onSwitchLocalNode={() => handleSwitchNode(null)}
-            host={host}
-            activeSessionId={activeLightNode ? null : (snapshot?.session_id ?? null)}
-            switchingSessionId={switchingSessionId}
-            onSelectClusterSession={(hostNodeId, sid) => {
-              setActiveLightNodeId(null);
-              const matched = allClusterSessions.find(
-                (e) => e.hostNodeId === hostNodeId && e.session.id === sid,
-              );
-              if (matched && !matched.session.source?.startsWith('bot:')) {
-                recordRecent({
-                  kind: 'session',
-                  hostNodeId,
-                  sessionId: sid,
-                  label: cleanSessionTitle(matched.session.title || sid),
-                  subtitle: matched.session.cwd || undefined,
-                });
-              }
-              handleOpenAgentSession(hostNodeId, sid);
-            }}
-            onOpenNewModal={(cwd, hostNodeId) => {
-              setActiveLightNodeId(null);
-              setNewModalTab('new');
-              setNewModalCwd(cwd ?? null);
-              setNewModalNodeId(hostNodeId !== undefined ? hostNodeId : activeNodeId);
-              setNewModalOpen(true);
-            }}
-            onDeleteClusterSession={handleDeleteClusterSession}
-            onDetachClusterSession={handleDetachClusterSession}
-            onMarkReadClusterSession={handleMarkReadClusterSession}
-            onMarkAllReadClusterSessions={handleMarkAllReadClusterSessions}
-            onMarkUnreadClusterSession={handleMarkUnreadClusterSession}
-            onToast={pushToast}
-            themePref={themePref}
-            onChangeTheme={setThemePref}
-            onOpenSettings={(tab) => {
-              setSettingsTargetNodeId(activeNodeId);
-              setSettingsInitialTab(tab ?? 'display');
-              setSettingsModalOpen(true);
-            }}
-            onOpenSecurity={() => {
-              setSecurityInitialTab('nodes');
-              setSecurityModalOpen(true);
-            }}
-            activeSettingsSection={
-              securityModalOpen ? 'security' : settingsModalOpen ? settingsInitialTab : null
-            }
-            displayPrefs={displayPrefs}
-            onChangeSidebarPinnedNavIds={(ids) =>
-              updateDisplayPrefs({ sidebarPinnedNavIds: ids })
-            }
-            activeLightNodeId={activeLightNode?.id ?? null}
-            onSelectLightNode={(nid) => {
-              setActiveLightNodeId(nid);
-              setMobileTab('chat');
-              setMobileSurface('detail');
-              handleChangeView('chat');
-            }}
-          />
+          {renderConversationsListPane(true)}
         </main>
       );
     }
@@ -3125,6 +3214,7 @@ export function App() {
           }
           chatPaneCollapsed={sidebarCollapsed}
           onToggleChatPane={() => setSidebarCollapsed((v) => !v)}
+          onOpenConversations={handleOpenConversations}
           onChangeView={(v) => {
             if (v === 'chat') setActiveLightNodeId(null);
             handleChangeView(v);
@@ -3157,7 +3247,8 @@ export function App() {
             void refreshNotifications();
           }}
           inboxUnreadCount={unreadNotifications}
-          chatUnreadCount={chatUnreadCount}
+          conversationsUnreadCount={conversationsUnreadCount}
+          conversationsHasWarnBadge={conversationsHasWarnBadge}
           hiveOnlineCount={hiveOnlineCount}
           hiveTotalCount={(hiveMesh.mesh?.nodes ?? []).length}
           activeWorkflowCount={0}
@@ -3189,95 +3280,9 @@ export function App() {
         </>
       )}
 
-      {!isMobile && activeView === 'chat' && (
-      <Sidebar
-        width={sidebarWidth}
-        dragging={sidebarDragging}
-        hidePrimaryNav={!isMobile}
-        onSelectBot={handleSelectBot}
-        collapsed={sidebarCollapsed}
-        isMobile={isMobile}
-        mobileOpen={mobileSidebarOpen}
-        onCloseMobile={() => setMobileSidebarOpen(false)}
-        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-        activeView={activeView}
-        onChangeView={handleChangeView}
-        installedPlugins={installedPlugins}
-        activePluginId={activePluginId}
-        activePluginMenuId={activePluginMenuId}
-        pluginBadges={pluginBadges}
-        onSelectPlugin={handleSelectPlugin}
-        hiveOnlineCount={hiveOnlineCount}
-        activeNodeId={activeNodeId}
-        localGatewayId={localGatewayId}
-        gateways={hiveMesh.gateways}
-        sidebarNodeScope={sidebarNodeScope}
-        onChangeSidebarNodeScope={handleChangeSidebarNodeScope}
-        sidebarViewMode={sidebarViewMode}
-        onChangeSidebarViewMode={handleChangeSidebarViewMode}
-        clusterSessions={allClusterSessions}
-        syncProgress={clusterSyncProgress}
-        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        onSwitchLocalNode={() => handleSwitchNode(null)}
-        host={host}
-        activeSessionId={activeLightNode ? null : (snapshot?.session_id ?? null)}
-        switchingSessionId={switchingSessionId}
-        onSelectClusterSession={(hostNodeId, sid) => {
-          setActiveLightNodeId(null);
-          const matched = allClusterSessions.find(
-            (e) => e.hostNodeId === hostNodeId && e.session.id === sid,
-          );
-          if (matched && !matched.session.source?.startsWith('bot:')) {
-            recordRecent({
-              kind: 'session',
-              hostNodeId,
-              sessionId: sid,
-              label: cleanSessionTitle(matched.session.title || sid),
-              subtitle: matched.session.cwd || undefined,
-            });
-          }
-          handleOpenAgentSession(hostNodeId, sid);
-        }}
-        onOpenNewModal={(cwd, hostNodeId) => {
-          setActiveLightNodeId(null);
-          setNewModalTab('new');
-          setNewModalCwd(cwd ?? null);
-          setNewModalNodeId(hostNodeId !== undefined ? hostNodeId : activeNodeId);
-          setNewModalOpen(true);
-        }}
-        onDeleteClusterSession={handleDeleteClusterSession}
-        onDetachClusterSession={handleDetachClusterSession}
-        onMarkReadClusterSession={handleMarkReadClusterSession}
-        onMarkAllReadClusterSessions={handleMarkAllReadClusterSessions}
-        onMarkUnreadClusterSession={handleMarkUnreadClusterSession}
-        onToast={pushToast}
-        themePref={themePref}
-        onChangeTheme={setThemePref}
-        onOpenSettings={(tab) => {
-          setSettingsTargetNodeId(activeNodeId);
-          setSettingsInitialTab(tab ?? 'display');
-          setSettingsModalOpen(true);
-        }}
-        onOpenSecurity={() => {
-          setSecurityInitialTab('nodes');
-          setSecurityModalOpen(true);
-        }}
-        activeSettingsSection={
-          securityModalOpen ? 'security' : settingsModalOpen ? settingsInitialTab : null
-        }
-        displayPrefs={displayPrefs}
-        onChangeSidebarPinnedNavIds={(ids) =>
-          updateDisplayPrefs({ sidebarPinnedNavIds: ids })
-        }
-        activeLightNodeId={activeLightNode?.id ?? null}
-        onSelectLightNode={(nid) => {
-          setActiveLightNodeId(nid);
-          handleChangeView('chat');
-        }}
-      />
-      )}
+      {!isMobile && (activeView === 'bots' || activeView === 'chat') && renderConversationsListPane(false)}
 
-      {!sidebarCollapsed && !isMobile && activeView === 'chat' && (
+      {!sidebarCollapsed && !isMobile && (activeView === 'bots' || activeView === 'chat') && (
         <div
           className={`anix-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
           onMouseDown={(e) => {
@@ -3415,10 +3420,12 @@ export function App() {
         <main className="anix-center">
           <BotsView
             isMobile={isMobile}
+            hideRoster={!isMobile}
+            onOpenCreateBot={handleOpenCreateBotModal}
             mobileMode={isMobile ? mobileSurface : 'detail'}
-            otherBotsUnreadCount={botBadgeTotals.otherUnread}
-            onMobileBackToList={() => handleMobileBackToTab('bots')}
-            onOpenMobileMenu={() => handleMobileBackToTab('bots')}
+            otherBotsUnreadCount={otherUnreadForBotBack}
+            onMobileBackToList={() => handleMobileBackToTab('conversations')}
+            onOpenMobileMenu={() => handleMobileBackToTab('conversations')}
             gateways={hiveMesh.gateways}
             localGatewayId={localGatewayId}
             selectedNodeId={botNodeId}
@@ -3567,7 +3574,7 @@ export function App() {
           key={activeLightNode.id}
           node={activeLightNode}
           isMobile={isMobile}
-          onOpenMobileMenu={() => handleMobileBackToTab('chat')}
+          onOpenMobileMenu={() => handleMobileBackToTab('conversations')}
           onBackToLocal={() => setActiveLightNodeId(null)}
           onOpenHiveTopology={(nid) => {
             setSelectedHiveNodeId(nid);
@@ -3597,8 +3604,8 @@ export function App() {
             <Header
               isHero={isHero}
               isMobile={isMobile}
-              onOpenMobileMenu={() => handleMobileBackToTab('chat')}
-              otherChatUnreadCount={chatBadgeTotals.otherUnread}
+              onOpenMobileMenu={() => handleMobileBackToTab('conversations')}
+              otherChatUnreadCount={otherUnreadForChatBack}
               snapshot={snapshot}
               wsStatus={wsStatus}
               hasDeviceTools={!!toolsNode}
@@ -3919,13 +3926,25 @@ export function App() {
         <MobileBottomTabs
           activeTab={mobileTab}
           onSelectTab={handleMobileSelectTab}
-          botUnreadCount={botBadgeTotals.totalUnread}
-          chatUnreadCount={chatBadgeTotals.totalUnread}
+          conversationsUnreadCount={conversationsUnreadCount}
           pluginBadgeCount={pluginBadgeSummary.totalCount}
           pluginBadgeDot={pluginBadgeSummary.hasDot}
           moreUnreadCount={unreadNotifications}
         />
       )}
+
+      <CreateBotModal
+        open={createBotModalOpen}
+        defaultHostNodeId={createBotDefaultNodeId}
+        gateways={hiveMesh.gateways}
+        localGatewayId={localGatewayId}
+        onClose={() => setCreateBotModalOpen(false)}
+        onCreated={async (botId, hostNodeId) => {
+          await refreshBotsList(hostNodeId);
+          handleSelectBot(botId, hostNodeId);
+        }}
+        onToast={pushToast}
+      />
 
       <SpawnAgentModal
         open={spawnModalOpen}
@@ -3956,7 +3975,7 @@ export function App() {
         }}
         onCreate={async (req, targetNodeId) => {
           handleChangeView('chat');
-          setMobileTab('chat');
+          setMobileTab('conversations');
           setMobileSurface('detail');
           if (targetNodeId === activeNodeId) {
             return createNewSession(req);

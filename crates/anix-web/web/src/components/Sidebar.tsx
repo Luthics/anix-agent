@@ -27,6 +27,7 @@ import {
   PanelLeft,
   Pin,
   PinOff,
+  Plus,
   Puzzle,
   RotateCcw,
   Search,
@@ -136,6 +137,14 @@ interface SidebarProps {
   onChangeSidebarPinnedNavIds?: (ids: string[] | null) => void;
   activeLightNodeId?: string | null;
   onSelectLightNode?: (nodeId: string) => void;
+  /** Toggle back from Directory ("By Node / Project") view to default Pure IM view. */
+  onSwitchToImView?: () => void;
+  /** Directory view optional filter: include Bot underlying & delegated subagent sessions (default OFF). */
+  includeBotInternals?: boolean;
+  hiddenBotInternalsCount?: number;
+  onToggleIncludeBotInternals?: () => void;
+  /** Unified `+` menu option to create a new Always-On Bot directly from directory view. */
+  onOpenCreateBot?: (defaultHostNodeId?: string | null) => void;
 }
 
 const PINNED_PROJECTS_KEY = 'anix.sidebar.pinnedProjects';
@@ -259,11 +268,17 @@ export function Sidebar({
   onChangeSidebarPinnedNavIds,
   activeLightNodeId = null,
   onSelectLightNode,
+  onSwitchToImView,
+  includeBotInternals = false,
+  hiddenBotInternalsCount = 0,
+  onToggleIncludeBotInternals,
+  onOpenCreateBot,
 }: SidebarProps) {
   const { t } = useI18n();
   const query = '';
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [draggingNavId, setDraggingNavId] = useState<string | null>(null);
   const [navDropTarget, setNavDropTarget] = useState<{
     id: string;
@@ -271,6 +286,7 @@ export function Sidebar({
   } | null>(null);
   const scopeMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const newMenuRef = useRef<HTMLDivElement | null>(null);
 
   const hostDefaultPinnedNav = host?.default_pinned_nav ?? null;
   const resolvedNav = useMemo(
@@ -392,20 +408,6 @@ export function Sidebar({
       };
     }
     switch (item.view) {
-      case 'bots':
-        return {
-          label: t('nav.bots'),
-          title: withShortcut(t('sidebar.bots_tip')),
-          icon: <Bot size={iconSize} strokeWidth={1.75} />,
-          isActive: activeView === 'bots',
-          badge: null as string | null,
-          badgeDot: false,
-          badgeTone: null as string | null,
-          onActivate: () => {
-            onChangeView(activeView === 'bots' ? 'chat' : 'bots');
-            if (isMobile) onCloseMobile();
-          },
-        };
       case 'schedules':
         return {
           label: t('nav.schedules'),
@@ -503,7 +505,7 @@ export function Sidebar({
   };
 
   useEffect(() => {
-    if (!scopeMenuOpen && !moreMenuOpen) return;
+    if (!scopeMenuOpen && !moreMenuOpen && !newMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (scopeMenuOpen && scopeMenuRef.current && !scopeMenuRef.current.contains(target)) {
@@ -512,11 +514,15 @@ export function Sidebar({
       if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
         setMoreMenuOpen(false);
       }
+      if (newMenuOpen && newMenuRef.current && !newMenuRef.current.contains(target)) {
+        setNewMenuOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setScopeMenuOpen(false);
         setMoreMenuOpen(false);
+        setNewMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onDown);
@@ -525,7 +531,7 @@ export function Sidebar({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [scopeMenuOpen, moreMenuOpen]);
+  }, [scopeMenuOpen, moreMenuOpen, newMenuOpen]);
   const [, setTimeTick] = useState(0);
   useEffect(() => {
     const id = window.setInterval(() => setTimeTick((n) => (n + 1) % 10000), 30_000);
@@ -1542,7 +1548,7 @@ export function Sidebar({
             ) : (
               <div className="anix-brand" title={host ? `Anix v${host.version}` : 'Anix'}>
                 <span className="anix-brand-name">
-                  {mobileFullPage && isMobile ? t('nav.chat') : 'Anix'}
+                  {(mobileFullPage && isMobile) || onSwitchToImView ? t('nav.chat') : 'Anix'}
                 </span>
               </div>
             )}
@@ -1624,7 +1630,80 @@ export function Sidebar({
             >
               <Search size={14.5} />
             </button>
-            {isMobile && mobileFullPage ? (
+            {onSwitchToImView && (
+              <button
+                type="button"
+                className="anix-icon-btn"
+                data-testid="conv-view-toggle-im"
+                title={t('conv.switch_to_im')}
+                aria-label={t('conv.switch_to_im')}
+                onClick={onSwitchToImView}
+              >
+                <MessageSquare size={14.5} />
+              </button>
+            )}
+            {onOpenCreateBot ? (
+              <div className="anix-im-new-wrap" ref={newMenuRef}>
+                <button
+                  type="button"
+                  className={`anix-icon-btn${newMenuOpen ? ' active' : ''}`}
+                  data-testid="conv-new-btn"
+                  title={t('conv.new_btn')}
+                  aria-label={t('conv.new_btn')}
+                  aria-expanded={newMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setNewMenuOpen((v) => !v)}
+                >
+                  <Plus size={15} />
+                </button>
+                {newMenuOpen && (
+                  <div
+                    className="anix-im-new-popover"
+                    role="menu"
+                    data-testid="conv-new-menu"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="conv-new-bot"
+                      className="anix-im-new-item"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        const targetHost =
+                          isAllNodesScope || effectiveNodeScope === '__all__'
+                            ? activeNodeId
+                            : effectiveNodeScope === localGatewayId
+                              ? null
+                              : effectiveNodeScope;
+                        onOpenCreateBot(targetHost);
+                      }}
+                    >
+                      <Bot size={14} strokeWidth={1.8} />
+                      <span>{t('conv.new_bot')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="conv-new-temp"
+                      className="anix-im-new-item"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        const targetHost =
+                          isAllNodesScope || effectiveNodeScope === '__all__'
+                            ? activeNodeId
+                            : effectiveNodeScope === localGatewayId
+                              ? null
+                              : effectiveNodeScope;
+                        onOpenNewModal(undefined, targetHost);
+                      }}
+                    >
+                      <SquarePen size={14} strokeWidth={1.8} />
+                      <span>{t('conv.new_temp_chat')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : isMobile && mobileFullPage ? (
               <button
                 type="button"
                 className="anix-icon-btn"
@@ -1656,8 +1735,27 @@ export function Sidebar({
           </div>
         </div>
 
-        {/* Airy Borderless Primary Nav — omitted in Mobile Tier-1 Sessions tab (bottom 4-Tab owns navigation) */}
-        {!(isMobile && mobileFullPage) && (
+        {/* Subtle default-OFF filter to surface Bot underlying & delegated subagent sessions in Directory view */}
+        {onToggleIncludeBotInternals && (
+          <div className="anix-dir-internals-bar">
+            <button
+              type="button"
+              data-testid="dir-toggle-bot-internals"
+              className={`anix-dir-internals-pill${includeBotInternals ? ' active' : ''}`}
+              aria-pressed={includeBotInternals}
+              onClick={onToggleIncludeBotInternals}
+            >
+              <Bot size={11.5} />
+              <span>{t('conv.dir_include_bot_internals')}</span>
+              {!includeBotInternals && hiddenBotInternalsCount > 0 && (
+                <span className="anix-dir-internals-cnt">{hiddenBotInternalsCount}</span>
+              )}
+            </button>
+          </div>
+        )}
+
+        {/* Airy Borderless Primary Nav — omitted in Mobile Tier-1 & Unified Directory mode */}
+        {!(isMobile && mobileFullPage) && !(hidePrimaryNav && onOpenCreateBot) && (
         <nav className="anix-sidebar-nav" aria-label="Workspace View">
           <button
             type="button"

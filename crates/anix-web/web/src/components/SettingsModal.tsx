@@ -3,7 +3,6 @@ import {
   Activity,
   ArrowLeft,
   BarChart3,
-  Bot,
   CalendarClock,
   CheckCircle2,
   ChevronDown,
@@ -374,8 +373,6 @@ export function SettingsModal({
     );
     const coreLabel = (view: CoreNavView): { label: string; icon: React.ReactNode } => {
       switch (view) {
-        case 'bots':
-          return { label: t('nav.bots'), icon: <Bot size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
         case 'schedules':
           return { label: t('nav.schedules'), icon: <CalendarClock size={15} strokeWidth={1.75} className="anix-settings-nav-ico" /> };
         case 'hive':

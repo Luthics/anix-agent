@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   canonicalSessionKey,
   collectBotSessionIds,
+  filterDirectorySessions,
   filterHumanTempSessions,
   findBotChildThreads,
   isBotUnderlyingSession,
@@ -192,6 +193,7 @@ describe('conversationClassify: Bot underlying sessions, child threads, and temp
       }),
       mkSession('luthicszhao-mb3', 's-human-older', {
         title: 'Debug GPU kernel',
+        workflowRunId: 'system:inflight_resume',
         updatedAt: '2026-12-28T10:00:00Z',
       }),
       mkSession('luthics-yii', 's-human-newer', {
@@ -202,5 +204,30 @@ describe('conversationClassify: Bot underlying sessions, child threads, and temp
 
     const temps = filterHumanTempSessions(all, botSessionIds);
     expect(temps.map((e) => e.session.id)).toEqual(['s-human-newer', 's-human-older']);
+  });
+
+  test('filterDirectorySessions hides Bot underlying & delegated descendants by default and restores them when toggled ON', () => {
+    const all: ClusterSessionEntry[] = [
+      mkSession('debian-dev', 's-bot-curr'),
+      mkSession('luthicszhao-mb3', 's-bot-delegate', {
+        parentSessionId: 's-bot-curr',
+        parentNode: 'debian-dev',
+      }),
+      mkSession('luthicszhao-mb3', 's-human-root'),
+      mkSession('luthicszhao-mb3', 's-human-sub', { parentSessionId: 's-human-root' }),
+    ];
+
+    const defaultOff = filterDirectorySessions(all, botSessionIds, false);
+    expect(defaultOff.hiddenCount).toBe(2);
+    expect(defaultOff.visible.map((e) => e.session.id)).toEqual(['s-human-root', 's-human-sub']);
+
+    const toggledOn = filterDirectorySessions(all, botSessionIds, true);
+    expect(toggledOn.hiddenCount).toBe(0);
+    expect(toggledOn.visible.map((e) => e.session.id)).toEqual([
+      's-bot-curr',
+      's-bot-delegate',
+      's-human-root',
+      's-human-sub',
+    ]);
   });
 });

@@ -73,21 +73,21 @@ function makeSession(
 }
 
 describe('mobileNav: two-tier route hydration & bottom tab visibility', () => {
-  test('hydrates direct Bot and Session URLs into Tier-2 detail, and root list routes into Tier-1 list', () => {
+  test('hydrates direct Bot and Session URLs into Tier-2 detail, and root list routes into Tier-1 conversations list', () => {
     expect(resolveInitialMobileNav(parseAppRoute('/bots'))).toEqual({
-      tab: 'bots',
+      tab: 'conversations',
       surface: 'list',
     });
     expect(resolveInitialMobileNav(parseAppRoute('/nodes/debian-dev/bots/ai-music'))).toEqual({
-      tab: 'bots',
+      tab: 'conversations',
       surface: 'detail',
     });
     expect(resolveInitialMobileNav(parseAppRoute('/'))).toEqual({
-      tab: 'chat',
+      tab: 'conversations',
       surface: 'list',
     });
     expect(resolveInitialMobileNav(parseAppRoute('/s/s-abc123'))).toEqual({
-      tab: 'chat',
+      tab: 'conversations',
       surface: 'detail',
     });
     expect(resolveInitialMobileNav(parseAppRoute('/p/board'))).toEqual({
@@ -104,13 +104,13 @@ describe('mobileNav: two-tier route hydration & bottom tab visibility', () => {
     });
   });
 
-  test('shows bottom tab bar ONLY on mobile Tier-1 list layer, never on desktop or Tier-2 detail', () => {
+  test('shows bottom 3-tab bar ONLY on mobile Tier-1 list layer, never on desktop or Tier-2 detail', () => {
     expect(shouldShowMobileBottomTabs(true, 'list')).toBe(true);
     expect(shouldShowMobileBottomTabs(true, 'detail')).toBe(false);
     expect(shouldShowMobileBottomTabs(false, 'list')).toBe(false);
     expect(shouldShowMobileBottomTabs(false, 'detail')).toBe(false);
-    expect(mobileTabForView('bots')).toBe('bots');
-    expect(mobileTabForView('chat')).toBe('chat');
+    expect(mobileTabForView('bots')).toBe('conversations');
+    expect(mobileTabForView('chat')).toBe('conversations');
     expect(mobileTabForView('plugin')).toBe('plugins');
     expect(mobileTabForView('schedules')).toBe('more');
     expect(mobileTabForView('usage')).toBe('more');

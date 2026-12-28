@@ -1,7 +1,7 @@
 import { toClusterBotEntry, type ClusterBotEntry } from '../hooks/useClusterBots';
 import type { BotListItemDto, BotRuntimeState, InstalledPluginDto, PluginMenuSpecDto } from '../types';
 
-export type CoreNavView = 'bots' | 'schedules' | 'hive' | 'tasks' | 'workflows' | 'usage';
+export type CoreNavView = 'schedules' | 'hive' | 'tasks' | 'workflows' | 'usage';
 
 export type SettingsNavView =
   | 'display'
@@ -13,7 +13,6 @@ export type SettingsNavView =
   | 'security';
 
 export const CORE_NAV_VIEWS: readonly CoreNavView[] = [
-  'bots',
   'schedules',
   'hive',
   'tasks',
@@ -32,7 +31,6 @@ export const SETTINGS_NAV_VIEWS: readonly SettingsNavView[] = [
 ];
 
 export const DEFAULT_CORE_PINNED_IDS: readonly string[] = [
-  'core:bots',
   'core:schedules',
   'core:hive',
   'core:tasks',
@@ -80,7 +78,7 @@ export interface ResolvedSidebarNav {
 }
 
 const VALID_NAV_ID_RE =
-  /^(core:(bots|schedules|hive|tasks|workflows|usage)|settings:(display|plugins|providers|anix|agent|cluster|security)|bot:[A-Za-z0-9][A-Za-z0-9._-]{0,63}(:[a-z0-9][a-z0-9._-]{0,63})?|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
+  /^(core:(schedules|hive|tasks|workflows|usage)|settings:(display|plugins|providers|anix|agent|cluster|security)|bot:[A-Za-z0-9][A-Za-z0-9._-]{0,63}(:[a-z0-9][a-z0-9._-]{0,63})?|plugin:[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?)$/;
 
 export function botNavId(botId: string, hostNodeId?: string | null): `bot:${string}` {
   return hostNodeId ? `bot:${hostNodeId}:${botId}` : `bot:${botId}`;

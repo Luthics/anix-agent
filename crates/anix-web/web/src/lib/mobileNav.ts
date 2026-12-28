@@ -5,7 +5,7 @@ import type { AppRoute } from './router';
 import { pluginNavId } from './sidebarNav';
 import type { InstalledPluginDto, PluginBadgeDto } from '../types';
 
-export type MobileTabId = 'bots' | 'chat' | 'plugins' | 'more';
+export type MobileTabId = 'conversations' | 'plugins' | 'more';
 export type MobileSurfaceMode = 'list' | 'detail';
 
 export type AppViewKind =
@@ -20,13 +20,12 @@ export type AppViewKind =
 
 /**
  * Determine initial mobile tab and two-tier surface directly from the parsed URL route:
- * - Direct Bot URL (`/bots/<id>` or `/nodes/<n>/bots/<id>`) -> `bots` tab, `detail` (Tier-2 chat)
- * - Direct Session URL (`/s/<id>` or `/nodes/<n>/s/<id>`) -> `chat` tab, `detail` (Tier-2 chat)
- * - Direct IoT URL (`/iot/<id>`) -> `chat` tab, `detail`
+ * - Direct Bot URL (`/bots/<id>` or `/nodes/<n>/bots/<id>`) -> `conversations` tab, `detail` (Tier-2 chat)
+ * - Direct Session URL (`/s/<id>` or `/nodes/<n>/s/<id>`) -> `conversations` tab, `detail` (Tier-2 chat)
+ * - Direct IoT URL (`/iot/<id>`) -> `conversations` tab, `detail`
  * - Direct Plugin URL (`/p/<id>`) -> `plugins` tab, `detail`
  * - Direct Feature URL (`/usage`, `/schedules`, `/hive`, `/tasks`, `/workflows`) -> `more` tab, `detail`
- * - Root `/bots` -> `bots` tab, `list` (Tier-1 full-screen Bot list + bottom 4-Tab bar)
- * - Root `/` -> `chat` tab, `list` (Tier-1 full-screen Session list + bottom 4-Tab bar)
+ * - Root `/` or `/bots` -> `conversations` tab, `list` (Tier-1 unified IM list + bottom 3-Tab bar)
  */
 export function resolveInitialMobileNav(route: AppRoute): {
   tab: MobileTabId;
@@ -34,11 +33,11 @@ export function resolveInitialMobileNav(route: AppRoute): {
 } {
   switch (route.view) {
     case 'bots':
-      return { tab: 'bots', surface: route.botId ? 'detail' : 'list' };
+      return { tab: 'conversations', surface: route.botId ? 'detail' : 'list' };
     case 'chat':
-      return { tab: 'chat', surface: route.sessionId ? 'detail' : 'list' };
+      return { tab: 'conversations', surface: route.sessionId ? 'detail' : 'list' };
     case 'iot':
-      return { tab: 'chat', surface: 'detail' };
+      return { tab: 'conversations', surface: 'detail' };
     case 'plugin':
       return { tab: 'plugins', surface: 'detail' };
     case 'usage':
@@ -53,9 +52,8 @@ export function resolveInitialMobileNav(route: AppRoute): {
 export function mobileTabForView(view: AppViewKind): MobileTabId {
   switch (view) {
     case 'bots':
-      return 'bots';
     case 'chat':
-      return 'chat';
+      return 'conversations';
     case 'plugin':
       return 'plugins';
     case 'usage':

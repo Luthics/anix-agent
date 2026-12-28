@@ -60,6 +60,7 @@ export interface PrimaryRailProps {
   activeSettingsSection: SettingsNavView | null;
   chatPaneCollapsed: boolean;
   onToggleChatPane: () => void;
+  onOpenConversations: () => void;
   onChangeView: (view: 'chat' | 'bots' | 'schedules' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
   onSelectBot: (botId: string, hostNodeId?: string | null) => void;
   onSelectPlugin: (pluginId: string, menuId?: string | null, subpath?: string | null) => void;
@@ -68,7 +69,8 @@ export interface PrimaryRailProps {
   onOpenCommandPalette: () => void;
   onOpenInbox: () => void;
   inboxUnreadCount: number;
-  chatUnreadCount: number;
+  conversationsUnreadCount: number;
+  conversationsHasWarnBadge?: boolean;
   hiveOnlineCount: number;
   hiveTotalCount: number;
   activeWorkflowCount: number;
@@ -101,6 +103,7 @@ export function PrimaryRail({
   activeSettingsSection,
   chatPaneCollapsed,
   onToggleChatPane,
+  onOpenConversations,
   onChangeView,
   onSelectBot,
   onSelectPlugin,
@@ -109,7 +112,8 @@ export function PrimaryRail({
   onOpenCommandPalette,
   onOpenInbox,
   inboxUnreadCount,
-  chatUnreadCount,
+  conversationsUnreadCount,
+  conversationsHasWarnBadge = false,
   hiveOnlineCount,
   hiveTotalCount,
   activeWorkflowCount,
@@ -183,15 +187,15 @@ export function PrimaryRail({
     [resolvedNav.pinned],
   );
 
-  const totalPendingBotRequests = useMemo(
-    () => bots.reduce((acc, b) => acc + (b.item.pending_requests ?? 0), 0),
-    [bots],
-  );
-
-  const totalBotUnread = useMemo(
-    () => bots.reduce((acc, b) => acc + (b.item.unread_count ?? 0), 0),
-    [bots],
-  );
+  const isInConversations = activeView === 'chat' || activeView === 'bots';
+  const activePinnedBotMatch =
+    activeView === 'bots' &&
+    Boolean(activeBotId) &&
+    pinnedIdSet.has(
+      activeBotNodeId ? `bot:${activeBotNodeId}:${activeBotId}` : `bot:${activeBotId}`,
+    );
+  const isConversationsActive = isInConversations && !activePinnedBotMatch;
+  const conversationsBadgeTone = conversationsHasWarnBadge ? 'warn' : 'accent';
 
   const handleTogglePin = (navId: string) => {
     const next = togglePinSidebarNav(
@@ -326,26 +330,6 @@ export function PrimaryRail({
     }
 
     switch (item.view) {
-      case 'bots': {
-        const totalBotBadge = totalPendingBotRequests + totalBotUnread;
-        return {
-          label: t('nav.bots'),
-          title: withSc(t('sidebar.bots_tip')),
-          icon: <Bot size={sz} strokeWidth={1.75} />,
-          isActive:
-            activeView === 'bots' &&
-            !pinnedIdSet.has(
-              activeBotNodeId
-                ? `bot:${activeBotNodeId}:${activeBotId ?? ''}`
-                : `bot:${activeBotId ?? ''}`,
-            ),
-          badge: totalBotBadge > 0 ? (totalBotBadge > 99 ? '99+' : String(totalBotBadge)) : null,
-          badgeTone:
-            totalPendingBotRequests > 0 ? 'warn' : totalBotUnread > 0 ? 'accent' : null,
-          statusDot: null,
-          onActivate: () => onChangeView('bots'),
-        };
-      }
       case 'schedules':
         return {
           label: t('nav.schedules'),
@@ -467,8 +451,8 @@ export function PrimaryRail({
           className="anix-lark-brand"
           title="Anix"
           onClick={() => {
-            if (activeView === 'chat') onToggleChatPane();
-            else onChangeView('chat');
+            if (isInConversations) onToggleChatPane();
+            else onOpenConversations();
           }}
         >
           <span className="anix-lark-brand-badge">A</span>
@@ -502,35 +486,36 @@ export function PrimaryRail({
 
       {/* Primary Pinned Navigation */}
       <nav className="anix-lark-nav">
-        {/* Fixed Chat Workbench item (Ctrl+1) */}
+        {/* Fixed Unified Conversations item (Ctrl+1) */}
         <div className="anix-lark-item-wrap">
           <button
             type="button"
-            className={`anix-lark-btn${activeView === 'chat' ? ' active' : ''}`}
+            data-testid="rail-conversations-btn"
+            className={`anix-lark-btn${isConversationsActive ? ' active' : ''}`}
             title={
-              activeView === 'chat'
+              isInConversations
                 ? chatPaneCollapsed
                   ? `${t('rail.expand_sessions')} (Ctrl+1)`
                   : `${t('rail.collapse_sessions')} (Ctrl+1)`
                 : `${t('rail.chat_label')} (Ctrl+1)`
             }
             onClick={() => {
-              if (activeView === 'chat') onToggleChatPane();
-              else onChangeView('chat');
+              if (isInConversations) onToggleChatPane();
+              else onOpenConversations();
             }}
           >
             <span className="anix-lark-btn-ico">
               <MessageSquare size={iconSize} strokeWidth={1.75} />
-              {!expanded && chatUnreadCount > 0 && (
-                <span className="anix-lark-badge accent">
-                  {chatUnreadCount > 99 ? '99+' : chatUnreadCount}
+              {!expanded && conversationsUnreadCount > 0 && (
+                <span className={`anix-lark-badge ${conversationsBadgeTone}`}>
+                  {conversationsUnreadCount > 99 ? '99+' : conversationsUnreadCount}
                 </span>
               )}
             </span>
             <span className="anix-lark-btn-label">{t('rail.chat_label')}</span>
-            {expanded && chatUnreadCount > 0 && (
-              <span className="anix-lark-inline-badge accent">
-                {chatUnreadCount > 99 ? '99+' : chatUnreadCount}
+            {expanded && conversationsUnreadCount > 0 && (
+              <span className={`anix-lark-inline-badge ${conversationsBadgeTone}`}>
+                {conversationsUnreadCount > 99 ? '99+' : conversationsUnreadCount}
               </span>
             )}
           </button>

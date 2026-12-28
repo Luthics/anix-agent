@@ -171,8 +171,8 @@ describe('Cluster-wide Bot aggregation helpers', () => {
 
     expect(botNavId('helper', null)).toBe('bot:helper');
     expect(botNavId('helper', 'cdn-01')).toBe('bot:cdn-01:helper');
+    // Deprecated `core:bots` is stripped automatically; individual `bot:*` pins remain intact.
     expect(sanitizeSidebarPinnedNavIds(['core:bots', 'bot:helper', 'bot:cdn-01:helper'])).toEqual([
-      'core:bots',
       'bot:helper',
       'bot:cdn-01:helper',
     ]);
@@ -182,11 +182,11 @@ describe('Cluster-wide Bot aggregation helpers', () => {
     expect(botNavs).toHaveLength(2);
     expect(botNavs.map((i) => i.id)).toEqual(['bot:helper', 'bot:cdn-01:helper']);
 
-    const resolved = resolveSidebarNav([], ['core:bots', 'bot:cdn-01:helper'], null, [
+    const resolved = resolveSidebarNav([], ['core:schedules', 'bot:cdn-01:helper'], null, [
       localBot,
       remoteBot,
     ]);
-    expect(resolved.pinned.map((i) => i.id)).toEqual(['core:bots', 'bot:cdn-01:helper']);
+    expect(resolved.pinned.map((i) => i.id)).toEqual(['core:schedules', 'bot:cdn-01:helper']);
     expect(resolved.overflowBots.map((i) => i.id)).toEqual(['bot:helper']);
 
     const recentId = makeRecentDockId({

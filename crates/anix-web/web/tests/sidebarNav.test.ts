@@ -35,7 +35,6 @@ describe('sidebarNav unified registry & customization', () => {
   test('registry includes all core views, has_ui plugins, and isomorphic settings views', () => {
     const reg = buildSidebarNavRegistry(plugins);
     expect(reg.map((i) => i.id)).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -53,11 +52,10 @@ describe('sidebarNav unified registry & customization', () => {
     ]);
   });
 
-  test('smart default pins bots, schedules, hive, tasks, workflows, and first UI plugin; rest go to More', () => {
+  test('smart default pins schedules, hive, tasks, workflows, and first UI plugin; rest go to More', () => {
     const resolved = resolveSidebarNav(plugins, null);
     expect(resolved.isCustomized).toBe(false);
     expect(resolved.pinned.map((i) => i.id)).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -70,7 +68,6 @@ describe('sidebarNav unified registry & customization', () => {
   test('pinning and unpinning materialize user config and support empty pinned list', () => {
     const afterPin = togglePinSidebarNav(plugins, null, 'plugin:desktop-view');
     expect(afterPin).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -81,7 +78,6 @@ describe('sidebarNav unified registry & customization', () => {
 
     const afterUnpin = togglePinSidebarNav(plugins, afterPin, 'core:workflows');
     expect(afterUnpin).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -93,7 +89,6 @@ describe('sidebarNav unified registry & customization', () => {
     expect(emptyResolved.isCustomized).toBe(true);
     expect(emptyResolved.pinned).toEqual([]);
     expect(emptyResolved.overflow.map((i) => i.id)).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -150,13 +145,12 @@ describe('sidebarNav unified registry & customization', () => {
 
   test('Ctrl+1..9 dynamically follows pinned sidebar order including plugins', () => {
     expect(resolveCtrlDigitTarget(plugins, null, 1)).toEqual({ kind: 'chat' });
-    expect(resolveCtrlDigitTarget(plugins, null, 2)).toMatchObject({ id: 'core:bots' });
-    expect(resolveCtrlDigitTarget(plugins, null, 3)).toMatchObject({ id: 'core:schedules' });
-    expect(resolveCtrlDigitTarget(plugins, null, 4)).toMatchObject({ id: 'core:hive' });
-    expect(resolveCtrlDigitTarget(plugins, null, 5)).toMatchObject({ id: 'core:tasks' });
-    expect(resolveCtrlDigitTarget(plugins, null, 6)).toMatchObject({ id: 'core:workflows' });
-    expect(resolveCtrlDigitTarget(plugins, null, 7)).toMatchObject({ id: 'plugin:board' });
-    expect(resolveCtrlDigitTarget(plugins, null, 8)).toBeNull();
+    expect(resolveCtrlDigitTarget(plugins, null, 2)).toMatchObject({ id: 'core:schedules' });
+    expect(resolveCtrlDigitTarget(plugins, null, 3)).toMatchObject({ id: 'core:hive' });
+    expect(resolveCtrlDigitTarget(plugins, null, 4)).toMatchObject({ id: 'core:tasks' });
+    expect(resolveCtrlDigitTarget(plugins, null, 5)).toMatchObject({ id: 'core:workflows' });
+    expect(resolveCtrlDigitTarget(plugins, null, 6)).toMatchObject({ id: 'plugin:board' });
+    expect(resolveCtrlDigitTarget(plugins, null, 7)).toBeNull();
 
     const custom = ['plugin:desktop-view', 'core:usage', 'core:hive'];
     expect(resolveCtrlDigitTarget(plugins, custom, 1)).toEqual({ kind: 'chat' });
@@ -217,7 +211,6 @@ describe('sidebarNav unified registry & customization', () => {
 
     const reg = buildSidebarNavRegistry([eidren, mkPlugin('board')]);
     expect(reg.map((i) => i.id)).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -238,7 +231,6 @@ describe('sidebarNav unified registry & customization', () => {
 
     const resolved = resolveSidebarNav([eidren, mkPlugin('board')], null);
     expect(resolved.pinned.map((i) => i.id)).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -251,10 +243,10 @@ describe('sidebarNav unified registry & customization', () => {
       'plugin:eidren:materials',
       'plugin:board',
     ]);
-    expect(sanitizeSidebarPinnedNavIds(['plugin:eidren:im', 'plugin:bad/x:y'])).toEqual([
+    expect(sanitizeSidebarPinnedNavIds(['core:bots', 'plugin:eidren:im', 'plugin:bad/x:y'])).toEqual([
       'plugin:eidren:im',
     ]);
-    expect(resolveCtrlDigitTarget([eidren], null, 7)).toMatchObject({
+    expect(resolveCtrlDigitTarget([eidren], null, 6)).toMatchObject({
       id: 'plugin:eidren:im',
       pluginId: 'eidren',
       menuId: 'im',
@@ -266,7 +258,6 @@ describe('sidebarNav unified registry & customization', () => {
     expect(hostedResolved.isCustomized).toBe(false);
     expect(hostedResolved.pinned.map((i) => i.id)).toEqual(hostOverride);
     expect(hostedResolved.overflow.map((i) => i.id)).toEqual([
-      'core:bots',
       'core:schedules',
       'core:hive',
       'core:tasks',
@@ -279,13 +270,13 @@ describe('sidebarNav unified registry & customization', () => {
     });
 
     // User toggling a pin materializes from hostOverride and keeps user's choice.
-    const userPinned = togglePinSidebarNav([eidren], null, 'core:bots', hostOverride);
-    expect(userPinned).toEqual([...hostOverride, 'core:bots']);
+    const userPinned = togglePinSidebarNav([eidren], null, 'core:usage', hostOverride);
+    expect(userPinned).toEqual([...hostOverride, 'core:usage']);
 
     // Empty host default folds everything into More by default.
     const emptyHost = resolveSidebarNav([eidren], null, []);
     expect(emptyHost.pinned).toEqual([]);
-    expect(emptyHost.overflow.map((i) => i.id)).toContain('core:bots');
+    expect(emptyHost.overflow.map((i) => i.id)).toContain('core:schedules');
     expect(emptyHost.overflowSettings.map((i) => i.id)).toContain('settings:plugins');
 
     // Settings items are isomorphic: can be pinned to top-left sidebar and bound to Ctrl+2..9.

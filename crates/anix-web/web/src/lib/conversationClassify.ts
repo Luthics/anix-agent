@@ -209,7 +209,9 @@ export function filterHumanTempSessions(
     if (excludedIds.has(s.id) || excludedIds.has(ckey)) continue;
     if (s.muted_in_sidebar) continue;
     if (s.source?.trim().startsWith('workflow:')) continue;
-    if (s.workflow_run_id?.trim()) continue;
+    const wfRunId = s.workflow_run_id?.trim() ?? '';
+    // Keep human sessions that only received a `system:inflight_resume` daemon-restart recovery tag.
+    if (wfRunId && !wfRunId.startsWith('system:')) continue;
     if (s.parent_session_id?.trim() || s.delegated_by?.trim()) continue;
     out.push(entry);
   }
@@ -220,4 +222,65 @@ export function filterHumanTempSessions(
     return a.nodeId.localeCompare(b.nodeId) || a.session.id.localeCompare(b.session.id);
   });
   return out;
+}
+
+/**
+ * Filter cluster sessions for the Directory ("By Node / Project") file-manager view:
+ * - When `includeBotInternals` is `true`, returns all sessions unchanged.
+ * - When `includeBotInternals` is `false` (default), hides Bot underlying sessions and
+ *   all delegated sub-agent descendants of Bots so the project tree stays focused on
+ *   human workspaces.
+ */
+export function filterDirectorySessions(
+  allClusterSessions: readonly ClusterSessionEntry[],
+  botSessionIds: ReadonlySet<string>,
+  includeBotInternals: boolean,
+): { visible: ClusterSessionEntry[]; hiddenCount: number } {
+  if (includeBotInternals) {
+    return { visible: [...allClusterSessions], hiddenCount: 0 };
+  }
+  const allBotOwnedIds = new Set<string>();
+  for (const raw of botSessionIds) {
+    const t = raw.trim();
+    if (!t) continue;
+    allBotOwnedIds.add(t);
+    const sep = t.indexOf(':');
+    if (sep > 0) {
+      const sid = t.slice(sep + 1).trim();
+      if (sid) allBotOwnedIds.add(sid);
+    }
+  }
+  for (const entry of allClusterSessions) {
+    if (isBotUnderlyingSession(entry, allBotOwnedIds)) {
+      allBotOwnedIds.add(entry.session.id);
+      allBotOwnedIds.add(canonicalSessionKey(entry.nodeId, entry.session.id));
+    }
+  }
+  const hiddenIds = new Set<string>(allBotOwnedIds);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const entry of allClusterSessions) {
+      const s = entry.session;
+      const ckey = canonicalSessionKey(entry.nodeId, s.id);
+      if (hiddenIds.has(ckey) || hiddenIds.has(s.id)) continue;
+      const parentSid = s.parent_session_id?.trim() ?? '';
+      const parentNode = s.parent_node?.trim() ?? '';
+      const isBotChild =
+        Boolean(s.delegated_by?.trim().startsWith('bot:')) ||
+        (Boolean(parentSid) &&
+          (hiddenIds.has(parentSid) ||
+            (Boolean(parentNode) && hiddenIds.has(canonicalSessionKey(parentNode, parentSid)))));
+      if (isBotChild) {
+        hiddenIds.add(s.id);
+        hiddenIds.add(ckey);
+        grew = true;
+      }
+    }
+  }
+  const visible = allClusterSessions.filter((entry) => {
+    const ckey = canonicalSessionKey(entry.nodeId, entry.session.id);
+    return !hiddenIds.has(entry.session.id) && !hiddenIds.has(ckey);
+  });
+  return { visible, hiddenCount: allClusterSessions.length - visible.length };
 }

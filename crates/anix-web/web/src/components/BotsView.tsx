@@ -118,6 +118,10 @@ export interface ActiveBotChildThread {
 
 interface BotsViewProps {
   isMobile: boolean;
+  /** Hide internal desktop left roster when App renders the unified Conversations list pane. */
+  hideRoster?: boolean;
+  /** Open the unified App-level Create Bot modal when provided. */
+  onOpenCreateBot?: (defaultHostNodeId?: string | null) => void;
   /** On mobile, explicitly controls Tier-1 full-screen Bot list (`list`) vs Tier-2 live Bot chat (`detail`). */
   mobileMode?: 'list' | 'detail';
   /** Unread + pending requests count across all Bots OTHER than the currently open Bot (shown on `← N`). */
@@ -227,6 +231,8 @@ const DELAY_OPTIONS: Array<{
 
 export function BotsView({
   isMobile,
+  hideRoster = false,
+  onOpenCreateBot,
   mobileMode = 'detail',
   otherBotsUnreadCount = 0,
   onMobileBackToList,
@@ -904,6 +910,10 @@ export function BotsView({
     const defaultHost =
       rosterNodeFilter && rosterNodeFilter !== localGatewayId ? rosterNodeFilter : null;
     setMobileRosterOpen(false);
+    if (onOpenCreateBot) {
+      onOpenCreateBot(defaultHost);
+      return;
+    }
     setCreateTargetNodeId(defaultHost);
     setCreateOpen(true);
   };
@@ -1332,9 +1342,11 @@ export function BotsView({
     }
   };
 
+  const renderInternalRoster = !hideRoster || isMobile;
+
   return (
     <div ref={shellRef} className={`anix-bots-shell${rosterDragging ? ' is-resizing-col' : ''}`}>
-      {showMobileRosterSheet && mobileRosterOpen && (
+      {renderInternalRoster && showMobileRosterSheet && mobileRosterOpen && (
         <div
           className="anix-mobile-backdrop anix-bots-sheet-backdrop"
           onClick={() => setMobileRosterOpen(false)}
@@ -1342,7 +1354,8 @@ export function BotsView({
         />
       )}
 
-      {/* Column 2: Desktop Secondary Pane / Mobile On-Demand Bottom Sheet */}
+      {/* Column 2: Desktop Secondary Pane (when standalone) / Mobile On-Demand Bottom Sheet */}
+      {renderInternalRoster && (
       <aside
         className={`anix-bots-list-pane${showMobileRosterSheet ? ` mobile-sheet${mobileRosterOpen ? ' open' : ''}` : ''}${showMobileFullRoster ? ' mobile-full' : ''}`}
         style={isMobile ? undefined : { width: rosterWidth }}
@@ -1580,8 +1593,9 @@ export function BotsView({
           )}
         </div>
       </aside>
+      )}
 
-      {!isMobile && (
+      {renderInternalRoster && !isMobile && (
         <div
           className={`anix-sidebar-sash${rosterDragging ? ' dragging' : ''}`}
           onMouseDown={(e) => {
@@ -1802,9 +1816,13 @@ export function BotsView({
                         <GitBranch size={12.5} />
                       )}
                       <span>
-                        {runningChildThreadsCount > 0
-                          ? t('bots.subthreads_running', { count: runningChildThreadsCount })
-                          : t('bots.subthreads_count', { count: botChildThreads.length })}
+                        {isMobile
+                          ? runningChildThreadsCount > 0
+                            ? runningChildThreadsCount
+                            : botChildThreads.length
+                          : runningChildThreadsCount > 0
+                            ? t('bots.subthreads_running', { count: runningChildThreadsCount })
+                            : t('bots.subthreads_count', { count: botChildThreads.length })}
                       </span>
                     </button>
                     {subthreadsOpen && (

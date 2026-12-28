@@ -295,6 +295,19 @@ export function Header({
           <PanelRight size={isMobile ? 17 : 15} />
         </button>
 
+        {!isMobile && !isHero && snapshot && snapshot.persisted && !boundBot && onPromoteToBot && (
+          <button
+            type="button"
+            data-testid="header-promote-bot-btn"
+            className="anix-btn subtle sm anix-bots-hdr-btn"
+            title={t('header.promote_to_bot_tip')}
+            onClick={onPromoteToBot}
+          >
+            <Bot size={13} />
+            <span>{t('header.promote_to_bot')}</span>
+          </button>
+        )}
+
         <div className="anix-header-more-anchor" ref={moreRef}>
           <button
             type="button"
