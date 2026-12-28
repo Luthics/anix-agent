@@ -1325,7 +1325,12 @@ pub enum ClientCommand {
     /// Rename a session.
     RenameSession { session_id: String, title: String },
     /// Update the in-memory unsent composer draft text for a session.
-    SetDraft { session_id: String, text: String },
+    SetDraft {
+        session_id: String,
+        text: String,
+        #[serde(default)]
+        client_id: Option<String>,
+    },
     /// Dynamically register a local Hive peer / channel sidecar (auto-unregistered on disconnect).
     RegisterPeer {
         id: String,
@@ -1370,6 +1375,10 @@ pub enum ServerEvent {
         text: String,
         #[serde(default)]
         rev: u64,
+        /// Originating client tab ID echoed from `ClientCommand::SetDraft` (`None` on
+        /// authoritative daemon clears such as `submit_prompt` or legacy clients).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_client_id: Option<String>,
     },
     /// New interactive shell approval waiting for user confirmation.
     ApprovalRequested {
@@ -1740,28 +1749,51 @@ mod tests {
         let set_draft = ClientCommand::SetDraft {
             session_id: "s-1".into(),
             text: "half typed prompt".into(),
+            client_id: Some("tab_abc123".into()),
         };
         let raw_draft = serde_json::to_string(&set_draft).unwrap();
         assert!(raw_draft.contains(r#""type":"set_draft""#));
+        assert!(raw_draft.contains(r#""client_id":"tab_abc123""#));
         let back_draft: ClientCommand = serde_json::from_str(&raw_draft).unwrap();
         assert!(matches!(
             back_draft,
-            ClientCommand::SetDraft { ref session_id, ref text }
-                if session_id == "s-1" && text == "half typed prompt"
+            ClientCommand::SetDraft {
+                ref session_id,
+                ref text,
+                ref client_id
+            } if session_id == "s-1"
+                && text == "half typed prompt"
+                && client_id.as_deref() == Some("tab_abc123")
+        ));
+        // Backward-compatible legacy `set_draft` without `client_id` deserializes cleanly.
+        let legacy_draft: ClientCommand =
+            serde_json::from_str(r#"{"type":"set_draft","session_id":"s-1","text":"hi"}"#)
+                .unwrap();
+        assert!(matches!(
+            legacy_draft,
+            ClientCommand::SetDraft { client_id: None, .. }
         ));
 
         let draft_ev = ServerEvent::DraftUpdated {
             session_id: "s-1".into(),
             text: "half typed prompt".into(),
             rev: 3,
+            source_client_id: Some("tab_abc123".into()),
         };
         let raw_ev = serde_json::to_string(&draft_ev).unwrap();
         assert!(raw_ev.contains(r#""type":"draft_updated""#));
+        assert!(raw_ev.contains(r#""source_client_id":"tab_abc123""#));
         let back_ev: ServerEvent = serde_json::from_str(&raw_ev).unwrap();
         assert!(matches!(
             back_ev,
-            ServerEvent::DraftUpdated { ref session_id, ref text, rev: 3 }
-                if session_id == "s-1" && text == "half typed prompt"
+            ServerEvent::DraftUpdated {
+                ref session_id,
+                ref text,
+                rev: 3,
+                ref source_client_id
+            } if session_id == "s-1"
+                && text == "half typed prompt"
+                && source_client_id.as_deref() == Some("tab_abc123")
         ));
     }
 

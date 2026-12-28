@@ -5,6 +5,7 @@ import {
   clearSessionDraftInCache,
   createClientMessageId,
   formatDraftPreview,
+  getTabDraftClientId,
   isJustSentDraftBounce,
   makeDraftKey,
   normalizeDraftText,
@@ -214,5 +215,122 @@ describe('draftSync pure helpers', () => {
     expect(cache.get('debian-dev:s-1:bot_pure')?.snapshot.draft_text).toBe('');
     expect(cache.get('debian-dev:s-2:bot_pure')?.snapshot.draft_text).toBe('keep other');
     expect(cache.get('__local__:s-1:full')?.snapshot.draft_text).toBe('keep local');
+  });
+
+  test('regression g_2809682e47: typing A -> debounced set_draft(A) -> typing A+B -> send NEVER reverts on late A echo (during or after await), while cross-device sync still works', () => {
+    const key = makeDraftKey('debian-dev', 's-bot-509')!;
+    const thisTab = getTabDraftClientId();
+    const otherDevice = 'tab_mobile_phone_99';
+    const t0 = 1_700_000_000_000;
+
+    // 1. Protocol self-echo isolation: even while idle/clean, a non-empty DraftUpdated echoed
+    //    from THIS tab (`source_client_id === thisTab`) must NEVER overwrite the textarea!
+    expect(
+      reconcileRemoteDraft({
+        sessionChanged: false,
+        localText: 'A+B',
+        localDirty: false,
+        lastAppliedRev: 1,
+        incomingText: 'A',
+        incomingRev: 2,
+        localClientId: thisTab,
+        incomingSourceClientId: thisTab,
+      }),
+    ).toEqual({
+      applyText: false,
+      nextText: 'A+B',
+      nextDirty: false,
+      nextRev: 2,
+    });
+
+    // 2. Send-phase freeze (`sending: true`): even against an unupgraded older daemon
+    //    (`incomingSourceClientId: null`), a delayed DraftUpdated("A") arriving during
+    //    `await onSend("A+B")` MUST NOT revert the textarea!
+    expect(
+      reconcileRemoteDraft({
+        sessionChanged: false,
+        localText: 'A+B',
+        localDirty: false,
+        lastAppliedRev: 2,
+        incomingText: 'A',
+        incomingRev: 3,
+        sending: true,
+        localClientId: thisTab,
+        incomingSourceClientId: null,
+        draftKey: key,
+        justSent: { key, normalizedText: 'A+B', recentSyncedTexts: ['A'], at: t0 },
+        nowMs: t0 + 120,
+      }),
+    ).toEqual({
+      applyText: false,
+      nextText: 'A+B',
+      nextDirty: false,
+      nextRev: 3,
+    });
+
+    // 3. Post-send bounce guard on legacy daemon (no `source_client_id`): composer is now empty
+    //    after `onSend("A+B")` succeeded, and an older debounced DraftUpdated("A") arrives 400ms later!
+    expect(
+      reconcileRemoteDraft({
+        sessionChanged: false,
+        localText: '',
+        localDirty: false,
+        lastAppliedRev: 3,
+        incomingText: 'A',
+        incomingRev: 4,
+        sending: false,
+        localClientId: thisTab,
+        incomingSourceClientId: null,
+        draftKey: key,
+        justSent: { key, normalizedText: 'A+B', recentSyncedTexts: ['A'], at: t0 },
+        nowMs: t0 + 400,
+      }),
+    ).toEqual({
+      applyText: false,
+      nextText: '',
+      nextDirty: false,
+      nextRev: 4,
+    });
+
+    // 4. Authoritative server clear (`text === ""`, `source_client_id: null`) still clears cleanly!
+    expect(
+      reconcileRemoteDraft({
+        sessionChanged: false,
+        localText: 'stale',
+        localDirty: false,
+        lastAppliedRev: 4,
+        incomingText: '',
+        incomingRev: 5,
+        localClientId: thisTab,
+        incomingSourceClientId: null,
+      }),
+    ).toEqual({
+      applyText: true,
+      nextText: '',
+      nextDirty: false,
+      nextRev: 5,
+    });
+
+    // 5. Genuine cross-device edit (`source_client_id !== thisTab`) syncs in real time!
+    expect(
+      reconcileRemoteDraft({
+        sessionChanged: false,
+        localText: '',
+        localDirty: false,
+        lastAppliedRev: 5,
+        incomingText: 'typed from phone',
+        incomingRev: 6,
+        localClientId: thisTab,
+        incomingSourceClientId: otherDevice,
+        draftKey: key,
+        justSent: { key, normalizedText: 'A+B', recentSyncedTexts: ['A'], at: t0 },
+        nowMs: t0 + 600,
+      }),
+    ).toEqual({
+      applyText: true,
+      nextText: 'typed from phone',
+      nextDirty: false,
+      nextRev: 6,
+    });
   });
 });

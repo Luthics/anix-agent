@@ -1,17 +1,18 @@
 export const MAX_DRAFT_TEXT_CHARS = 64 * 1024;
 export const MAX_DRAFT_PREVIEW_CHARS = 96;
-/** Window during which a late remote `DraftUpdated` matching the just-sent prompt is suppressed. */
+/** Window during which a late remote `DraftUpdated` matching the just-sent prompt (or an earlier pre-send draft) is suppressed. */
 export const JUST_SENT_DRAFT_GUARD_MS = 4_000;
 
 export interface JustSentDraftGuard {
   key: string;
   normalizedText: string;
+  /** Earlier non-empty drafts synced from this tab prior to send (catches delayed `A` echoes when sending `A+B` against older peers). */
+  recentSyncedTexts?: readonly string[];
   at: number;
 }
 
-/** Generate a unique client idempotency key (`cm_<random>`) reused across weak-network retries. */
-export function createClientMessageId(): string {
-  const bytes = new Uint8Array(8);
+function randomHex(byteLen: number): string {
+  const bytes = new Uint8Array(byteLen);
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     crypto.getRandomValues(bytes);
   } else {
@@ -19,13 +20,28 @@ export function createClientMessageId(): string {
       bytes[i] = Math.floor(Math.random() * 256);
     }
   }
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return `cm_${hex}`;
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Generate a unique client idempotency key (`cm_<random>`) reused across weak-network retries. */
+export function createClientMessageId(): string {
+  return `cm_${randomHex(8)}`;
+}
+
+let cachedTabDraftClientId: string | null = null;
+
+/** Stable per-browser-tab identifier attached to `set_draft` so a tab ignores its own non-empty echoes. */
+export function getTabDraftClientId(): string {
+  if (!cachedTabDraftClientId) {
+    cachedTabDraftClientId = `tab_${randomHex(8)}`;
+  }
+  return cachedTabDraftClientId;
 }
 
 /**
  * Detect whether an incoming non-empty server draft is actually a late out-of-order bounce
- * (e.g. `textarea.onBlur` `set_draft` racing HTTP `/send`) of the exact message just submitted.
+ * (either `textarea.onBlur` `set_draft(A+B)` OR an earlier 350ms-debounced `set_draft(A)`
+ * racing HTTP `/send(A+B)`).
  */
 export function isJustSentDraftBounce(params: {
   draftKey?: string | null;
@@ -36,18 +52,24 @@ export function isJustSentDraftBounce(params: {
   const { draftKey, incomingText, justSent } = params;
   if (!justSent || !draftKey || justSent.key !== draftKey) return false;
   const trimmedIncoming = incomingText.trim();
-  const trimmedSent = justSent.normalizedText.trim();
-  if (!trimmedIncoming || !trimmedSent) return false;
+  if (!trimmedIncoming) return false;
   const now = params.nowMs ?? Date.now();
   if (now - justSent.at > JUST_SENT_DRAFT_GUARD_MS) return false;
-  return trimmedIncoming === trimmedSent;
+  const trimmedSent = justSent.normalizedText.trim();
+  if (trimmedSent && trimmedIncoming === trimmedSent) return true;
+  if (justSent.recentSyncedTexts?.some((prev) => prev.trim() === trimmedIncoming)) {
+    return true;
+  }
+  return false;
 }
 
 /**
  * Clear `draft_text` across all cached snapshot entries for `(nodeId, sessionId)` (covering
  * both legacy 2-tuple keys `${scope}:${sid}` and view-scoped 3-tuple keys `${scope}:${sid}:${view}`).
  */
-export function clearSessionDraftInCache<T extends { snapshot: { draft_text?: string } }>(
+export function clearSessionDraftInCache<
+  T extends { snapshot: { draft_text?: string; draft_source_client_id?: string | null } },
+>(
   cache: Map<string, T>,
   nodeId: string | null | undefined,
   sessionId: string | null | undefined,
@@ -58,10 +80,13 @@ export function clearSessionDraftInCache<T extends { snapshot: { draft_text?: st
   let updated = 0;
   for (const [key, entry] of cache.entries()) {
     if (key === baseKey || key.startsWith(prefix)) {
-      if ((entry.snapshot.draft_text ?? '') !== '') {
+      if (
+        (entry.snapshot.draft_text ?? '') !== '' ||
+        entry.snapshot.draft_source_client_id != null
+      ) {
         cache.set(key, {
           ...entry,
-          snapshot: { ...entry.snapshot, draft_text: '' },
+          snapshot: { ...entry.snapshot, draft_text: '', draft_source_client_id: null },
         });
         updated += 1;
       }
@@ -105,8 +130,14 @@ export interface DraftSyncDecision {
 /**
  * Reconcile an incoming daemon snapshot / `draft_updated` event against local composer state.
  *
- * Prevents cursor jumps and swallowed characters during high-RTT Hive links while keeping
- * multi-tab / mobile / TUI clients live-synced when idle or when daemon clears on human send.
+ * Guarantees:
+ * 1. Session switches always adopt the target session's server draft.
+ * 2. While a send is in flight (`sending === true`), server draft echoes NEVER overwrite local text.
+ * 3. Non-empty self-echoes (`incomingSourceClientId === localClientId`) NEVER overwrite this tab's
+ *    composer — only advance `lastAppliedRev` — while cross-device edits (`incomingSourceClientId
+ *    !== localClientId`) and authoritative server clears (`incomingText === ''`) apply immediately.
+ * 4. Dual safety net for older unupgraded daemons without `source_client_id`: suppresses both
+ *    `A+B` and earlier pre-send synced `A` bounces during the post-send guard window.
  */
 export function reconcileRemoteDraft(params: {
   sessionChanged: boolean;
@@ -115,6 +146,9 @@ export function reconcileRemoteDraft(params: {
   lastAppliedRev: number;
   incomingText: string;
   incomingRev: number;
+  sending?: boolean;
+  localClientId?: string | null;
+  incomingSourceClientId?: string | null;
   draftKey?: string | null;
   justSent?: JustSentDraftGuard | null;
   nowMs?: number;
@@ -126,6 +160,9 @@ export function reconcileRemoteDraft(params: {
     lastAppliedRev,
     incomingText,
     incomingRev,
+    sending = false,
+    localClientId,
+    incomingSourceClientId,
     draftKey,
     justSent,
     nowMs,
@@ -144,6 +181,31 @@ export function reconcileRemoteDraft(params: {
       nextText: localText,
       nextDirty: localDirty,
       nextRev: lastAppliedRev,
+    };
+  }
+  // Freeze remote draft overwrites while an HTTP `/send` is in flight so a late debounced
+  // `DraftUpdated("A")` arriving during `await onSend()` can never revert the textarea!
+  if (sending) {
+    return {
+      applyText: false,
+      nextText: localText,
+      nextDirty: localDirty,
+      nextRev: incomingRev,
+    };
+  }
+  // Protocol-level self-echo isolation: never let this tab's own non-empty `set_draft` echo
+  // overwrite the local textarea (authoritative empty clear `""` and cross-device edits still apply).
+  if (
+    localClientId &&
+    incomingSourceClientId &&
+    incomingSourceClientId === localClientId &&
+    incomingText !== ''
+  ) {
+    return {
+      applyText: false,
+      nextText: localText,
+      nextDirty: incomingText === localText ? false : localDirty,
+      nextRev: incomingRev,
     };
   }
   if (

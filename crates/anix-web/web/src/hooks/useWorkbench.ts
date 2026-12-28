@@ -20,6 +20,7 @@ import {
   clearSessionDraftInCache,
   createClientMessageId,
   formatDraftPreview,
+  getTabDraftClientId,
   normalizeDraftText,
 } from '../lib/draftSync';
 import type {
@@ -856,12 +857,17 @@ export function useWorkbench(
     (sessionId: string, rawText: string, expectedNodeId: string | null) => {
       const text = normalizeDraftText(rawText);
       const preview = formatDraftPreview(text);
+      const clientId = getTabDraftClientId();
       for (const view of ['full', 'bot_pure'] as const) {
         const cached = getSnapshotCache(expectedNodeId, sessionId, view);
         if (cached) {
           putSnapshotCache(
             expectedNodeId,
-            { ...cached.snapshot, draft_text: text },
+            {
+              ...cached.snapshot,
+              draft_text: text,
+              draft_source_client_id: text ? clientId : null,
+            },
             cached.lastSeq,
             view,
           );
@@ -882,7 +888,14 @@ export function useWorkbench(
         });
         const ws = wsRef.current;
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'set_draft', session_id: sessionId, text }));
+          ws.send(
+            JSON.stringify({
+              type: 'set_draft',
+              session_id: sessionId,
+              text,
+              client_id: clientId,
+            }),
+          );
         }
       }
     },
@@ -1571,6 +1584,7 @@ export function useWorkbench(
                 ...prev,
                 draft_text: msg.text,
                 draft_rev: msg.rev,
+                draft_source_client_id: msg.text === '' ? null : (msg.source_client_id ?? null),
               };
               putSnapshotCache(activeNodeId, nextSnap, lastSeqRef.current);
               return nextSnap;

@@ -50,6 +50,7 @@ import { botEntryKey, type ClusterBotEntry } from '../hooks/useClusterBots';
 import { isLightNode } from '../lib/lightNode';
 import {
   createClientMessageId,
+  getTabDraftClientId,
   makeDraftKey,
   normalizeDraftText,
   readLegacyDraft,
@@ -280,6 +281,8 @@ export function Composer({
   const supportsServerDraft = typeof snapshot?.draft_rev === 'number';
   const serverDraftText = snapshot?.draft_text ?? '';
   const serverDraftRev = snapshot?.draft_rev ?? 0;
+  const serverDraftSourceClientId = snapshot?.draft_source_client_id ?? null;
+  const tabDraftClientId = getTabDraftClientId();
 
   const textRef = useRef(text);
   textRef.current = text;
@@ -299,6 +302,11 @@ export function Composer({
   const lastAppliedDraftRevRef = useRef(isBindingDraft ? -1 : serverDraftRev);
   const draftDebounceRef = useRef<number | null>(null);
   const sendingLocalRef = useRef(false);
+  const userTypedDuringSendRef = useRef(false);
+  const recentSyncedDraftsRef = useRef<{ key: string | null; texts: string[] }>({
+    key: draftKey,
+    texts: [],
+  });
   const justSentRef = useRef<JustSentDraftGuard | null>(null);
   const onSyncDraftRef = useRef(onSyncDraft);
   onSyncDraftRef.current = onSyncDraft;
@@ -310,6 +318,18 @@ export function Composer({
     }
   };
 
+  const recordSyncedDraftText = (key: string | null, normalized: string) => {
+    if (!key || !normalized) return;
+    if (recentSyncedDraftsRef.current.key !== key) {
+      recentSyncedDraftsRef.current = { key, texts: [normalized] };
+      return;
+    }
+    const prev = recentSyncedDraftsRef.current.texts;
+    if (prev[prev.length - 1] === normalized) return;
+    const next = [...prev.filter((t) => t !== normalized), normalized];
+    recentSyncedDraftsRef.current.texts = next.length > 8 ? next.slice(-8) : next;
+  };
+
   const flushDraftFor = (
     meta: { sessionId: string | null; nodeId: string | null; supportsServer: boolean; isBinding?: boolean },
     rawValue: string,
@@ -318,6 +338,7 @@ export function Composer({
     if (!meta.sessionId || meta.isBinding) return;
     const normalized = normalizeDraftText(rawValue);
     if (meta.supportsServer) {
+      recordSyncedDraftText(makeDraftKey(meta.nodeId, meta.sessionId), normalized);
       onSyncDraftRef.current?.(meta.sessionId, normalized, meta.nodeId);
     } else {
       writeLegacyDraft(makeDraftKey(meta.nodeId, meta.sessionId), normalized);
@@ -435,11 +456,15 @@ export function Composer({
       lastAppliedRev: lastAppliedDraftRevRef.current,
       incomingText: serverDraftText,
       incomingRev: serverDraftRev,
+      sending: sendingLocalRef.current,
+      localClientId: tabDraftClientId,
+      incomingSourceClientId: serverDraftSourceClientId,
       draftKey,
       justSent: justSentRef.current,
     });
     if (sessionChanged) {
       justSentRef.current = null;
+      recentSyncedDraftsRef.current = { key: draftKey, texts: [] };
     }
     lastAppliedDraftRevRef.current = decision.nextRev;
     draftDirtyRef.current = decision.nextDirty;
@@ -459,12 +484,15 @@ export function Composer({
     isBindingDraft,
     serverDraftText,
     serverDraftRev,
+    serverDraftSourceClientId,
+    tabDraftClientId,
   ]);
 
-  // Flush any pending debounced draft on unmount (e.g. switching to Hive/Usage or hero <-> docked).
+  // Flush any pending debounced draft on unmount (e.g. switching to Hive/Usage or hero <-> docked),
+  // but NEVER re-flush while an active send is in flight!
   useEffect(() => {
     return () => {
-      if (draftDirtyRef.current || draftDebounceRef.current !== null) {
+      if (!sendingLocalRef.current && (draftDirtyRef.current || draftDebounceRef.current !== null)) {
         flushDraftFor(lastDraftMetaRef.current, textRef.current);
       } else {
         clearDraftDebounce();
@@ -929,15 +957,28 @@ export function Composer({
     }
 
     sendingLocalRef.current = true;
+    userTypedDuringSendRef.current = false;
     const clientMessageId = createClientMessageId();
     const sentKey = lastDraftKeyRef.current;
     const sentMeta = { ...lastDraftMetaRef.current };
     const sentText = textRef.current;
     const sentNorm = normalizeDraftText(sentText);
+    const recentSyncedForKey =
+      recentSyncedDraftsRef.current.key === sentKey
+        ? [...recentSyncedDraftsRef.current.texts]
+        : [];
     clearDraftDebounce();
-    // Clear dirty before awaiting `onSend` so a `hero -> docked` unmount mid-flight never
-    // re-flushes the just-submitted text back to the daemon; failure below restores it.
-    draftDirtyRef.current = false;
+    // Arm the post-send bounce guard BEFORE awaiting `onSend` (without clearing `draftDirtyRef`),
+    // so neither an in-flight earlier debounced `DraftUpdated("A")` nor a racing `onBlur` echo
+    // can revert the composer during or after `await onSend()`.
+    if (sentKey && sentNorm) {
+      justSentRef.current = {
+        key: sentKey,
+        normalizedText: sentNorm,
+        recentSyncedTexts: recentSyncedForKey,
+        at: Date.now(),
+      };
+    }
 
     const mediaIds = attachments.map((a) => a.id);
     const effectiveDelivery = resolveComposerDelivery(delivery, defaultBusyDelivery, {
@@ -952,6 +993,7 @@ export function Composer({
       sendingLocalRef.current = false;
     }
     if (!sent) {
+      justSentRef.current = null;
       // Preserve draft both locally and on daemon if delivery failed.
       flushDraftFor(sentMeta, sentText);
       return;
@@ -960,8 +1002,12 @@ export function Composer({
       justSentRef.current = {
         key: sentKey,
         normalizedText: sentNorm,
+        recentSyncedTexts: recentSyncedForKey,
         at: Date.now(),
       };
+    }
+    if (recentSyncedDraftsRef.current.key === sentKey) {
+      recentSyncedDraftsRef.current.texts = [];
     }
     if (!sentMeta.supportsServer) {
       writeLegacyDraft(sentKey, '');
@@ -970,7 +1016,7 @@ export function Composer({
       onSyncDraftRef.current?.(sentMeta.sessionId, '', sentMeta.nodeId);
     }
     if (lastDraftKeyRef.current === sentKey) {
-      if (normalizeDraftText(textRef.current) === sentNorm) {
+      if (!userTypedDuringSendRef.current) {
         textRef.current = '';
         setText('');
         setCursor(0);
@@ -1293,6 +1339,9 @@ export function Composer({
       }
       onChange={(e) => {
         historyIdxRef.current = -1;
+        if (sendingLocalRef.current) {
+          userTypedDuringSendRef.current = true;
+        }
         justSentRef.current = null;
         updateComposerText(e.target.value);
         setCursor(e.target.selectionStart ?? e.target.value.length);

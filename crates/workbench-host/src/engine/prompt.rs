@@ -187,6 +187,7 @@ impl WorkbenchEngine {
                         session_id: canonical_id.clone(),
                         text: String::new(),
                         rev,
+                        source_client_id: None,
                     });
                     if prev_preview.is_some() {
                         to_emit.push(ServerEvent::SessionsChanged);
@@ -720,6 +721,7 @@ impl WorkbenchEngine {
                         session_id: canonical_id.clone(),
                         text: String::new(),
                         rev,
+                        source_client_id: None,
                     },
                 );
             }

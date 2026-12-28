@@ -386,6 +386,8 @@ export interface SessionSnapshot {
   draft_effort?: string | null;
   draft_text?: string;
   draft_rev?: number;
+  /** Client-local provenance stamped from live `draft_updated` frames (`null` on authoritative clear). */
+  draft_source_client_id?: string | null;
   import_source?: string | null;
   parent_session_id?: string | null;
   parent_node?: string | null;
@@ -620,7 +622,7 @@ export type ClientCommand =
   | { type: 'fork_leaf'; session_id: string; leaf_id?: number; name?: string }
   | { type: 'spawn_worker'; session_id: string; prompt?: string; worktree?: boolean; fork?: boolean }
   | { type: 'rename_session'; session_id: string; title: string }
-  | { type: 'set_draft'; session_id: string; text: string };
+  | { type: 'set_draft'; session_id: string; text: string; client_id?: string };
 
 export type ServerEvent = (
   | { type: 'snapshot'; snapshot: SessionSnapshot }
@@ -648,7 +650,13 @@ export type ServerEvent = (
       elicitation_id: string;
       remaining_count: number;
     }
-  | { type: 'draft_updated'; session_id: string; text: string; rev: number }
+  | {
+      type: 'draft_updated';
+      session_id: string;
+      text: string;
+      rev: number;
+      source_client_id?: string | null;
+    }
   | { type: 'sessions_changed' }
   | { type: 'host_changed' }
   | { type: 'error'; session_id?: string | null; message: string }

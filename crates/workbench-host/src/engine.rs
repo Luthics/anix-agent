@@ -6100,7 +6100,16 @@ impl WorkbenchEngine {
                 }
                 Err(format!("session `{session_id}` not found"))
             }
-            ClientCommand::SetDraft { session_id, text } => {
+            ClientCommand::SetDraft {
+                session_id,
+                text,
+                client_id,
+            } => {
+                let source_client_id = client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains(['\r', '\n']))
+                    .map(str::to_owned);
                 let mut to_emit: Vec<ServerEvent> = Vec::new();
                 {
                     let mut guard = self.lock_inner();
@@ -6111,6 +6120,7 @@ impl WorkbenchEngine {
                             session_id: sess.meta.id.clone(),
                             text: sess.draft_text.clone(),
                             rev,
+                            source_client_id,
                         });
                         if prev_preview != next_preview {
                             to_emit.push(ServerEvent::SessionsChanged);

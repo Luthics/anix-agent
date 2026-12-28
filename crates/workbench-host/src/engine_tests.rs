@@ -649,11 +649,12 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
     let mut rx = engine.subscribe_events();
     let sid = engine.active_session_id();
 
-    // 1. SetDraft stores normalized text, increments rev, exposes sidebar draft_preview, and emits DraftUpdated.
+    // 1. SetDraft stores normalized text, increments rev, exposes sidebar draft_preview, and emits DraftUpdated with source_client_id.
     engine
         .execute_command(ClientCommand::SetDraft {
             session_id: sid.clone(),
             text: "check   the\nfailing test  ".into(),
+            client_id: Some("tab_sender_1".into()),
         })
         .expect("set draft");
     let snap = engine.open_or_get_session(&sid).expect("snapshot");
@@ -674,6 +675,7 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
         .execute_command(ClientCommand::SetDraft {
             session_id: sid.clone(),
             text: "check   the\nfailing test  ".into(),
+            client_id: Some("tab_sender_1".into()),
         })
         .expect("set identical draft");
     assert_eq!(engine.open_or_get_session(&sid).unwrap().draft_rev, 1);
@@ -735,24 +737,30 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
         .expect("session in list");
     assert!(list_after_human.draft_preview.is_none());
 
-    // Verify DraftUpdated events were broadcast for both set (rev 1) and clear (rev 2).
+    // Verify DraftUpdated events were broadcast with `source_client_id` on set (rev 1)
+    // and `source_client_id: None` on authoritative `submit_prompt` clear (rev 2).
     let mut seen_revs = Vec::new();
     while let Ok((_, ev)) = rx.try_recv() {
         if let ServerEvent::DraftUpdated {
             session_id,
             text,
             rev,
+            source_client_id,
         } = ev
             && session_id == sid
         {
-            seen_revs.push((rev, text));
+            seen_revs.push((rev, text, source_client_id));
         }
     }
     assert_eq!(
         seen_revs,
         vec![
-            (1, "check   the\nfailing test  ".to_owned()),
-            (2, String::new()),
+            (
+                1,
+                "check   the\nfailing test  ".to_owned(),
+                Some("tab_sender_1".to_owned())
+            ),
+            (2, String::new(), None),
         ]
     );
 
@@ -1710,6 +1718,7 @@ fn human_submit_bumps_empty_draft_rev_blocks_late_set_draft_and_dedups_client_me
         .execute_command(ClientCommand::SetDraft {
             session_id: sid.clone(),
             text: "hello dedup world ".into(),
+            client_id: Some("tab_sender_2".into()),
         })
         .expect("late set_draft ignored cleanly");
     let snap2 = engine.open_or_get_session(&sid).unwrap();
@@ -1757,15 +1766,20 @@ fn human_submit_bumps_empty_draft_rev_blocks_late_set_draft_and_dedups_client_me
             session_id,
             text,
             rev,
+            source_client_id,
         } = ev
             && session_id == sid
             && text.is_empty()
             && rev == 1
+            && source_client_id.is_none()
         {
             saw_clear_rev1 = true;
         }
     }
-    assert!(saw_clear_rev1, "expected DraftUpdated(text='', rev=1) broadcast");
+    assert!(
+        saw_clear_rev1,
+        "expected authoritative DraftUpdated(text='', rev=1, source_client_id=None) broadcast"
+    );
 
     engine.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);

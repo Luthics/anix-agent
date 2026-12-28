@@ -2275,6 +2275,7 @@ mod light_node_tests {
             session_id: sid.clone(),
             text: "".into(),
             rev: 2,
+            source_client_id: None,
         };
         assert!(filter_server_event_for_view(draft_ev, TimelineView::BotPure).is_some());
 

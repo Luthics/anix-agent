@@ -784,6 +784,7 @@ impl Workbench {
             let _ = self.send_host_command(&ClientCommand::SetDraft {
                 session_id: sid,
                 text: current,
+                client_id: Some(format!("tui_{}", std::process::id())),
             });
         }
     }
@@ -1272,6 +1273,7 @@ impl Workbench {
                 session_id,
                 text,
                 rev,
+                source_client_id,
             } => {
                 if session_id != self.session().meta.id {
                     return Ok(());
@@ -1283,7 +1285,13 @@ impl Workbench {
                         sess.draft_rev = rev;
                     }
                 }
-                self.reconcile_incoming_draft(text, rev);
+                let is_self_non_empty = !text.is_empty()
+                    && source_client_id
+                        .as_deref()
+                        .is_some_and(|cid| cid == format!("tui_{}", std::process::id()));
+                if !is_self_non_empty {
+                    self.reconcile_incoming_draft(text, rev);
+                }
             }
             ServerEvent::WorkersUpdated {
                 session_id,
