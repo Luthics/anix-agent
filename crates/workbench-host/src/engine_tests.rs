@@ -153,7 +153,6 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         injected_contexts: std::collections::BTreeMap::new(),
         auto_resume: None,
         prev_session_id: None,
-        bot_messages_backfilled: false,
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
         approval_policy: ApprovalPolicy::Auto,
@@ -1843,34 +1842,9 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
             true,
             Vec::new(),
         );
-        // Set deterministic timestamps so legacy merge ordering is testable.
-        // Push an older human message via BotStore archive AND a legacy pre-upgrade `Proactive`
-        // message that does NOT yet exist in s1's `timeline.jsonl`.
     }
 
-    // Legacy `messages.jsonl` entries:
-    // - one pre-chain legacy `ArchiveUser` (from an ancient retired session `s0`)
-    // - one legacy `Proactive` (`bm_legacy_s1`) belonging to `s1` NOT yet in `s1`'s timeline
-    let mut legacy_s0_user =
-        BotMessage::new("curator", BotMessageKind::ArchiveUser, "ancient shift 0 msg");
-    legacy_s0_user.id = "bm_arch_0".into();
-    legacy_s0_user.session_id = Some("s-ancient-0".into());
-    legacy_s0_user.ts = "2026-12-27T09:00:00Z".into();
-    legacy_s0_user.created_at_unix = 1_798_362_000;
-    bot_store.append_message(&legacy_s0_user).unwrap();
-
-    let mut legacy_s1_say = BotMessage::new(
-        "curator",
-        BotMessageKind::Proactive,
-        "legacy bot say from shift 1",
-    );
-    legacy_s1_say.id = "bm_legacy_s1".into();
-    legacy_s1_say.session_id = Some(s1_id.clone());
-    legacy_s1_say.ts = "2026-12-28T23:59:59Z".into();
-    legacy_s1_say.created_at_unix = 1_798_502_399;
-    bot_store.append_message(&legacy_s1_say).unwrap();
-
-    // Also push a native `BotSay` on `s1` and verify live WS broadcast + dedup!
+    // Push a native `BotSay` on `s1` and verify live WS broadcast + dedup!
     let mut rx = engine.subscribe_events();
     let mut native_s1_say = BotMessage::new(
         "curator",
@@ -1879,7 +1853,6 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     );
     native_s1_say.id = "bm_native_s1".into();
     native_s1_say.session_id = Some(s1_id.clone());
-    bot_store.append_message(&native_s1_say).unwrap();
     assert!(engine.push_bot_say(&s1_id, &native_s1_say).unwrap());
     // Duplicate push must return Ok(false) and not duplicate.
     assert!(!engine.push_bot_say(&s1_id, &native_s1_say).unwrap());
@@ -1905,25 +1878,7 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     }
     assert!(saw_bot_say_broadcast, "expected live BotSay TimelinePatches broadcast");
 
-    // 2. Backfill `s1` once (simulating viewing shift 1 before rollover, or automatic backfill
-    //    when walking `prev_session_id`). Verify `s1` persists `botmsg-bm_legacy_s1` into
-    //    `timeline.jsonl`, stamps `bot_messages_backfilled = true`, and re-running is idempotent!
-    let backfilled_n = engine
-        .backfill_legacy_bot_messages_if_needed_with_store(&s1_id, &bot_store)
-        .expect("backfill s1");
-    assert_eq!(backfilled_n, 2, "expected 1 legacy ArchiveUser + 1 legacy Proactive backfilled");
-    assert_eq!(
-        engine
-            .backfill_legacy_bot_messages_if_needed_with_store(&s1_id, &bot_store)
-            .expect("second backfill is O(1) no-op"),
-        0
-    );
-    assert!(
-        engine.session_meta(&s1_id).unwrap().bot_messages_backfilled,
-        "meta.bot_messages_backfilled must be persisted true"
-    );
-
-    // Rollover to shift 2 (`s2`) linked to `s1` via `push_bot_rollover`!
+    // 2. Rollover to shift 2 (`s2`) linked to `s1` via `push_bot_rollover`!
     let s2 = engine
         .create_session(CreateSessionRequest {
             cwd: Some(tmp.display().to_string()),
@@ -1936,10 +1891,6 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     engine
         .push_bot_rollover(&s2_id, &s1_id, Some("Shift 2 handoff".into()))
         .expect("push rollover");
-    assert!(
-        engine.session_meta(&s2_id).unwrap().bot_messages_backfilled,
-        "freshly rolled-over session starts with bot_messages_backfilled = true"
-    );
 
     {
         let mut guard = engine.lock_inner();
@@ -1955,18 +1906,16 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     let mut s2_say = BotMessage::new("curator", BotMessageKind::Proactive, "welcome to shift 2");
     s2_say.id = "bm_native_s2".into();
     s2_say.session_id = Some(s2_id.clone());
-    bot_store.append_message(&s2_say).unwrap();
     assert!(engine.push_bot_say(&s2_id, &s2_say).unwrap());
 
-    // Delete `messages.jsonl` completely to PROVE hot-path `BotPure` reads purely from
+    // Ensure `messages.jsonl` does NOT exist at all — proving `BotPure` runs 100% off
     // `timeline.jsonl` + `prev_session_id` chain with ZERO `messages.jsonl` dependency!
-    let _ = std::fs::remove_file(tmp.join("bots/curator/messages.jsonl"));
+    assert!(!tmp.join("bots/curator/messages.jsonl").exists());
 
     // 3. Query `BotPure` snapshot on `s2` with `limit_items = 3`:
-    // Total across [s1 (backfilled s0 archive + steer + native_s1 + backfilled legacy_s1 = 4)]
-    // + [s2 (rollover + hello + native_s2 = 3)] = 7!
+    // Total across [s1 (steer + native_s1 = 2)] + [s2 (rollover + hello + native_s2 = 3)] = 5!
     let snap = engine
-        .build_bot_pure_snapshot_with_store(
+        .build_bot_pure_snapshot(
             &s2_id,
             SnapshotOptions {
                 limit_turns: Some(1),
@@ -1974,11 +1923,10 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
                 slim: true,
                 view: TimelineView::BotPure,
             },
-            &bot_store,
         )
         .expect("bot_pure snapshot");
     assert_eq!(snap.view, TimelineView::BotPure);
-    assert_eq!(snap.total_items, 7);
+    assert_eq!(snap.total_items, 5);
     assert!(snap.truncated);
     assert_eq!(snap.items.len(), 3);
     assert!(matches!(
@@ -1996,7 +1944,7 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
 
     // 4. Chain-paginate backwards across the rollover boundary into `s1` (and check NO duplicates)!
     let page1 = engine
-        .get_bot_pure_history_with_store(
+        .get_bot_pure_history(
             &s2_id,
             Some(&snap.items[0].id),
             SnapshotOptions {
@@ -2005,12 +1953,11 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
                 slim: true,
                 view: TimelineView::BotPure,
             },
-            &bot_store,
         )
         .expect("page 1 across rollover");
-    assert_eq!(page1.total_items, 7);
-    assert!(page1.has_more);
-    assert_eq!(page1.items.len(), 3);
+    assert_eq!(page1.total_items, 5);
+    assert!(!page1.has_more);
+    assert_eq!(page1.items.len(), 2);
     assert!(matches!(
         &page1.items[0].kind,
         TimelineItemKind::UserMessage { text, steering: true, .. } if text == "steered question in shift 1"
@@ -2018,31 +1965,6 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     assert!(matches!(
         &page1.items[1].kind,
         TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_native_s1"
-    ));
-    assert!(matches!(
-        &page1.items[2].kind,
-        TimelineItemKind::BotSay { message_id, .. } if message_id == "bm_legacy_s1"
-    ));
-
-    // 5. Paginate one more page back to reach legacy `s0` archive!
-    let page2 = engine
-        .get_bot_pure_history_with_store(
-            &s2_id,
-            Some(&page1.items[0].id),
-            SnapshotOptions {
-                limit_turns: None,
-                limit_items: Some(3),
-                slim: true,
-                view: TimelineView::BotPure,
-            },
-            &bot_store,
-        )
-        .expect("page 2 to legacy archive");
-    assert!(!page2.has_more);
-    assert_eq!(page2.items.len(), 1);
-    assert!(matches!(
-        &page2.items[0].kind,
-        TimelineItemKind::UserMessage { text, .. } if text == "ancient shift 0 msg"
     ));
 
     engine.shutdown();

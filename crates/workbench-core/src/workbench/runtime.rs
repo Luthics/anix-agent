@@ -2926,7 +2926,6 @@ mod tests {
             injected_contexts: std::collections::BTreeMap::new(),
             auto_resume: None,
             prev_session_id: None,
-            bot_messages_backfilled: false,
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),

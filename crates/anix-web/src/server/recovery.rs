@@ -10,9 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use workbench_core::bots::{
-    BotEnvelope, BotEventKind, BotEventTrust, BotMessage, BotMessageKind, BotSpec, BotStore,
-};
+use workbench_core::bots::{BotEnvelope, BotEventKind, BotEventTrust, BotSpec, BotStore};
 use workbench_core::inflight::{
     InflightRecoveryDecision, InflightRecoveryPolicy, InflightResumeCarry, InflightTurnRecord,
     clear_inflight_turn, evaluate_inflight_recovery, format_bot_crash_resume_prompt,
@@ -20,12 +18,12 @@ use workbench_core::inflight::{
 };
 use workbench_core::workbench::NoticeSeverity;
 use workbench_host::PromptSubmission;
-use workbench_proto::{PromptDelivery, PromptOrigin};
+use workbench_proto::{
+    PromptDelivery, PromptOrigin, TimelineItem, TimelineItemKind, parse_rfc3339_unix,
+};
 
 use super::authz::{can_view_session, require_admin, resolve_principal};
-use super::bots::{
-    bot_supervisor_notify, broadcast_bot_sse, notify_bots_activity, push_bot_notification,
-};
+use super::bots::{bot_supervisor_notify, push_bot_notification};
 use super::{AppState, TokenQuery, json_err};
 
 /// Structured summary returned by [`recover_inflight_turns_once`].
@@ -36,6 +34,8 @@ pub struct InflightRecoveryReport {
     pub skipped_user_cancelled: usize,
     pub skipped_disabled: usize,
     pub skipped_already_queued: usize,
+    #[serde(default)]
+    pub skipped_already_delivered: usize,
     pub circuit_broken: usize,
     pub stale_expired: usize,
     pub orphaned_cleared: usize,
@@ -49,10 +49,59 @@ impl InflightRecoveryReport {
             + self.skipped_user_cancelled
             + self.skipped_disabled
             + self.skipped_already_queued
+            + self.skipped_already_delivered
             + self.circuit_broken
             + self.stale_expired
             + self.orphaned_cleared
             + self.errors.len()
+    }
+}
+
+/// False-positive guard before recovery acts on a leftover `inflight.json`:
+/// - For Bot sessions: if a `BotSay` was already emitted at or after `started_at_unix` and no
+///   subsequent human `UserMessage` arrived after it, the turn already delivered its answer.
+/// - For regular sessions: if a completed (`streaming == false`) non-empty `AssistantMessage` was
+///   already emitted at or after `started_at_unix` and no subsequent `UserMessage` arrived after
+///   it, the turn already completed cleanly.
+pub(super) fn is_inflight_turn_already_delivered(
+    items: &[TimelineItem],
+    is_bot: bool,
+    started_at_unix: i64,
+) -> bool {
+    if is_bot {
+        let Some(say_idx) = items.iter().rposition(|it| {
+            matches!(&it.kind, TimelineItemKind::BotSay { .. })
+                && parse_rfc3339_unix(&it.ts).is_some_and(|ts| ts >= started_at_unix)
+        }) else {
+            return false;
+        };
+        let has_newer_human = items[say_idx + 1..].iter().any(|it| {
+            matches!(
+                &it.kind,
+                TimelineItemKind::UserMessage { origin, text, media, .. }
+                    if origin.as_ref().is_none_or(|o| o.is_human())
+                        && (!text.trim().is_empty() || !media.is_empty())
+            )
+        });
+        !has_newer_human
+    } else {
+        let Some(asst_idx) = items.iter().rposition(|it| {
+            matches!(
+                &it.kind,
+                TimelineItemKind::AssistantMessage { streaming: false, text, .. }
+                    if !text.trim().is_empty()
+            ) && parse_rfc3339_unix(&it.ts).is_some_and(|ts| ts >= started_at_unix)
+        }) else {
+            return false;
+        };
+        let has_newer_user = items[asst_idx + 1..].iter().any(|it| {
+            matches!(
+                &it.kind,
+                TimelineItemKind::UserMessage { text, media, .. }
+                    if !text.trim().is_empty() || !media.is_empty()
+            )
+        });
+        !has_newer_user
     }
 }
 
@@ -185,6 +234,19 @@ fn recover_inflight_turns_from_entries(
             continue;
         }
 
+        // Pre-recovery false-positive guard: if the session timeline already recorded a final
+        // delivered reply (`BotSay` for Bots, completed `AssistantMessage` for regular sessions)
+        // at/after `started_at_unix` with no subsequent unanswered user prompt, silently clear the
+        // stale `inflight.json` without alerting or re-running the turn.
+        let timeline_items = state
+            .engine
+            .session_timeline_items_for_recovery(&rec.session_id);
+        if is_inflight_turn_already_delivered(&timeline_items, is_bot, rec.started_at_unix) {
+            let _ = clear_inflight_turn(&session_dir);
+            report.skipped_already_delivered += 1;
+            continue;
+        }
+
         match evaluate_inflight_recovery(&rec, is_bot, per_target_auto_resume, policy, now_unix) {
             InflightRecoveryDecision::SkipUserCancelled => {
                 let _ = clear_inflight_turn(&session_dir);
@@ -211,52 +273,29 @@ fn recover_inflight_turns_from_entries(
                     "Turn `{}` was interrupted after {attempts}/{max_attempts} automatic resume attempt(s); auto-resume was stopped to avoid a crash loop.\nOriginal task: {}",
                     rec.turn_id, rec.prompt_summary
                 );
-                if let Some(bot) = matched_bot {
-                    let mut msg = BotMessage::new(
-                        bot.id.clone(),
-                        BotMessageKind::Proactive,
-                        alert_body.clone(),
-                    );
-                    msg.title = Some(alert_title.clone());
-                    msg.level = Some("interrupt".to_owned());
-                    msg.session_id = Some(rec.session_id.clone());
-                    if bot_store.append_message(&msg).is_ok() {
-                        broadcast_bot_sse(
-                            state,
-                            "bot_message",
-                            serde_json::json!({ "bot_id": bot.id, "message": msg }),
-                        );
-                        notify_bots_activity(state);
-                    }
-                    push_bot_notification(
-                        state,
-                        NotifyPayload {
-                            title: format!("[{}] {alert_title}", bot.name),
-                            body: alert_body,
-                            severity: "warning".to_owned(),
-                            level: "interrupt".to_owned(),
-                            bot_id: Some(bot.id.clone()),
-                            request_id: None,
-                        },
-                    );
-                } else {
-                    push_bot_notification(
-                        state,
-                        NotifyPayload {
-                            title: format!("{} — {alert_title}", meta.title),
-                            body: alert_body.clone(),
-                            severity: "warning".to_owned(),
-                            level: "interrupt".to_owned(),
-                            bot_id: None,
-                            request_id: None,
-                        },
-                    );
-                    state.engine.append_session_notice(
-                        &rec.session_id,
-                        NoticeSeverity::Warning,
-                        alert_body,
-                    );
-                }
+                // Unified path for both Bots and regular sessions: write `NoticeSeverity::Error`
+                // directly to `timeline.jsonl` (surfaced cleanly in `bot_pure` via the structured
+                // error recovery card with 1-click Restart & Retry — never fake English `bot_say`).
+                state.engine.append_session_notice(
+                    &rec.session_id,
+                    NoticeSeverity::Error,
+                    alert_body.clone(),
+                );
+                let notify_title = match matched_bot {
+                    Some(bot) => format!("[{}] {alert_title}", bot.name),
+                    None => format!("{} — {alert_title}", meta.title),
+                };
+                push_bot_notification(
+                    state,
+                    NotifyPayload {
+                        title: notify_title,
+                        body: alert_body,
+                        severity: "warning".to_owned(),
+                        level: "interrupt".to_owned(),
+                        bot_id: matched_bot.map(|b| b.id.clone()),
+                        request_id: None,
+                    },
+                );
             }
             InflightRecoveryDecision::StaleExpired {
                 elapsed_secs,
@@ -267,60 +306,21 @@ fn recover_inflight_turns_from_entries(
                 let _ = clear_inflight_turn(&session_dir);
                 report.stale_expired += 1;
 
-                let notice_title = "Interrupted task expired — confirm to continue".to_owned();
                 let notice_body = format!(
-                    "Previous turn (`{}`) was interrupted {} ago (exceeding {} auto-resume window), so it was not resumed automatically. Reply if you want to continue.\nOriginal task: {}",
+                    "Previous turn (`{}`) was interrupted {} ago (exceeding {} auto-resume window), so it was not resumed automatically.\nOriginal task: {}",
                     rec.turn_id,
                     format_elapsed_compact(elapsed_secs),
                     format_elapsed_compact(stale_after_secs),
                     rec.prompt_summary,
                 );
-                if let Some(bot) = matched_bot {
-                    let mut msg = BotMessage::new(
-                        bot.id.clone(),
-                        BotMessageKind::Proactive,
-                        notice_body.clone(),
-                    );
-                    msg.title = Some(notice_title.clone());
-                    msg.level = Some("ambient".to_owned());
-                    msg.session_id = Some(rec.session_id.clone());
-                    if bot_store.append_message(&msg).is_ok() {
-                        broadcast_bot_sse(
-                            state,
-                            "bot_message",
-                            serde_json::json!({ "bot_id": bot.id, "message": msg }),
-                        );
-                        notify_bots_activity(state);
-                    }
-                    push_bot_notification(
-                        state,
-                        NotifyPayload {
-                            title: format!("[{}] {notice_title}", bot.name),
-                            body: notice_body,
-                            severity: "info".to_owned(),
-                            level: "ambient".to_owned(),
-                            bot_id: Some(bot.id.clone()),
-                            request_id: None,
-                        },
-                    );
-                } else {
-                    push_bot_notification(
-                        state,
-                        NotifyPayload {
-                            title: format!("{} — {notice_title}", meta.title),
-                            body: notice_body.clone(),
-                            severity: "info".to_owned(),
-                            level: "ambient".to_owned(),
-                            bot_id: None,
-                            request_id: None,
-                        },
-                    );
-                    state.engine.append_session_notice(
-                        &rec.session_id,
-                        NoticeSeverity::Info,
-                        notice_body,
-                    );
-                }
+                // Unified silent cleanup for both Bots and regular sessions: log `Info` into the
+                // process timeline only (kept hidden from `bot_pure` and never written to
+                // `messages.jsonl`).
+                state.engine.append_session_notice(
+                    &rec.session_id,
+                    NoticeSeverity::Info,
+                    notice_body,
+                );
             }
             InflightRecoveryDecision::AutoResume {
                 next_attempt,

@@ -1754,7 +1754,7 @@ export interface BotGoalDto {
   completed_at_unix?: number | null;
 }
 
-export type BotMessageKind = 'proactive' | 'archive_user' | 'archive_assistant' | 'rollover';
+export type BotMessageKind = 'proactive' | 'rollover';
 
 export interface BotMessageDto {
   id: string;

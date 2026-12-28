@@ -596,7 +596,6 @@ mod tests {
             injected_contexts: std::collections::BTreeMap::new(),
             auto_resume: None,
             prev_session_id: None,
-            bot_messages_backfilled: false,
         };
         if let Some(p) = acp_profile {
             meta.provider = Some(format!("acp:{p}"));

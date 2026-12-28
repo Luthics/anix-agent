@@ -1202,6 +1202,29 @@ mod light_node_tests {
         };
         save_inflight_turn(&reg_dir, &rec_reg).unwrap();
 
+        // Case 7: Bot session with leftover `inflight.json` whose turn ALREADY delivered a `BotSay`
+        // (false-positive guard -> must silently clear checkpoint with 0 alerts & 0 envelopes!).
+        let (bot_done_sid, bot_done_dir) = make_persisted_session("[bot] DeliveredBot");
+        let mut bot_done = BotSpec::new("donebot", "Done Bot").unwrap();
+        bot_done.session_id = Some(bot_done_sid.clone());
+        bot_store.save(&bot_done).unwrap();
+        let mut delivered_say = workbench_core::bots::BotMessage::new(
+            "donebot",
+            BotMessageKind::Proactive,
+            "Task finished cleanly before restart.",
+        );
+        delivered_say.id = "bm_delivered_ok".into();
+        delivered_say.ts = workbench_proto::unix_secs_to_rfc3339(now_unix - 10);
+        engine.push_bot_say(&bot_done_sid, &delivered_say).unwrap();
+        let rec_done = InflightTurnRecord {
+            turn_id: "turn_done_bot".into(),
+            session_id: bot_done_sid.clone(),
+            bot_id: Some("donebot".into()),
+            started_at_unix: now_unix - 120,
+            ..rec_bot_ok.clone()
+        };
+        save_inflight_turn(&bot_done_dir, &rec_done).unwrap();
+
         let project_sessions_root = bot_ok_dir
             .parent()
             .expect("project session parent")
@@ -1220,7 +1243,53 @@ mod light_node_tests {
         assert_eq!(report.stale_expired, 1, "report={report:?}");
         assert_eq!(report.skipped_user_cancelled, 1, "report={report:?}");
         assert_eq!(report.skipped_disabled, 1, "report={report:?}");
+        assert_eq!(report.skipped_already_delivered, 1, "report={report:?}");
         assert!(report.errors.is_empty(), "errors={:?}", report.errors);
+
+        // Verify Case 7 Delivered Bot silently cleared `inflight.json` with 0 messages/envelopes/notices!
+        assert!(load_inflight_turn(&bot_done_dir).is_none());
+        assert_eq!(bot_store.pending_inbox_count("donebot"), 0);
+        assert!(bot_store.list_messages("donebot", 10).is_empty());
+
+        // Also unit-test `is_inflight_turn_already_delivered` for regular sessions (completed
+        // AssistantMessage vs followed by newer UserMessage).
+        let reg_items = vec![workbench_proto::TimelineItem {
+            seq: 1,
+            id: "a1".into(),
+            ts: workbench_proto::unix_secs_to_rfc3339(now_unix - 5),
+            kind: workbench_proto::TimelineItemKind::AssistantMessage {
+                worker_id: "main".into(),
+                text: "All done.".into(),
+                streaming: false,
+                model: None,
+                provider: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+        }];
+        assert!(super::recovery::is_inflight_turn_already_delivered(
+            &reg_items,
+            false,
+            now_unix - 30
+        ));
+        let mut reg_items_followup = reg_items;
+        reg_items_followup.push(workbench_proto::TimelineItem {
+            seq: 2,
+            id: "u2".into(),
+            ts: workbench_proto::unix_secs_to_rfc3339(now_unix - 2),
+            kind: workbench_proto::TimelineItemKind::UserMessage {
+                worker_id: "main".into(),
+                text: "one more thing".into(),
+                origin: Some(workbench_proto::PromptOrigin::Human),
+                steering: false,
+                media: Vec::new(),
+            },
+        });
+        assert!(!super::recovery::is_inflight_turn_already_delivered(
+            &reg_items_followup,
+            false,
+            now_unix - 30
+        ));
 
         // Verify Case 1 Bot received CrashResume envelope with carry-over metadata & concise prompt.
         let updated_bot_inflight = load_inflight_turn(&bot_ok_dir).expect("updated inflight");
@@ -1244,19 +1313,74 @@ mod light_node_tests {
         assert_eq!(carry.resume_attempts, 1);
         assert!(env.prompt.len() < 320);
 
-        // Verify Case 2 Circuit Breaker cleared checkpoint and emitted `interrupt` BotMessage.
+        // Verify Case 2 Circuit Breaker cleared checkpoint, did NOT write fake English `Proactive`
+        // to `messages.jsonl`, and wrote `NoticeSeverity::Error` directly into `bot_pure` timeline!
         assert!(load_inflight_turn(&bot_cb_dir).is_none());
-        let cb_msgs = bot_store.list_messages("loopbot", 10);
-        assert_eq!(cb_msgs.len(), 1);
-        assert_eq!(cb_msgs[0].kind, BotMessageKind::Proactive);
-        assert_eq!(cb_msgs[0].level.as_deref(), Some("interrupt"));
+        assert!(
+            bot_store.list_messages("loopbot", 10).is_empty(),
+            "CircuitBroken must NOT write fake English BotMessageKind::Proactive"
+        );
+        let cb_pure = engine
+            .get_session_snapshot_no_focus(
+                &bot_cb_sid,
+                workbench_proto::SnapshotOptions {
+                    view: workbench_proto::TimelineView::BotPure,
+                    ..Default::default()
+                },
+            )
+            .expect("cb bot_pure snapshot");
+        assert!(
+            cb_pure.timeline.items.iter().any(|it| matches!(
+                &it.kind,
+                workbench_proto::TimelineItemKind::Notice {
+                    severity: workbench_proto::NoticeSeverity::Error,
+                    text,
+                    ..
+                } if text.contains("crash-loop") || text.contains("automatic resume")
+            )),
+            "CircuitBroken must surface NoticeSeverity::Error in bot_pure: {:?}",
+            cb_pure.timeline.items
+        );
 
-        // Verify Case 3 Stale TTL cleared checkpoint and emitted `ambient` confirmation BotMessage.
+        // Verify Case 3 Stale TTL cleared checkpoint silently: 0 fake messages in `messages.jsonl`,
+        // 0 noise in `bot_pure`, and only `NoticeSeverity::Info` in full process timeline!
         assert!(load_inflight_turn(&bot_stale_dir).is_none());
-        let stale_msgs = bot_store.list_messages("stalebot", 10);
-        assert_eq!(stale_msgs.len(), 1);
-        assert_eq!(stale_msgs[0].level.as_deref(), Some("ambient"));
+        assert!(
+            bot_store.list_messages("stalebot", 10).is_empty(),
+            "StaleExpired must NOT write fake English BotMessageKind::Proactive"
+        );
         assert_eq!(bot_store.pending_inbox_count("stalebot"), 0);
+        let stale_pure = engine
+            .get_session_snapshot_no_focus(
+                &bot_stale_sid,
+                workbench_proto::SnapshotOptions {
+                    view: workbench_proto::TimelineView::BotPure,
+                    ..Default::default()
+                },
+            )
+            .expect("stale bot_pure snapshot");
+        assert!(
+            stale_pure.timeline.items.is_empty(),
+            "StaleExpired must NOT pollute bot_pure chat: {:?}",
+            stale_pure.timeline.items
+        );
+        let stale_full = engine
+            .get_session_snapshot_no_focus(
+                &bot_stale_sid,
+                workbench_proto::SnapshotOptions::default(),
+            )
+            .expect("stale full snapshot");
+        assert!(
+            stale_full.timeline.items.iter().any(|it| matches!(
+                &it.kind,
+                workbench_proto::TimelineItemKind::Notice {
+                    severity: workbench_proto::NoticeSeverity::Info,
+                    text,
+                    ..
+                } if text.contains("auto-resume window")
+            )),
+            "StaleExpired must log NoticeSeverity::Info in full process timeline"
+        );
 
         // Verify Case 4 & 5 cleared checkpoints cleanly.
         assert!(load_inflight_turn(&user_cancel_dir).is_none());

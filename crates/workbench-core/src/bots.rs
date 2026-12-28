@@ -702,17 +702,15 @@ pub struct BotGoalPatch {
     pub linked_timer_id: Option<Option<String>>,
 }
 
-/// Category of an entry stored in a bot's durable pure-conversation ledger (`messages.jsonl`).
+/// Category of an entry stored in a bot's lightweight outbox cache (`messages.jsonl`,
+/// used for fast Bot list unread count & last-message preview; `timeline.jsonl` is the single
+/// source of truth for conversation history).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotMessageKind {
     /// Explicit proactive message sent by the Bot via `bot say` / `POST /api/bots/{id}/messages`.
     #[default]
     Proactive,
-    /// Snapshotted user message archived from a retired underlying session during Roll-over.
-    ArchiveUser,
-    /// Snapshotted final Bot reply archived from a retired underlying session during Roll-over.
-    ArchiveAssistant,
     /// Subtle session roll-over boundary marker preserving link to the retired debug session.
     Rollover,
 }
@@ -721,8 +719,6 @@ impl BotMessageKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Proactive => "proactive",
-            Self::ArchiveUser => "archive_user",
-            Self::ArchiveAssistant => "archive_assistant",
             Self::Rollover => "rollover",
         }
     }
@@ -1812,7 +1808,7 @@ impl BotStore {
         Ok(state)
     }
 
-    /// Return the latest up to `max_items` archived user/assistant messages immediately preceding
+    /// Return the latest up to `max_items` proactive messages immediately preceding
     /// the most recent `Rollover` boundary (for lightweight continuity injection into a fresh session).
     pub fn recent_rollover_recap(&self, bot_id: &str, max_items: usize) -> Vec<BotMessage> {
         let msgs = self.list_messages(bot_id, MAX_BOT_MESSAGES_RETAINED);
@@ -1822,14 +1818,7 @@ impl BotStore {
         };
         let mut tail: Vec<BotMessage> = msgs[..last_rollover_idx]
             .iter()
-            .filter(|m| {
-                matches!(
-                    m.kind,
-                    BotMessageKind::ArchiveUser
-                        | BotMessageKind::ArchiveAssistant
-                        | BotMessageKind::Proactive
-                )
-            })
+            .filter(|m| m.kind == BotMessageKind::Proactive)
             .cloned()
             .collect();
         if tail.len() > max_items {
@@ -1977,8 +1966,6 @@ pub fn build_bot_state_context(
         out.push_str("## Recent Conversation Before Session Roll-over\n");
         for m in rollover_recap {
             let speaker = match m.kind {
-                BotMessageKind::ArchiveUser => "Human",
-                BotMessageKind::ArchiveAssistant => "Bot",
                 BotMessageKind::Proactive => "Bot (say)",
                 BotMessageKind::Rollover => continue,
             };
@@ -2410,9 +2397,9 @@ mod tests {
         let bot = BotSpec::new("chief", "Chief").unwrap();
         store.save(&bot).unwrap();
 
-        // Messages ledger + rollover recap
-        let m1 = BotMessage::new("chief", BotMessageKind::ArchiveUser, "Track Q4 budget");
-        let m2 = BotMessage::new("chief", BotMessageKind::ArchiveAssistant, "Created goal & scheduled check.");
+        // Messages outbox cache + rollover recap
+        let m1 = BotMessage::new("chief", BotMessageKind::Proactive, "Track Q4 budget");
+        let m2 = BotMessage::new("chief", BotMessageKind::Proactive, "Created goal & scheduled check.");
         let mut m3 = BotMessage::new("chief", BotMessageKind::Rollover, "Started fresh session");
         m3.previous_session_id = Some("s-old123".into());
         m3.session_id = Some("s-new456".into());
@@ -2422,6 +2409,27 @@ mod tests {
         let recap = store.recent_rollover_recap("chief", 4);
         assert_eq!(recap.len(), 2);
         assert_eq!(recap[0].text, "Track Q4 budget");
+
+        // Legacy retired `archive_user` / `archive_assistant` lines in historical `messages.jsonl`
+        // must be silently ignored without breaking reads or unread summaries.
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(store.messages_path("chief"))
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"id":"bm_old1","bot_id":"chief","kind":"archive_user","text":"legacy","ts":"2026-01-01T00:00:00Z","created_at_unix":1767225600}}"#
+            )
+            .unwrap();
+            writeln!(
+                f,
+                r#"{{"id":"bm_old2","bot_id":"chief","kind":"archive_assistant","text":"legacy","ts":"2026-01-01T00:00:01Z","created_at_unix":1767225601}}"#
+            )
+            .unwrap();
+        }
+        assert_eq!(store.list_messages("chief", 50).len(), 4);
 
         // Crash recovery for stale Executing request
         let r = BotRequest::new("chief", BotRequestKind::Propose, "Deploy", "Run deploy");
@@ -2522,9 +2530,9 @@ mod tests {
         store.append_message(&m2).unwrap();
         assert_eq!(store.message_summary("fresh").unread_count, 2);
 
-        // Non-proactive archive/rollover messages never inflate unread count.
-        let arch = BotMessage::new("fresh", BotMessageKind::ArchiveUser, "Old human msg");
-        store.append_message(&arch).unwrap();
+        // Non-proactive rollover markers never inflate unread count.
+        let roll = BotMessage::new("fresh", BotMessageKind::Rollover, "New shift");
+        store.append_message(&roll).unwrap();
         assert_eq!(store.message_summary("fresh").unread_count, 2);
 
         // mark_read clears unread to 0 and persists across calls.

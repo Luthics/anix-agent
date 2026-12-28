@@ -1241,14 +1241,19 @@ impl WorkbenchEngine {
         (None, None)
     }
 
-    /// Append a notice into an open session's timeline (best-effort; no-op if session is cold).
+    /// Append a notice into a session's timeline, hydrating cold persisted sessions first
+    /// (without spawning any worker) so startup recovery notices are durably persisted to
+    /// `timeline.jsonl` and visible immediately on subsequent opens.
     pub fn append_session_notice(&self, session_id: &str, severity: NoticeSeverity, text: String) {
+        let Ok(canonical) = self.ensure_session_loaded(session_id) else {
+            return;
+        };
         let patch_ev = {
             let mut guard = self.lock_inner();
-            guard.host.session_mut(session_id).map(|sess| {
+            guard.host.session_mut(&canonical).map(|sess| {
                 let patch = sess.timeline.push_notice(severity, Some("main"), text);
                 ServerEvent::TimelinePatches {
-                    session_id: session_id.to_owned(),
+                    session_id: canonical.clone(),
                     patches: vec![patch],
                 }
             })
@@ -1256,6 +1261,36 @@ impl WorkbenchEngine {
         if let Some(ev) = patch_ev {
             self.emit(ev);
         }
+    }
+
+    /// Read a session's timeline items (from hot memory or cold `timeline.jsonl` / WAL) without
+    /// spawning any worker, used by startup `inflight.json` recovery to avoid false-positive
+    /// re-runs on turns that already delivered their final reply.
+    pub fn session_timeline_items_for_recovery(&self, session_id: &str) -> Vec<TimelineItem> {
+        let disk_lookup = {
+            let guard = self.lock_inner();
+            if let Some(sess) = guard.host.session(session_id) {
+                return sess.timeline.items().to_vec();
+            }
+            guard.host.store.find_session(session_id)
+        };
+        let Some((dir, meta)) = disk_lookup else {
+            return Vec::new();
+        };
+        let mut tl = workbench_core::workbench::TimelineProjection::new();
+        let journal_path = dir.join(workbench_core::workbench::timeline::TIMELINE_JOURNAL_FILE);
+        let hydrated = tl.hydrate_from_journal(&journal_path);
+        if !hydrated && meta.active_wal.exists() {
+            let replay = workbench_core::wal_view::load_recent_replay(
+                &meta.active_wal,
+                meta.active_leaf,
+                80,
+            );
+            if !replay.is_empty() {
+                tl.seed_from_wal_replay("main", &replay);
+            }
+        }
+        tl.items().to_vec()
     }
 
     /// Stamp every currently busy open session's `inflight.json` with `shutdown_reason` and flush
@@ -1495,6 +1530,10 @@ impl WorkbenchEngine {
                 | workbench_core::worker::WorkerEvent::SubagentUpdate { .. }
                 | workbench_core::worker::WorkerEvent::BackgroundTasksUpdate { .. }
                 | workbench_core::worker::WorkerEvent::CycleStart { .. }
+        );
+        let is_clean_worker_exit = matches!(
+            msg.event,
+            workbench_core::worker::WorkerEvent::Exited { exit_code: 0, .. }
         );
         let wid_for_delta = msg.event.worker_id().to_owned();
         let mut to_emit: Vec<ServerEvent> = Vec::new();
@@ -1795,7 +1834,7 @@ impl WorkbenchEngine {
                             && !w.compacting
                             && !w.has_pending_inbox_prompts()
                     });
-                    if worker_idle && sess.active_inflight.is_some() {
+                    if worker_idle && (sess.active_inflight.is_some() || is_clean_worker_exit) {
                         // Only clear when no other worker on this session is still busy.
                         let any_other_busy = sess.workers.iter().any(|(wid, w)| {
                             wid != &wid_for_delta
