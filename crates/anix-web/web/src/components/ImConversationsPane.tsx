@@ -35,6 +35,7 @@ import {
 } from '../lib/botOrder';
 import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import { countTempSessionUnread } from '../lib/mobileNav';
 import { botNavId } from '../lib/sidebarNav';
 import type { GlobalMeshNode } from '../types';
 
@@ -156,17 +157,19 @@ export function ImConversationsPane({
     }
   }, [activeTempKey]);
 
-  const tempHasUnread = useMemo(
+  const tempUnreadCount = useMemo(
     () =>
-      visibleTempSessions.some(
-        (e) =>
-          Boolean(
-            e.session.has_pending_approval ||
-              e.session.has_pending_elicitation ||
-              e.session.has_unread,
-          ),
+      countTempSessionUnread(
+        visibleTempSessions,
+        activeView === 'chat'
+          ? {
+              hostNodeId: activeSessionNodeId,
+              sessionId: activeTempSessionId,
+              localGatewayId,
+            }
+          : undefined,
       ),
-    [visibleTempSessions],
+    [visibleTempSessions, activeView, activeSessionNodeId, activeTempSessionId, localGatewayId],
   );
 
   const tempHasBusy = useMemo(
@@ -631,12 +634,16 @@ export function ImConversationsPane({
               <span>{t('conv.temp_section')}</span>
               <span className="anix-im-temp-count">({visibleTempSessions.length})</span>
             </span>
-            {!tempExpanded && (tempHasUnread || tempHasBusy) && (
+            {tempUnreadCount > 0 ? (
               <span
-                className={`anix-im-temp-indicator${tempHasBusy ? ' is-busy' : ' is-unread'}`}
-                aria-hidden="true"
-              />
-            )}
+                className="anix-im-temp-unread-badge"
+                data-testid="im-temp-unread-badge"
+              >
+                {tempUnreadCount > 99 ? '99+' : tempUnreadCount}
+              </span>
+            ) : !tempExpanded && tempHasBusy ? (
+              <span className="anix-im-temp-indicator is-busy" aria-hidden="true" />
+            ) : null}
           </button>
 
           {tempExpanded && (

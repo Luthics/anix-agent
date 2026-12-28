@@ -150,6 +150,38 @@ export function computeChatUnreadTotals(
   return { totalUnread, otherUnread };
 }
 
+/**
+ * Count unread/actionable temporary chat sessions for the isolated bottom `Temporary chats`
+ * section badge (excluding the currently active open session).
+ */
+export function countTempSessionUnread(
+  tempSessions: readonly ClusterSessionEntry[],
+  active?: {
+    hostNodeId: string | null;
+    sessionId: string | null;
+    localGatewayId?: string | null;
+  },
+): number {
+  const activeHost = active
+    ? normalizeBotHostNodeId(active.hostNodeId, active.localGatewayId)
+    : null;
+  let count = 0;
+  for (const e of tempSessions) {
+    const isUnread = Boolean(
+      e.session.has_pending_approval ||
+        e.session.has_pending_elicitation ||
+        e.session.has_unread,
+    );
+    if (!isUnread) continue;
+    if (active?.sessionId && e.session.id === active.sessionId) {
+      const entryHost = normalizeBotHostNodeId(e.hostNodeId, active.localGatewayId);
+      if (entryHost === activeHost) continue;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 export interface PluginBadgeSummary {
   totalCount: number;
   hasDot: boolean;

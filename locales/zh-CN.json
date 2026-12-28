@@ -1021,7 +1021,6 @@
     "bots.underlying_session_tip": "查看完整底层会话（思考过程、工具调用与原始唤醒记录）",
     "bots.working_direct": "正在处理…",
     "bots.working_bg": "后台运行中…",
-    "bots.view_progress_link": "查看底层进度",
     "bots.proactive_badge": "主动汇报",
     "bots.proactive_interrupt": "紧急提醒",
     "bots.proactive_digest": "简报",

@@ -3,6 +3,7 @@ import {
   computeBotBadgeTotals,
   computeChatUnreadTotals,
   computePluginBadgeSummary,
+  countTempSessionUnread,
   formatMobileBackBadge,
   mobileTabForView,
   resolveInitialMobileNav,
@@ -190,5 +191,31 @@ describe('mobileNav: unread badge totals for bottom tabs and Tier-2 back pill', 
     expect(formatMobileBackBadge(-2)).toBeNull();
     expect(formatMobileBackBadge(3)).toBe('3');
     expect(formatMobileBackBadge(120)).toBe('99+');
+  });
+
+  test('countTempSessionUnread isolates temporary chat unread count and excludes active session', () => {
+    const temps = [
+      makeSession('t-1', null, { unread: true }),
+      makeSession('t-2', 'debian-dev', { approval: true }),
+      makeSession('t-3', null, {}),
+    ];
+    // No active temp session -> counts both unread/actionable temp sessions (2)
+    expect(countTempSessionUnread(temps)).toBe(2);
+    // Viewing t-1 locally -> excludes t-1, leaving only t-2 (1)
+    expect(
+      countTempSessionUnread(temps, {
+        hostNodeId: null,
+        sessionId: 't-1',
+        localGatewayId: 'luthicszhao-mb3',
+      }),
+    ).toBe(1);
+    // Viewing t-1 using localGatewayId normalized to local -> still excludes t-1 (1)
+    expect(
+      countTempSessionUnread(temps, {
+        hostNodeId: 'luthicszhao-mb3',
+        sessionId: 't-1',
+        localGatewayId: 'luthicszhao-mb3',
+      }),
+    ).toBe(1);
   });
 });

@@ -86,7 +86,6 @@ import {
 } from './lib/conversationClassify';
 import {
   computeBotBadgeTotals,
-  computeChatUnreadTotals,
   computePluginBadgeSummary,
   mobileTabForView,
   resolveInitialMobileNav,
@@ -1163,18 +1162,11 @@ export function App() {
   });
 
   // Dynamic browser tab title `(N) ... · Anix` + live favicon unread/approval badge dot.
+  // Intentionally decoupled from temporary human chat unread flags (which live strictly inside
+  // the bottom `Temporary chats` section badge) — tracks Bot unread/pending requests + notifications only.
   useEffect(() => {
     let unreadOrActionCount = unreadNotifications;
     let hasUrgentAction = false;
-    for (const entry of allClusterSessions) {
-      const s = entry.session;
-      if (s.has_pending_approval || s.has_pending_elicitation) {
-        unreadOrActionCount += 1;
-        hasUrgentAction = true;
-      } else if (s.has_unread && !s.source?.startsWith('bot:')) {
-        unreadOrActionCount += 1;
-      }
-    }
     for (const entry of botsList) {
       const unread = entry.item.unread_count ?? 0;
       const pending = entry.item.pending_requests ?? 0;
@@ -2938,16 +2930,6 @@ export function App() {
     [allClusterSessions, botSessionIdSet, dirIncludeBotInternals],
   );
 
-  const chatBadgeTotals = useMemo(
-    () =>
-      computeChatUnreadTotals(humanTempSessions, manuallyUnreadKeysRef.current, {
-        hostNodeId: activeNodeId,
-        sessionId: activeView === 'chat' ? (snapshot?.session_id ?? null) : null,
-        localGatewayId,
-      }),
-    [humanTempSessions, activeNodeId, activeView, snapshot?.session_id, localGatewayId],
-  );
-
   const botBadgeTotals = useMemo(
     () =>
       computeBotBadgeTotals(botsList, {
@@ -2958,13 +2940,15 @@ export function App() {
     [botsList, activeView, selectedBotId, effectiveBotNodeId, localGatewayId],
   );
 
-  const conversationsUnreadCount = botBadgeTotals.totalUnread + chatBadgeTotals.totalUnread;
+  // Global / top-left / mobile bottom-tab / back-pill badges count Bot unread & pending requests
+  // only; temporary chat unreads are isolated to the bottom `Temporary chats` collapsible badge.
+  const conversationsUnreadCount = botBadgeTotals.totalUnread;
   const conversationsHasWarnBadge = useMemo(
     () => botsList.some((b) => (b.item.pending_requests ?? 0) > 0),
     [botsList],
   );
-  const otherUnreadForBotBack = botBadgeTotals.otherUnread + chatBadgeTotals.totalUnread;
-  const otherUnreadForChatBack = botBadgeTotals.totalUnread + chatBadgeTotals.otherUnread;
+  const otherUnreadForBotBack = botBadgeTotals.otherUnread;
+  const otherUnreadForChatBack = botBadgeTotals.totalUnread;
 
   const pluginBadgeSummary = useMemo(
     () => computePluginBadgeSummary(installedPlugins, pluginBadges),

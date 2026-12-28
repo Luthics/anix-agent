@@ -16730,27 +16730,6 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   flex-shrink: 0;
 }
 
-.anix-bot-working-inspect {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  color: var(--anix-alias-label-tertiary);
-  border: 0.5px solid var(--anix-alias-border-l2);
-  background: transparent;
-  cursor: pointer;
-  transition: color 110ms ease, border-color 110ms ease, background-color 110ms ease;
-}
-
-.anix-bot-working-inspect:hover {
-  color: var(--anix-alias-label-primary);
-  border-color: var(--anix-alias-border-l3);
-  background: var(--anix-alias-interactive-bg-hover);
-}
-
 .anix-bot-fallback-composer {
   padding: 10px 16px 16px;
   display: flex;
@@ -17829,8 +17808,22 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   flex-shrink: 0;
 }
 
-.anix-im-temp-indicator.is-unread {
-  background: var(--anix-alias-state-business-primary);
+.anix-im-temp-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 16%, transparent);
+  color: var(--anix-alias-state-business-primary);
+  border: 0.5px solid color-mix(in srgb, var(--anix-alias-state-business-primary) 30%, transparent);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 
 .anix-im-temp-indicator.is-busy {

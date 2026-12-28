@@ -2079,14 +2079,6 @@ export function Timeline({
                 <span>
                   {botWorking.workingInBackground ? t('bots.working_bg') : t('bots.working_direct')}
                 </span>
-                <button
-                  type="button"
-                  className="anix-bot-working-inspect"
-                  onClick={() => botView.onInspectSession()}
-                >
-                  <span>{t('bots.view_progress_link')}</span>
-                  <ExternalLink size={11} />
-                </button>
               </div>
             ) : null
           ) : (
