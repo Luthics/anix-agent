@@ -282,6 +282,13 @@ export function App() {
     hostNodeId: string | null;
     sessionId: string | null;
   } | null>(null);
+  const [botTimelineView, setBotTimelineView] = useState<'bot_pure' | 'full'>('bot_pure');
+  const [botChildThread, setBotChildThread] = useState<{
+    hostNodeId: string | null;
+    nodeId: string;
+    sessionId: string;
+    title: string;
+  } | null>(null);
   const [promoteBotOpen, setPromoteBotOpen] = useState(false);
   const [botRefreshTick, setBotRefreshTick] = useState(0);
   const [pluginAttention, setPluginAttention] = useState<PluginDynamicAttention | null>(null);
@@ -365,6 +372,7 @@ export function App() {
   const needsClusterPolling =
     !authRequired &&
     (activeView === 'hive' ||
+      activeView === 'bots' ||
       commandPaletteOpen ||
       sidebarNodeScope === '__all__' ||
       sidebarViewMode === 'priority' ||
@@ -933,7 +941,19 @@ export function App() {
       ? pluginAttention
       : null;
 
-  const attentionEffectiveView = activeLightNodeId !== null ? 'iot' : activeView;
+  const effectiveBotTargetNodeId = botChildThread
+    ? botChildThread.hostNodeId
+    : effectiveBotNodeId;
+  const effectiveBotTargetSessionId = botChildThread
+    ? botChildThread.sessionId
+    : activeBotTargetSessionId;
+
+  const attentionEffectiveView =
+    activeLightNodeId !== null
+      ? 'iot'
+      : activeView === 'bots' && botChildThread !== null
+        ? 'chat'
+        : activeView;
 
   const attentionNodeId = useMemo(() => {
     if (attentionEffectiveView === 'chat') return activeNodeId;
@@ -1597,10 +1617,16 @@ export function App() {
   }, [activeView]);
 
   const handleBindBotSession = useCallback(
-    (botId: string | null, hostNodeId: string | null, sessionId: string | null) => {
+    (
+      botId: string | null,
+      hostNodeId: string | null,
+      sessionId: string | null,
+      viewOverride?: 'bot_pure' | 'full',
+    ) => {
       const normalizedHost =
         hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
-      const bindKey = `${botId ?? ''}:${normalizedHost ?? ''}:${sessionId ?? ''}`;
+      const targetView: 'bot_pure' | 'full' = viewOverride ?? 'bot_pure';
+      const bindKey = `${botId ?? ''}:${normalizedHost ?? ''}:${sessionId ?? ''}:${targetView}`;
       setActiveBotBinding((prev) => {
         if (!botId) return prev === null ? null : null;
         if (
@@ -1627,9 +1653,9 @@ export function App() {
       }
       lastBotBindKeyRef.current = bindKey;
       if (normalizedHost === normalizedActiveNode) {
-        selectSession(sessionId, { view: 'bot_pure' });
+        selectSession(sessionId, { view: targetView });
       } else {
-        primeTargetSession(normalizedHost, sessionId, 'bot_pure');
+        primeTargetSession(normalizedHost, sessionId, targetView);
         handleSwitchNode(normalizedHost, true);
       }
     },
@@ -1648,13 +1674,15 @@ export function App() {
         hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
       setBotNodeId(resolvedNode);
       setSelectedBotId(botId);
+      setBotTimelineView('bot_pure');
+      setBotChildThread(null);
       setMobileTab('bots');
       setMobileSurface('detail');
       handleChangeView('bots');
       const matched = botsList.find((e) => botEntryMatches(e, botId, resolvedNode));
       // Bind synchronously in the click event so cached snapshots hydrate in the exact same
       // React render frame (`liveChatBound === true` on frame 1 -> zero welcome flash!).
-      handleBindBotSession(botId, resolvedNode, matched?.item.bot.session_id ?? null);
+      handleBindBotSession(botId, resolvedNode, matched?.item.bot.session_id ?? null, 'bot_pure');
       recordRecent({
         kind: 'bot',
         botId,
@@ -1671,11 +1699,13 @@ export function App() {
       const resolved = nid && nid !== localGatewayId ? nid : null;
       setBotNodeId(resolved);
       setSelectedBotId(bid);
+      setBotTimelineView('bot_pure');
+      setBotChildThread(null);
       if (bid) {
         const matched = botsList.find((e) => botEntryMatches(e, bid, resolved));
-        handleBindBotSession(bid, resolved, matched?.item.bot.session_id ?? null);
+        handleBindBotSession(bid, resolved, matched?.item.bot.session_id ?? null, 'bot_pure');
       } else {
-        handleBindBotSession(null, null, null);
+        handleBindBotSession(null, null, null, 'bot_pure');
       }
       if (isMobile) {
         setMobileTab('bots');
@@ -1687,6 +1717,48 @@ export function App() {
     },
     [botsList, handleBindBotSession, isMobile, localGatewayId],
   );
+
+  const handleChangeBotTimelineView = useCallback(
+    (nextView: 'bot_pure' | 'full') => {
+      setBotTimelineView(nextView);
+      setBotChildThread(null);
+      if (selectedBotId && activeBotTargetSessionId) {
+        handleBindBotSession(selectedBotId, effectiveBotNodeId, activeBotTargetSessionId, nextView);
+      }
+    },
+    [selectedBotId, effectiveBotNodeId, activeBotTargetSessionId, handleBindBotSession],
+  );
+
+  const handleOpenBotChildThread = useCallback(
+    (child: { hostNodeId: string | null; nodeId: string; sessionId: string; title: string }) => {
+      const normalizedHost =
+        child.hostNodeId && child.hostNodeId !== localGatewayId ? child.hostNodeId : null;
+      setBotChildThread({
+        hostNodeId: normalizedHost,
+        nodeId: child.nodeId,
+        sessionId: child.sessionId,
+        title: child.title,
+      });
+      lastBotBindKeyRef.current = `child:${normalizedHost ?? ''}:${child.sessionId}:full`;
+      const normalizedActiveNode =
+        activeNodeId && activeNodeId !== localGatewayId ? activeNodeId : null;
+      if (normalizedHost === normalizedActiveNode) {
+        selectSession(child.sessionId, { view: 'full' });
+      } else {
+        primeTargetSession(normalizedHost, child.sessionId, 'full');
+        handleSwitchNode(normalizedHost, true);
+      }
+    },
+    [localGatewayId, activeNodeId, selectSession, primeTargetSession, handleSwitchNode],
+  );
+
+  const handleCloseBotChildThread = useCallback(() => {
+    setBotChildThread(null);
+    setBotTimelineView('bot_pure');
+    if (selectedBotId && activeBotTargetSessionId) {
+      handleBindBotSession(selectedBotId, effectiveBotNodeId, activeBotTargetSessionId, 'bot_pure');
+    }
+  }, [selectedBotId, effectiveBotNodeId, activeBotTargetSessionId, handleBindBotSession]);
 
   const handleTogglePinBot = useCallback(
     (botId: string, hostNodeId?: string | null) => {
@@ -2743,8 +2815,12 @@ export function App() {
         visualUi={displayPrefs.visualUi}
         onToggleVisualUi={() => updateDisplayPrefs({ visualUi: !displayPrefs.visualUi })}
         sendKeyMode={displayPrefs.sendKeyMode}
-        defaultBusyDelivery={activeView === 'bots' ? displayPrefs.botBusyDelivery : 'queue'}
-        hideBusyDeliverySwitch={activeView === 'bots' && displayPrefs.botBusyDelivery === 'steer'}
+        defaultBusyDelivery={
+          activeView === 'bots' && !botChildThread ? displayPrefs.botBusyDelivery : 'queue'
+        }
+        hideBusyDeliverySwitch={
+          activeView === 'bots' && !botChildThread && displayPrefs.botBusyDelivery === 'steer'
+        }
         externalInsert={composerExternalInsert}
         onConsumeExternalInsert={() => setComposerExternalInsert(null)}
         sending={sendingPrompt}
@@ -2836,8 +2912,8 @@ export function App() {
   const activeBotSessionBound = isBotSessionBound({
     activeView,
     selectedBotId,
-    targetSessionId: activeBotTargetSessionId,
-    targetHostNodeId: effectiveBotNodeId,
+    targetSessionId: effectiveBotTargetSessionId,
+    targetHostNodeId: effectiveBotTargetNodeId,
     activeNodeId,
     localGatewayId,
     snapshotSessionId: snapshot?.session_id,
@@ -2862,6 +2938,12 @@ export function App() {
             botsLoading={botsLoading}
             customOrder={botOrder}
             onReorderBots={handleReorderBots}
+            clusterSessions={allClusterSessions}
+            botTimelineView={botTimelineView}
+            onChangeBotTimelineView={handleChangeBotTimelineView}
+            activeChildThread={botChildThread}
+            onOpenChildThread={handleOpenBotChildThread}
+            onCloseChildThread={handleCloseBotChildThread}
             onRefreshBots={(target) => refreshBotsList(target)}
             onMarkBotRead={handleMarkBotRead}
             pinnedNavIds={pinnedRailIdSet}
@@ -3346,6 +3428,12 @@ export function App() {
             botsLoading={botsLoading}
             customOrder={botOrder}
             onReorderBots={handleReorderBots}
+            clusterSessions={allClusterSessions}
+            botTimelineView={botTimelineView}
+            onChangeBotTimelineView={handleChangeBotTimelineView}
+            activeChildThread={botChildThread}
+            onOpenChildThread={handleOpenBotChildThread}
+            onCloseChildThread={handleCloseBotChildThread}
             onRefreshBots={(target) => refreshBotsList(target)}
             onMarkBotRead={handleMarkBotRead}
             pinnedNavIds={pinnedRailIdSet}
@@ -3384,14 +3472,17 @@ export function App() {
             }
             liveComposerSlot={composerElement('docked', {
               snapshot: activeBotSessionBound ? snapshot : null,
-              activeNodeId: effectiveBotNodeId,
-              fallbackCwd: activeAttentionBotEntry?.item.bot.binding.cwd ?? null,
-              fallbackModel:
-                activeAttentionBotEntry?.item.bot.binding.model ||
-                activeAttentionBotEntry?.item.bot.binding.acp_profile ||
-                null,
-              targetSessionId: activeBotTargetSessionId,
-              binding: Boolean(activeBotTargetSessionId) && !activeBotSessionBound,
+              activeNodeId: effectiveBotTargetNodeId,
+              fallbackCwd: botChildThread
+                ? null
+                : (activeAttentionBotEntry?.item.bot.binding.cwd ?? null),
+              fallbackModel: botChildThread
+                ? null
+                : (activeAttentionBotEntry?.item.bot.binding.model ||
+                    activeAttentionBotEntry?.item.bot.binding.acp_profile ||
+                    null),
+              targetSessionId: effectiveBotTargetSessionId,
+              binding: Boolean(effectiveBotTargetSessionId) && !activeBotSessionBound,
             })}
             onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
             onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}

@@ -21,6 +21,7 @@ import {
   ExternalLink,
   FileText,
   Folder,
+  GitBranch,
   GripVertical,
   HelpCircle,
   KeyRound,
@@ -67,6 +68,7 @@ import {
   filterClusterBots,
   type ClusterBotEntry,
 } from '../hooks/useClusterBots';
+import type { ClusterSessionEntry } from '../hooks/useClusterSessions';
 import { isBotPureTimelineItem } from '../lib/botChatProjection';
 import {
   botOrdersEqual,
@@ -74,6 +76,10 @@ import {
   canonicalBotOrderKey,
   reorderBotKeysWithinSubset,
 } from '../lib/botOrder';
+import {
+  canonicalSessionKey,
+  findBotChildThreads,
+} from '../lib/conversationClassify';
 import {
   evictCachedBotDetail,
   getCachedBotDetail,
@@ -86,7 +92,7 @@ import {
   shouldShowMobileFullBotRoster,
 } from '../lib/botViewState';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { fmtBytes, fmtRelativeTime } from '../lib/format';
+import { cleanSessionTitle, fmtBytes, fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { formatMobileBackBadge } from '../lib/mobileNav';
 import { botNavId } from '../lib/sidebarNav';
@@ -102,6 +108,13 @@ import type {
 } from '../types';
 import { AsyncQuestionsBanner } from './AsyncQuestionsBanner';
 import { Timeline } from './Timeline';
+
+export interface ActiveBotChildThread {
+  hostNodeId: string | null;
+  nodeId: string;
+  sessionId: string;
+  title: string;
+}
 
 interface BotsViewProps {
   isMobile: boolean;
@@ -125,6 +138,15 @@ interface BotsViewProps {
   customOrder?: readonly string[];
   /** Persist manual drag-to-reorder changes to PeerStore + localStorage. */
   onReorderBots?: (nextOrder: string[]) => void;
+  /** Cluster-wide sessions for in-place `delegate` child-thread discovery. */
+  clusterSessions?: readonly ClusterSessionEntry[];
+  /** Active Bot in-place view mode: clean pure IM (`bot_pure`) vs full transparent process (`full`). */
+  botTimelineView?: 'bot_pure' | 'full';
+  onChangeBotTimelineView?: (view: 'bot_pure' | 'full') => void;
+  /** Optional in-place delegated child thread currently opened inside this Bot's chat pane. */
+  activeChildThread?: ActiveBotChildThread | null;
+  onOpenChildThread?: (child: ActiveBotChildThread) => void;
+  onCloseChildThread?: () => void;
   onRefreshBots: (targetHostNodeId?: string | null | 'all') => Promise<void>;
   /** Mark a bot's proactive messages as read (persisted on its host node). */
   onMarkBotRead: (
@@ -140,6 +162,7 @@ interface BotsViewProps {
     botId: string | null,
     hostNodeId: string | null,
     sessionId: string | null,
+    view?: 'bot_pure' | 'full',
   ) => void;
   /** Escape hatch: jump straight to the underlying debug Session (thoughts, tools, raw wakeups). */
   onOpenUnderlyingSession: (hostNodeId: string | null, sessionId: string) => void;
@@ -217,6 +240,12 @@ export function BotsView({
   botsLoading = false,
   customOrder = [],
   onReorderBots,
+  clusterSessions = [],
+  botTimelineView = 'bot_pure',
+  onChangeBotTimelineView,
+  activeChildThread = null,
+  onOpenChildThread,
+  onCloseChildThread,
   onRefreshBots,
   onMarkBotRead,
   pinnedNavIds,
@@ -300,9 +329,33 @@ export function BotsView({
     };
   }, [rosterDragging]);
 
-  // Optional inline Goals panel below header
+  // Optional inline Goals panel & delegated sub-threads popover
   const [goalsOpen, setGoalsOpen] = useState(false);
+  const [subthreadsOpen, setSubthreadsOpen] = useState(false);
+  const subthreadsWrapRef = useRef<HTMLDivElement | null>(null);
   const [newGoalTitle, setNewGoalTitle] = useState('');
+
+  useEffect(() => {
+    setSubthreadsOpen(false);
+  }, [selectedBotId, selectedNodeId]);
+
+  useEffect(() => {
+    if (!subthreadsOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (subthreadsWrapRef.current && !subthreadsWrapRef.current.contains(e.target as Node)) {
+        setSubthreadsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSubthreadsOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [subthreadsOpen]);
   const [newGoalDesired, setNewGoalDesired] = useState('');
   const [showGoalDesired, setShowGoalDesired] = useState(false);
   const [showClosedGoals, setShowClosedGoals] = useState(false);
@@ -477,14 +530,25 @@ export function BotsView({
   const resolvedBotSessionId = detail
     ? (detail.bot.session_id ?? null)
     : (selectedEntry?.item.bot.session_id ?? null);
+  const effectiveTargetSessionId = activeChildThread
+    ? activeChildThread.sessionId
+    : resolvedBotSessionId;
   const composerMode = resolveBotComposerMode({
-    botSessionId: resolvedBotSessionId,
+    botSessionId: effectiveTargetSessionId,
     liveChatBound,
   });
 
   useEffect(() => {
-    onBindBotSession(selectedBotId, effectiveNodeId, resolvedBotSessionId);
-  }, [selectedBotId, effectiveNodeId, resolvedBotSessionId, onBindBotSession]);
+    if (activeChildThread) return;
+    onBindBotSession(selectedBotId, effectiveNodeId, resolvedBotSessionId, botTimelineView);
+  }, [
+    activeChildThread,
+    selectedBotId,
+    effectiveNodeId,
+    resolvedBotSessionId,
+    botTimelineView,
+    onBindBotSession,
+  ]);
 
   const botRequests = useMemo(() => detail?.requests ?? [], [detail?.requests]);
   const pendingBotRequests = useMemo(
@@ -595,15 +659,49 @@ export function BotsView({
     }
   };
 
-  const hasSessionId = Boolean(resolvedBotSessionId && resolvedBotSessionId.trim().length > 0);
-  const hasPureChatMessages = useMemo(() => {
+  const activeBotNodeDisplayId =
+    selectedEntry?.nodeId ?? effectiveNodeId ?? localGatewayId ?? null;
+
+  const botChildThreads = useMemo(() => {
+    const bid = detail?.bot.id ?? selectedEntry?.item.bot.id ?? selectedBotId;
+    if (!bid || clusterSessions.length === 0) return [];
+    const knownIds = new Set<string>();
+    if (resolvedBotSessionId) {
+      knownIds.add(resolvedBotSessionId);
+      if (activeBotNodeDisplayId) {
+        knownIds.add(canonicalSessionKey(activeBotNodeDisplayId, resolvedBotSessionId));
+      }
+    }
+    return findBotChildThreads(clusterSessions, knownIds, bid, activeBotNodeDisplayId);
+  }, [
+    detail?.bot.id,
+    selectedEntry?.item.bot.id,
+    selectedBotId,
+    clusterSessions,
+    resolvedBotSessionId,
+    activeBotNodeDisplayId,
+  ]);
+
+  const runningChildThreadsCount = useMemo(
+    () => botChildThreads.filter((c) => c.session.is_busy).length,
+    [botChildThreads],
+  );
+
+  const isTransparentProcessView = Boolean(activeChildThread || botTimelineView === 'full');
+  const hasSessionId = Boolean(
+    effectiveTargetSessionId && effectiveTargetSessionId.trim().length > 0,
+  );
+  const hasVisibleMessages = useMemo(() => {
     if (!liveChatBound || !activeSnapshot) return false;
+    if (isTransparentProcessView) {
+      return activeSnapshot.timeline.items.length > 0;
+    }
     return activeSnapshot.timeline.items.some(isBotPureTimelineItem);
-  }, [liveChatBound, activeSnapshot]);
+  }, [liveChatBound, activeSnapshot, isTransparentProcessView]);
   const chatStage = resolveBotChatStage({
     hasSessionId,
     liveChatBound,
-    hasMessages: hasPureChatMessages,
+    hasMessages: hasVisibleMessages,
     isBusy: activeBusy,
   });
 
@@ -1659,6 +1757,122 @@ export function BotsView({
               </div>
 
               <div className="anix-bots-chat-hdr-actions">
+                {resolvedBotSessionId && !activeChildThread && onChangeBotTimelineView && (
+                  <div
+                    className="anix-bots-mode-seg"
+                    role="tablist"
+                    aria-label={t('bots.mode_switch_aria')}
+                    data-testid="bot-view-mode-switch"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={botTimelineView === 'bot_pure'}
+                      data-testid="bot-view-mode-chat"
+                      className={`anix-bots-mode-seg-btn${botTimelineView === 'bot_pure' ? ' active' : ''}`}
+                      onClick={() => onChangeBotTimelineView('bot_pure')}
+                    >
+                      {t('bots.mode_chat')}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={botTimelineView === 'full'}
+                      data-testid="bot-view-mode-process"
+                      className={`anix-bots-mode-seg-btn${botTimelineView === 'full' ? ' active' : ''}${activeBotBusy && botTimelineView !== 'full' ? ' has-busy' : ''}`}
+                      onClick={() => onChangeBotTimelineView('full')}
+                    >
+                      {t('bots.mode_process')}
+                    </button>
+                  </div>
+                )}
+                {botChildThreads.length > 0 && onOpenChildThread && (
+                  <div className="anix-bots-subthreads-wrap" ref={subthreadsWrapRef}>
+                    <button
+                      type="button"
+                      data-testid="bot-subthreads-btn"
+                      aria-expanded={subthreadsOpen}
+                      className={`anix-btn subtle sm anix-bots-hdr-btn anix-bots-subthreads-pill${runningChildThreadsCount > 0 ? ' is-running' : ''}${subthreadsOpen || activeChildThread ? ' is-active' : ''}`}
+                      title={t('bots.subthreads_title')}
+                      onClick={() => setSubthreadsOpen((v) => !v)}
+                    >
+                      {runningChildThreadsCount > 0 ? (
+                        <span className="anix-bots-subthreads-pulse" aria-hidden="true" />
+                      ) : (
+                        <GitBranch size={12.5} />
+                      )}
+                      <span>
+                        {runningChildThreadsCount > 0
+                          ? t('bots.subthreads_running', { count: runningChildThreadsCount })
+                          : t('bots.subthreads_count', { count: botChildThreads.length })}
+                      </span>
+                    </button>
+                    {subthreadsOpen && (
+                      <div
+                        className="anix-bots-subthreads-popover"
+                        data-testid="bot-subthreads-popover"
+                        role="menu"
+                      >
+                        <div className="anix-bots-subthreads-pop-hdr">
+                          <span>{t('bots.subthreads_title')}</span>
+                          <span className="anix-bots-tab-count">{botChildThreads.length}</span>
+                        </div>
+                        <div className="anix-bots-subthreads-list">
+                          {botChildThreads.map((child) => {
+                            const isCurrent =
+                              activeChildThread?.sessionId === child.session.id &&
+                              activeChildThread?.nodeId === child.nodeId;
+                            const title = cleanSessionTitle(
+                              child.session.title || child.session.id,
+                              child.session.id,
+                            );
+                            return (
+                              <button
+                                key={canonicalSessionKey(child.nodeId, child.session.id)}
+                                type="button"
+                                role="menuitem"
+                                data-testid={`bot-subthread-item-${child.session.id}`}
+                                className={`anix-bots-subthread-row${isCurrent ? ' active' : ''}`}
+                                onClick={() => {
+                                  setSubthreadsOpen(false);
+                                  onOpenChildThread({
+                                    hostNodeId: child.hostNodeId,
+                                    nodeId: child.nodeId,
+                                    sessionId: child.session.id,
+                                    title,
+                                  });
+                                }}
+                              >
+                                <span
+                                  className={`anix-bots-subthread-dot${child.session.is_busy ? ' busy' : ''}`}
+                                  aria-hidden="true"
+                                />
+                                <span className="anix-bots-subthread-copy">
+                                  <span className="anix-bots-subthread-title">{title}</span>
+                                  <span className="anix-bots-subthread-meta">
+                                    <span>{child.nodeId}</span>
+                                    <span>·</span>
+                                    <span>
+                                      {t('bots.subthreads_turns', {
+                                        count: child.session.turn_count ?? 0,
+                                      })}
+                                    </span>
+                                    {child.session.updated_at && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{fmtRelativeTime(child.session.updated_at)}</span>
+                                      </>
+                                    )}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <button
                   type="button"
                   data-testid="bot-goals-btn"
@@ -1673,21 +1887,6 @@ export function BotsView({
                     <span className="anix-bots-tab-count">{activeOpenGoalCount}</span>
                   )}
                 </button>
-                {resolvedBotSessionId && (
-                  <button
-                    type="button"
-                    data-testid="bot-underlying-btn"
-                    className={`anix-btn subtle sm anix-bots-hdr-btn anix-bots-inspect-btn${activeBotBusy ? ' is-busy' : ''}`}
-                    title={t('bots.underlying_session_tip')}
-                    onClick={() =>
-                      onOpenUnderlyingSession(effectiveNodeId, resolvedBotSessionId)
-                    }
-                  >
-                    <Terminal size={12.5} />
-                    <span className="anix-bots-hdr-btn-lbl">{t('bots.underlying_session_btn')}</span>
-                    <ExternalLink size={11} className="anix-bots-hdr-ext" style={{ opacity: 0.65 }} />
-                  </button>
-                )}
                 {activeBotId && (
                   <button
                     type="button"
@@ -1712,6 +1911,37 @@ export function BotsView({
                 </button>
               </div>
             </header>
+
+            {activeChildThread && onCloseChildThread && (
+              <div
+                className="anix-bots-subthread-bar"
+                data-testid="bot-subthread-breadcrumb"
+                role="navigation"
+              >
+                <button
+                  type="button"
+                  data-testid="bot-subthread-back"
+                  className="anix-bots-subthread-back"
+                  onClick={onCloseChildThread}
+                >
+                  <ArrowLeft size={13.5} />
+                  <span>{t('bots.subthread_back', { name: activeBotName })}</span>
+                </button>
+                <span className="anix-bots-subthread-sep" aria-hidden="true">
+                  /
+                </span>
+                <span className="anix-bots-subthread-crumb-title">
+                  {activeChildThread.title}
+                </span>
+                <span className="anix-bots-node-pill">
+                  <Server size={9.5} />
+                  <span>{activeChildThread.nodeId}</span>
+                </span>
+                <span className={`anix-bots-subthread-status${activeBusy ? ' busy' : ''}`}>
+                  {activeBusy ? t('common.running') : t('common.idle')}
+                </span>
+              </div>
+            )}
 
             {/* Lightweight Collapsible Goals Strip (tucked cleanly behind header pill) */}
             {detail && goalsOpen && (
@@ -1875,16 +2105,32 @@ export function BotsView({
                 <>
                   <Timeline
                     snapshot={liveChatBound ? activeSnapshot : null}
-                    activeNodeId={effectiveNodeId}
-                    botView={{
-                      botId: activeBotId || '',
-                      botName: activeBotName,
-                      goals: botGoals,
-                      onInspectSession: (sid) => {
-                        const target = sid || resolvedBotSessionId;
-                        if (target) onOpenUnderlyingSession(effectiveNodeId, target);
-                      },
-                    }}
+                    activeNodeId={activeChildThread ? activeChildThread.hostNodeId : effectiveNodeId}
+                    botView={
+                      isTransparentProcessView
+                        ? undefined
+                        : {
+                            botId: activeBotId || '',
+                            botName: activeBotName,
+                            goals: botGoals,
+                            onInspectSession: (sid) => {
+                              const target = sid || resolvedBotSessionId;
+                              if (!target) return;
+                              if (target === resolvedBotSessionId && onChangeBotTimelineView) {
+                                onChangeBotTimelineView('full');
+                              } else if (onOpenChildThread) {
+                                onOpenChildThread({
+                                  hostNodeId: effectiveNodeId,
+                                  nodeId: activeBotNodeDisplayId || 'local',
+                                  sessionId: target,
+                                  title: target,
+                                });
+                              } else {
+                                onOpenUnderlyingSession(effectiveNodeId, target);
+                              }
+                            },
+                          }
+                    }
                     loadingEarlier={loadingEarlier}
                     onLoadEarlier={onLoadEarlier}
                     onQuoteText={onQuoteText}

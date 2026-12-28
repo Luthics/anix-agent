@@ -15733,6 +15733,235 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   flex-shrink: 0;
 }
 
+.anix-bots-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--anix-alias-bg-layer-1);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  gap: 1px;
+}
+
+.anix-bots-mode-seg-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--anix-alias-label-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background-color 110ms ease, color 110ms ease, box-shadow 110ms ease;
+}
+
+.anix-bots-mode-seg-btn:hover {
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-bots-mode-seg-btn.active {
+  background: var(--anix-alias-bg-base);
+  color: var(--anix-alias-label-primary);
+  font-weight: 560;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.anix-bots-mode-seg-btn.has-busy::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--anix-alias-state-business-primary);
+}
+
+.anix-bots-subthreads-wrap {
+  position: relative;
+}
+
+.anix-bots-subthreads-pill {
+  gap: 5px !important;
+  font-size: 12px !important;
+  white-space: nowrap;
+}
+
+.anix-bots-subthreads-pill.is-running {
+  color: var(--anix-alias-state-business-primary) !important;
+  border-color: color-mix(in srgb, var(--anix-alias-state-business-primary) 30%, transparent) !important;
+}
+
+.anix-bots-subthreads-pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--anix-alias-state-business-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--anix-alias-state-business-primary) 24%, transparent);
+}
+
+.anix-bots-subthreads-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(320px, calc(100vw - 24px));
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  background: var(--anix-alias-bg-layer-1);
+  border: 0.5px solid var(--anix-alias-border-l3);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  z-index: 80;
+  overflow: hidden;
+}
+
+.anix-bots-subthreads-pop-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--anix-alias-label-secondary);
+  border-bottom: 0.5px solid var(--anix-alias-border-l1);
+}
+
+.anix-bots-subthreads-list {
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.anix-bots-subthread-row {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.anix-bots-subthread-row:hover,
+.anix-bots-subthread-row.active {
+  background: var(--anix-alias-interactive-bg-hover);
+}
+
+.anix-bots-subthread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  margin-top: 5px;
+  flex-shrink: 0;
+  background: var(--anix-alias-label-caption);
+  opacity: 0.55;
+}
+
+.anix-bots-subthread-dot.busy {
+  background: var(--anix-alias-state-business-primary);
+  opacity: 1;
+}
+
+.anix-bots-subthread-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.anix-bots-subthread-title {
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--anix-alias-label-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.anix-bots-subthread-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--anix-alias-label-tertiary);
+}
+
+.anix-bots-subthread-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 14px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-layer-0);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.anix-bots-subthread-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 0.5px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-base);
+  color: var(--anix-alias-label-primary);
+  font-size: 12px;
+  font-weight: 540;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 110ms ease;
+}
+
+.anix-bots-subthread-back:hover {
+  background: var(--anix-alias-interactive-bg-hover);
+}
+
+.anix-bots-subthread-sep {
+  color: var(--anix-alias-label-caption);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.anix-bots-subthread-crumb-title {
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--anix-alias-label-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.anix-bots-subthread-status {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  background: var(--anix-alias-bg-layer-1);
+  color: var(--anix-alias-label-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.anix-bots-subthread-status.busy {
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 14%, transparent);
+  color: var(--anix-alias-state-business-primary);
+}
+
 .anix-btn.subtle.is-active {
   background: var(--anix-alias-interactive-bg-hover);
   color: var(--anix-alias-label-primary);
