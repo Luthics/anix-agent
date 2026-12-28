@@ -1,7 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  JUST_SENT_DRAFT_GUARD_MS,
   clearLegacyDraftsForTest,
+  clearSessionDraftInCache,
+  createClientMessageId,
   formatDraftPreview,
+  isJustSentDraftBounce,
   makeDraftKey,
   normalizeDraftText,
   readLegacyDraft,
@@ -123,5 +127,92 @@ describe('draftSync pure helpers', () => {
     writeLegacyDraft(k1, '   ');
     expect(readLegacyDraft(k1)).toBe('');
     expect(readLegacyDraft(k2)).toBe('remote draft');
+  });
+
+  test('suppresses late onBlur DraftUpdated bounce matching just-sent text within 4s guard window', () => {
+    const key = makeDraftKey('debian-dev', 's-bot-1')!;
+    const t0 = 1_700_000_000_000;
+    const justSent = { key, normalizedText: 'run benchmarks ', at: t0 };
+
+    expect(
+      isJustSentDraftBounce({
+        draftKey: key,
+        incomingText: 'run benchmarks',
+        justSent,
+        nowMs: t0 + 300,
+      }),
+    ).toBe(true);
+
+    expect(
+      reconcileRemoteDraft({
+        sessionChanged: false,
+        localText: '',
+        localDirty: false,
+        lastAppliedRev: 2,
+        incomingText: 'run benchmarks ',
+        incomingRev: 3,
+        draftKey: key,
+        justSent,
+        nowMs: t0 + 300,
+      }),
+    ).toEqual({
+      applyText: false,
+      nextText: '',
+      nextDirty: false,
+      nextRev: 3,
+    });
+
+    // Different draft text from another device IS applied immediately.
+    expect(
+      reconcileRemoteDraft({
+        sessionChanged: false,
+        localText: '',
+        localDirty: false,
+        lastAppliedRev: 3,
+        incomingText: 'brand new note',
+        incomingRev: 4,
+        draftKey: key,
+        justSent,
+        nowMs: t0 + 500,
+      }),
+    ).toEqual({
+      applyText: true,
+      nextText: 'brand new note',
+      nextDirty: false,
+      nextRev: 4,
+    });
+
+    // After 4s guard window expires, even identical text is allowed again.
+    expect(
+      isJustSentDraftBounce({
+        draftKey: key,
+        incomingText: 'run benchmarks',
+        justSent,
+        nowMs: t0 + JUST_SENT_DRAFT_GUARD_MS + 1,
+      }),
+    ).toBe(false);
+  });
+
+  test('createClientMessageId generates unique cm_ keys and clearSessionDraftInCache clears all views', () => {
+    const a = createClientMessageId();
+    const b = createClientMessageId();
+    expect(a.startsWith('cm_')).toBe(true);
+    expect(b.startsWith('cm_')).toBe(true);
+    expect(a).not.toBe(b);
+
+    const cache = new Map<string, { snapshot: { draft_text: string }; lastSeq: number }>();
+    cache.set('debian-dev:s-1', { snapshot: { draft_text: 'stale' }, lastSeq: 1 });
+    cache.set('debian-dev:s-1:full', { snapshot: { draft_text: 'stale' }, lastSeq: 2 });
+    cache.set('debian-dev:s-1:bot_pure', { snapshot: { draft_text: 'stale' }, lastSeq: 3 });
+    cache.set('debian-dev:s-2:bot_pure', { snapshot: { draft_text: 'keep other' }, lastSeq: 4 });
+    cache.set('__local__:s-1:full', { snapshot: { draft_text: 'keep local' }, lastSeq: 5 });
+
+    const cleared = clearSessionDraftInCache(cache, 'debian-dev', 's-1');
+    expect(cleared).toBe(3);
+    expect(cache.get('debian-dev:s-1')?.snapshot.draft_text).toBe('');
+    expect(cache.get('debian-dev:s-1:full')?.snapshot.draft_text).toBe('');
+    expect(cache.get('debian-dev:s-1:bot_pure')?.snapshot.draft_text).toBe('');
+    expect(cache.get('debian-dev:s-2:bot_pure')?.snapshot.draft_text).toBe('keep other');
+    expect(cache.get('__local__:s-1:full')?.snapshot.draft_text).toBe('keep local');
   });
 });

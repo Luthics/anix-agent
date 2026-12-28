@@ -2007,6 +2007,7 @@ export function App() {
       text: string,
       mediaIds: string[] = [],
       delivery: 'queue' | 'steer' = 'queue',
+      clientMessageId?: string,
     ): Promise<boolean> => {
       if (!snapshot) return false;
       manuallyUnreadKeysRef.current.delete(`${activeNodeId ?? '__local__'}:${snapshot.session_id}`);
@@ -2017,6 +2018,7 @@ export function App() {
         mediaIds,
         delivery,
         displayPrefs.visualUi,
+        clientMessageId,
       );
     },
     [activeNodeId, displayPrefs.visualUi, sendPrompt, snapshot],

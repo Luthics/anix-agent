@@ -49,11 +49,13 @@ import {
 import { botEntryKey, type ClusterBotEntry } from '../hooks/useClusterBots';
 import { isLightNode } from '../lib/lightNode';
 import {
+  createClientMessageId,
   makeDraftKey,
   normalizeDraftText,
   readLegacyDraft,
   reconcileRemoteDraft,
   writeLegacyDraft,
+  type JustSentDraftGuard,
 } from '../lib/draftSync';
 import { useI18n } from '../lib/i18n';
 import { resolveComposerDelivery } from '../lib/composerDelivery';
@@ -108,6 +110,7 @@ interface ComposerProps {
     text: string,
     mediaIds: string[],
     delivery?: PromptDelivery,
+    clientMessageId?: string,
   ) => Promise<boolean> | boolean;
   onSteerQueued?: (messageId?: string) => Promise<boolean> | boolean;
   onCancelQueued?: (messageId: string) => Promise<boolean> | boolean;
@@ -295,6 +298,8 @@ export function Composer({
   });
   const lastAppliedDraftRevRef = useRef(isBindingDraft ? -1 : serverDraftRev);
   const draftDebounceRef = useRef<number | null>(null);
+  const sendingLocalRef = useRef(false);
+  const justSentRef = useRef<JustSentDraftGuard | null>(null);
   const onSyncDraftRef = useRef(onSyncDraft);
   onSyncDraftRef.current = onSyncDraft;
 
@@ -430,7 +435,12 @@ export function Composer({
       lastAppliedRev: lastAppliedDraftRevRef.current,
       incomingText: serverDraftText,
       incomingRev: serverDraftRev,
+      draftKey,
+      justSent: justSentRef.current,
     });
+    if (sessionChanged) {
+      justSentRef.current = null;
+    }
     lastAppliedDraftRevRef.current = decision.nextRev;
     draftDirtyRef.current = decision.nextDirty;
     if (decision.applyText) {
@@ -903,7 +913,7 @@ export function Composer({
   };
 
   const handleSend = async (delivery?: PromptDelivery) => {
-    if (!snapshot || sending || uploading) return;
+    if (!snapshot || sending || sendingLocalRef.current || uploading) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
 
@@ -918,9 +928,12 @@ export function Composer({
       }
     }
 
+    sendingLocalRef.current = true;
+    const clientMessageId = createClientMessageId();
     const sentKey = lastDraftKeyRef.current;
     const sentMeta = { ...lastDraftMetaRef.current };
     const sentText = textRef.current;
+    const sentNorm = normalizeDraftText(sentText);
     clearDraftDebounce();
     // Clear dirty before awaiting `onSend` so a `hero -> docked` unmount mid-flight never
     // re-flushes the just-submitted text back to the daemon; failure below restores it.
@@ -932,17 +945,32 @@ export function Composer({
       isBootingAcp,
       supportsNativeSteer,
     });
-    const sent = await onSend(trimmed, mediaIds, effectiveDelivery);
+    let sent = false;
+    try {
+      sent = Boolean(await onSend(trimmed, mediaIds, effectiveDelivery, clientMessageId));
+    } finally {
+      sendingLocalRef.current = false;
+    }
     if (!sent) {
       // Preserve draft both locally and on daemon if delivery failed.
       flushDraftFor(sentMeta, sentText);
       return;
     }
+    if (sentKey && sentNorm) {
+      justSentRef.current = {
+        key: sentKey,
+        normalizedText: sentNorm,
+        at: Date.now(),
+      };
+    }
     if (!sentMeta.supportsServer) {
       writeLegacyDraft(sentKey, '');
+    } else if (sentMeta.sessionId) {
+      // Explicitly send an empty draft sync to supersede any in-flight older WS `set_draft`.
+      onSyncDraftRef.current?.(sentMeta.sessionId, '', sentMeta.nodeId);
     }
     if (lastDraftKeyRef.current === sentKey) {
-      if (textRef.current === sentText) {
+      if (normalizeDraftText(textRef.current) === sentNorm) {
         textRef.current = '';
         setText('');
         setCursor(0);
@@ -1265,11 +1293,13 @@ export function Composer({
       }
       onChange={(e) => {
         historyIdxRef.current = -1;
+        justSentRef.current = null;
         updateComposerText(e.target.value);
         setCursor(e.target.selectionStart ?? e.target.value.length);
         setPaletteDismissed(false);
       }}
       onBlur={() => {
+        if (sendingLocalRef.current) return;
         if (draftDirtyRef.current || draftDebounceRef.current !== null) {
           flushDraftFor(lastDraftMetaRef.current, textRef.current);
         }
@@ -1429,6 +1459,8 @@ export function Composer({
         type="button"
         className="anix-circle-send"
         disabled={!canSend}
+        onPointerDown={(e) => e.preventDefault()}
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => void handleSend()}
         title={
           sending

@@ -221,6 +221,10 @@ pub(super) struct SendSessionMessageRequest {
     /// workflow replays, retries, and daemon restarts.
     #[serde(default)]
     message_id: Option<String>,
+    /// Optional lightweight client-generated idempotency key (`cm_<random>`) preventing duplicate
+    /// human prompt delivery across weak-network HTTP retries and double clicks.
+    #[serde(default)]
+    client_message_id: Option<String>,
     /// Optional workflow run ID driving this prompt (stamps `PromptOrigin::Workflow` and tags session).
     #[serde(default)]
     workflow_run_id: Option<String>,
@@ -674,6 +678,12 @@ pub(super) async fn api_send_session_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let client_message_id = req
+        .client_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains(['\r', '\n']))
+        .map(str::to_owned);
     let wf_run_id = req
         .workflow_run_id
         .as_deref()
@@ -1017,7 +1027,7 @@ pub(super) async fn api_send_session_message(
         media_ids: req.media_ids,
         local_media: Vec::new(),
         delivery: requested_delivery,
-        message_id: caller_message_id.clone(),
+        message_id: client_message_id.clone().or_else(|| caller_message_id.clone()),
         visual_ui: req.visual_ui,
     };
     let origin_for_submit = prompt_origin.clone();
@@ -1032,6 +1042,17 @@ pub(super) async fn api_send_session_message(
     .await
     {
         Ok(Ok(submit_out)) => {
+            if submit_out.deduplicated {
+                let mut resp = serde_json::Map::new();
+                resp.insert("ok".to_owned(), serde_json::json!(true));
+                resp.insert("id".to_owned(), serde_json::json!(target_sid));
+                resp.insert("session_id".to_owned(), serde_json::json!(target_sid));
+                resp.insert("status".to_owned(), serde_json::json!("accepted"));
+                resp.insert("mode".to_owned(), serde_json::json!("prompt"));
+                resp.insert("deduplicated".to_owned(), serde_json::json!(true));
+                resp.insert("message_id".to_owned(), serde_json::json!(submit_out.message_id));
+                return Json(serde_json::Value::Object(resp)).into_response();
+            }
             if stream_sse && let Some(event_rx) = rx.take() {
                 return build_send_sse_response(SendSseParams {
                     state: state.clone(),
@@ -1185,6 +1206,7 @@ pub(super) async fn api_send_session_message(
             resp.insert("status".to_owned(), serde_json::json!("accepted"));
             resp.insert("mode".to_owned(), serde_json::json!("prompt"));
             resp.insert("hop".to_owned(), serde_json::json!(next_hop));
+            resp.insert("deduplicated".to_owned(), serde_json::json!(false));
             resp.insert("leaf_id_before".to_owned(), serde_json::json!(pre_leaf_id));
             if let Some(ref mid) = issued_message_id {
                 resp.insert("message_id".to_owned(), serde_json::json!(mid));

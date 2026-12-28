@@ -1,5 +1,74 @@
 export const MAX_DRAFT_TEXT_CHARS = 64 * 1024;
 export const MAX_DRAFT_PREVIEW_CHARS = 96;
+/** Window during which a late remote `DraftUpdated` matching the just-sent prompt is suppressed. */
+export const JUST_SENT_DRAFT_GUARD_MS = 4_000;
+
+export interface JustSentDraftGuard {
+  key: string;
+  normalizedText: string;
+  at: number;
+}
+
+/** Generate a unique client idempotency key (`cm_<random>`) reused across weak-network retries. */
+export function createClientMessageId(): string {
+  const bytes = new Uint8Array(8);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `cm_${hex}`;
+}
+
+/**
+ * Detect whether an incoming non-empty server draft is actually a late out-of-order bounce
+ * (e.g. `textarea.onBlur` `set_draft` racing HTTP `/send`) of the exact message just submitted.
+ */
+export function isJustSentDraftBounce(params: {
+  draftKey?: string | null;
+  incomingText: string;
+  justSent?: JustSentDraftGuard | null;
+  nowMs?: number;
+}): boolean {
+  const { draftKey, incomingText, justSent } = params;
+  if (!justSent || !draftKey || justSent.key !== draftKey) return false;
+  const trimmedIncoming = incomingText.trim();
+  const trimmedSent = justSent.normalizedText.trim();
+  if (!trimmedIncoming || !trimmedSent) return false;
+  const now = params.nowMs ?? Date.now();
+  if (now - justSent.at > JUST_SENT_DRAFT_GUARD_MS) return false;
+  return trimmedIncoming === trimmedSent;
+}
+
+/**
+ * Clear `draft_text` across all cached snapshot entries for `(nodeId, sessionId)` (covering
+ * both legacy 2-tuple keys `${scope}:${sid}` and view-scoped 3-tuple keys `${scope}:${sid}:${view}`).
+ */
+export function clearSessionDraftInCache<T extends { snapshot: { draft_text?: string } }>(
+  cache: Map<string, T>,
+  nodeId: string | null | undefined,
+  sessionId: string | null | undefined,
+): number {
+  const baseKey = makeDraftKey(nodeId, sessionId);
+  if (!baseKey) return 0;
+  const prefix = `${baseKey}:`;
+  let updated = 0;
+  for (const [key, entry] of cache.entries()) {
+    if (key === baseKey || key.startsWith(prefix)) {
+      if ((entry.snapshot.draft_text ?? '') !== '') {
+        cache.set(key, {
+          ...entry,
+          snapshot: { ...entry.snapshot, draft_text: '' },
+        });
+        updated += 1;
+      }
+    }
+  }
+  return updated;
+}
 
 /** Stable composite key isolating drafts per `(node, session)` across Hive clusters. */
 export function makeDraftKey(
@@ -46,9 +115,21 @@ export function reconcileRemoteDraft(params: {
   lastAppliedRev: number;
   incomingText: string;
   incomingRev: number;
+  draftKey?: string | null;
+  justSent?: JustSentDraftGuard | null;
+  nowMs?: number;
 }): DraftSyncDecision {
-  const { sessionChanged, localText, localDirty, lastAppliedRev, incomingText, incomingRev } =
-    params;
+  const {
+    sessionChanged,
+    localText,
+    localDirty,
+    lastAppliedRev,
+    incomingText,
+    incomingRev,
+    draftKey,
+    justSent,
+    nowMs,
+  } = params;
   if (sessionChanged) {
     return {
       applyText: true,
@@ -63,6 +144,21 @@ export function reconcileRemoteDraft(params: {
       nextText: localText,
       nextDirty: localDirty,
       nextRev: lastAppliedRev,
+    };
+  }
+  if (
+    isJustSentDraftBounce({
+      draftKey,
+      incomingText,
+      justSent,
+      nowMs,
+    })
+  ) {
+    return {
+      applyText: false,
+      nextText: localText,
+      nextDirty: localDirty,
+      nextRev: incomingRev,
     };
   }
   if (incomingText === localText) {

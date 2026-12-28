@@ -472,10 +472,11 @@ export function sendSessionPrompt(
     media_ids?: string[];
     delivery?: 'queue' | 'steer';
     visual_ui?: boolean;
+    client_message_id?: string;
   },
   nodeId: string | null = activeApiNodeId,
-): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>(
+): Promise<{ ok: boolean; deduplicated?: boolean }> {
+  return requestJson<{ ok: boolean; deduplicated?: boolean }>(
     `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/send`,
     {
       method: 'POST',

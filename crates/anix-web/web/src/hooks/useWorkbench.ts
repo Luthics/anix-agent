@@ -16,7 +16,12 @@ import {
   steerSessionQueued,
   setActiveApiNode,
 } from '../api';
-import { formatDraftPreview, normalizeDraftText } from '../lib/draftSync';
+import {
+  clearSessionDraftInCache,
+  createClientMessageId,
+  formatDraftPreview,
+  normalizeDraftText,
+} from '../lib/draftSync';
 import type {
   ClientCommand,
   CreateSessionRequest,
@@ -937,11 +942,40 @@ export function useWorkbench(
       mediaIds: string[] = [],
       delivery: 'queue' | 'steer' = 'queue',
       visualUi?: boolean,
+      clientMessageId?: string,
     ): Promise<boolean> => {
       if (sendingPromptRef.current) return false;
       sendingPromptRef.current = true;
       setSendingPrompt(true);
       const targetNode = activeNodeIdRef.current;
+      const effectiveClientMessageId = clientMessageId?.trim() || createClientMessageId();
+
+      const clearLocalSessionDraft = () => {
+        clearSessionDraftInCache(snapshotCacheRef.current, targetNode, sessionId);
+        if (
+          activeNodeIdRef.current === targetNode &&
+          snapshotRef.current?.session_id === sessionId &&
+          (snapshotRef.current.draft_text ?? '') !== ''
+        ) {
+          setSnapshot((prev) =>
+            prev && prev.session_id === sessionId ? { ...prev, draft_text: '' } : prev,
+          );
+        }
+        if (activeNodeIdRef.current === targetNode) {
+          setSessions((prev) => {
+            let changed = false;
+            const next = prev.map((item) => {
+              if (item.id !== sessionId) return item;
+              if ((item.draft_preview ?? null) === null) return item;
+              changed = true;
+              return { ...item, draft_preview: null };
+            });
+            if (!changed) return prev;
+            sessionsCacheRef.current.set(targetNode ?? '__local__', next);
+            return next;
+          });
+        }
+      };
 
       const isTransientErr = (err: unknown) =>
         err instanceof ApiError &&
@@ -959,6 +993,7 @@ export function useWorkbench(
             worker_id: workerId ?? null,
             media_ids: mediaIds,
             delivery,
+            client_message_id: effectiveClientMessageId,
             ...(visualUi !== undefined ? { visual_ui: visualUi } : {}),
           },
           targetNode,
@@ -990,6 +1025,7 @@ export function useWorkbench(
                 ...(visualUi !== undefined ? { visual_ui: visualUi } : {}),
               }),
             );
+            clearLocalSessionDraft();
             return true;
           }
           if (isTransientErr(firstErr)) {
@@ -999,6 +1035,8 @@ export function useWorkbench(
             throw firstErr;
           }
         }
+
+        clearLocalSessionDraft();
 
         // If WS was momentarily disconnected during a mobile wake, nudge reconnect so live
         // streaming patches resume right away.

@@ -49,6 +49,9 @@ pub struct PromptSubmitOutcome {
     pub message_id: String,
     pub worker_id: String,
     pub queued: bool,
+    /// True when this submission matched a recently accepted `client_message_id` and was
+    /// atomically deduplicated without delivering a duplicate turn to the worker/timeline.
+    pub deduplicated: bool,
 }
 
 impl WorkbenchEngine {
@@ -130,6 +133,12 @@ impl WorkbenchEngine {
             visual_ui,
         } = submission;
         let is_human = origin.is_human();
+        let raw_submitted_text = text.clone();
+        let dedup_client_id = explicit_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let canonical_id = self.ensure_session_loaded(&session_id)?;
         let mut to_emit = Vec::new();
         let outcome;
@@ -137,6 +146,35 @@ impl WorkbenchEngine {
             let mut guard = self.lock_inner();
             if guard.host.session(&canonical_id).is_none() {
                 return Err(format!("session `{session_id}` not found"));
+            }
+            if let Some(ref cid) = dedup_client_id
+                && let Some(sess) = guard.host.session_mut(&canonical_id)
+                && sess.has_recent_client_message_id(cid)
+            {
+                let wid = worker_id
+                    .clone()
+                    .unwrap_or_else(|| sess.focused_worker.clone());
+                if is_human {
+                    let (prev_preview, rev) = sess.clear_draft_on_submit(&raw_submitted_text);
+                    to_emit.push(ServerEvent::DraftUpdated {
+                        session_id: canonical_id.clone(),
+                        text: String::new(),
+                        rev,
+                    });
+                    if prev_preview.is_some() {
+                        to_emit.push(ServerEvent::SessionsChanged);
+                    }
+                }
+                drop(guard);
+                for ev in to_emit {
+                    self.emit(ev);
+                }
+                return Ok(PromptSubmitOutcome {
+                    message_id: cid.clone(),
+                    worker_id: wid,
+                    queued: false,
+                    deduplicated: true,
+                });
             }
             if is_human {
                 guard.host.focus_session(&canonical_id);
@@ -557,6 +595,7 @@ impl WorkbenchEngine {
                     message_id: msg_id,
                     worker_id: wid.clone(),
                     queued: true,
+                    deduplicated: false,
                 };
             } else {
                 let defer_into_queue =
@@ -629,11 +668,16 @@ impl WorkbenchEngine {
                     message_id: msg_id,
                     worker_id: wid.clone(),
                     queued: defer_into_queue,
+                    deduplicated: false,
                 };
             }
-            let mut draft_cleared = false;
-            if is_human && let Some((_, _, rev)) = sess.set_draft_text("") {
-                draft_cleared = true;
+            if let Some(ref cid) = dedup_client_id {
+                sess.record_client_message_id(cid);
+            }
+            let mut draft_preview_cleared = false;
+            if is_human {
+                let (prev_preview, rev) = sess.clear_draft_on_submit(&raw_submitted_text);
+                draft_preview_cleared = prev_preview.is_some();
                 to_emit.insert(
                     0,
                     ServerEvent::DraftUpdated {
@@ -651,7 +695,7 @@ impl WorkbenchEngine {
                 acp_replay_pending: sess.acp_replay_pending,
                 workers: sess.workers_snapshot(Instant::now()),
             });
-            if title_updated || !was_persisted || draft_cleared {
+            if title_updated || !was_persisted || draft_preview_cleared {
                 to_emit.push(ServerEvent::SessionsChanged);
             }
         }

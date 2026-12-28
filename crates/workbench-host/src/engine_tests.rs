@@ -1640,3 +1640,132 @@ fn inflight_checkpoint_writes_on_busy_clears_on_interrupt_and_stamps_on_shutdown
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn human_submit_bumps_empty_draft_rev_blocks_late_set_draft_and_dedups_client_message_id() {
+    use workbench_proto::{PromptDelivery, PromptOrigin};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anix_draft_dedup_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    #[cfg(unix)]
+    let fake_anix = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.join("fake-anix");
+        std::fs::write(&p, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_anix = {
+        let p = tmp.join("fake-anix.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Ask),
+    })
+    .expect("start engine");
+    let mut rx = engine.subscribe_events();
+    let sid = engine.active_session_id();
+
+    // 1. Submitting when draft_text is ALREADY empty MUST still bump draft_rev (0 -> 1)
+    //    and broadcast DraftUpdated { text: "", rev: 1 }.
+    assert_eq!(engine.open_or_get_session(&sid).unwrap().draft_rev, 0);
+    let out1 = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "hello dedup world".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: Some("cm_retry_001".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("first submit succeeds");
+    assert!(!out1.deduplicated);
+    assert_eq!(out1.message_id, "cm_retry_001");
+
+    let snap1 = engine.open_or_get_session(&sid).unwrap();
+    assert_eq!(snap1.draft_rev, 1);
+    assert!(snap1.draft_text.is_empty());
+
+    // 2. Late SetDraft arriving right after submit with the exact same text (racing onBlur) is ignored.
+    engine
+        .execute_command(ClientCommand::SetDraft {
+            session_id: sid.clone(),
+            text: "hello dedup world ".into(),
+        })
+        .expect("late set_draft ignored cleanly");
+    let snap2 = engine.open_or_get_session(&sid).unwrap();
+    assert!(snap2.draft_text.is_empty());
+    assert_eq!(snap2.draft_rev, 1);
+
+    // 3. Re-submitting the exact same client_message_id atomically deduplicates without adding a second timeline item.
+    let user_msgs_before = snap2
+        .timeline
+        .items
+        .iter()
+        .filter(|it| matches!(it.kind, workbench_proto::TimelineItemKind::UserMessage { .. }))
+        .count();
+    let out2 = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "hello dedup world".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: Some("cm_retry_001".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("duplicate submit returns deduplicated ok");
+    assert!(out2.deduplicated);
+    assert_eq!(out2.message_id, "cm_retry_001");
+
+    let snap3 = engine.open_or_get_session(&sid).unwrap();
+    let user_msgs_after = snap3
+        .timeline
+        .items
+        .iter()
+        .filter(|it| matches!(it.kind, workbench_proto::TimelineItemKind::UserMessage { .. }))
+        .count();
+    assert_eq!(user_msgs_after, user_msgs_before);
+    assert!(snap3.draft_text.is_empty());
+
+    let mut saw_clear_rev1 = false;
+    while let Ok((_, ev)) = rx.try_recv() {
+        if let ServerEvent::DraftUpdated {
+            session_id,
+            text,
+            rev,
+        } = ev
+            && session_id == sid
+            && text.is_empty()
+            && rev == 1
+        {
+            saw_clear_rev1 = true;
+        }
+    }
+    assert!(saw_clear_rev1, "expected DraftUpdated(text='', rev=1) broadcast");
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

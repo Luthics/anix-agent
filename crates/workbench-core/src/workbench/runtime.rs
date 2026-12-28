@@ -878,6 +878,12 @@ pub struct SessionRuntime {
     pub draft_text: String,
     /// Monotonic revision bumped on every `draft_text` mutation so clients ignore stale echoes.
     pub draft_rev: u64,
+    /// Normalized text and timestamp of the most recent human prompt submission, used to suppress
+    /// late out-of-order `ClientCommand::SetDraft` echoes (e.g. `textarea.onBlur` racing Send).
+    last_submitted_human_text: Option<(String, Instant)>,
+    /// Bounded ring buffer of recently accepted `client_message_id` keys `(id, accepted_at)`
+    /// preventing duplicate turns across weak-network retries and double-submits.
+    recent_client_msg_ids: VecDeque<(String, Instant)>,
     pub capabilities: BackendCapabilities,
     pub acp_replay_pending: bool,
     pub workers: BTreeMap<String, WorkerRuntime>,
@@ -950,6 +956,8 @@ impl SessionRuntime {
             draft_max_tokens,
             draft_text: String::new(),
             draft_rev: 0,
+            last_submitted_human_text: None,
+            recent_client_msg_ids: VecDeque::new(),
             capabilities,
             acp_replay_pending: effective_acp_replay_pending,
             workers: BTreeMap::new(),
@@ -1328,13 +1336,16 @@ impl SessionRuntime {
 
     /// Maximum UTF-8 byte length retained for an in-memory session composer draft.
     pub const MAX_DRAFT_TEXT_BYTES: usize = 64 * 1024;
+    /// Window during which a late `SetDraft` carrying the exact just-submitted human text is
+    /// ignored so `textarea.onBlur` racing HTTP `/send` never resurrects a sent message.
+    pub const LATE_DRAFT_SUPPRESS_WINDOW: Duration = Duration::from_millis(1_500);
+    /// Maximum number of recent `client_message_id` keys retained per session for retry dedup.
+    pub const CLIENT_MSG_DEDUP_CAP: usize = 64;
+    /// Time-to-live for retained `client_message_id` dedup entries (5 minutes).
+    pub const CLIENT_MSG_DEDUP_TTL: Duration = Duration::from_secs(300);
 
-    /// Update this session's in-memory unsent composer draft.
-    ///
-    /// Returns `Some((prev_preview, next_preview, new_rev))` only when the normalized text
-    /// actually changed, so redundant client flushes never emit duplicate events.
-    pub fn set_draft_text(&mut self, raw: &str) -> Option<(Option<String>, Option<String>, u64)> {
-        let next = if raw.trim().is_empty() {
+    pub fn normalize_draft_text(raw: &str) -> String {
+        if raw.trim().is_empty() {
             String::new()
         } else if raw.len() <= Self::MAX_DRAFT_TEXT_BYTES {
             raw.to_owned()
@@ -1344,7 +1355,32 @@ impl SessionRuntime {
                 end -= 1;
             }
             raw[..end].to_owned()
-        };
+        }
+    }
+
+    /// Update this session's in-memory unsent composer draft.
+    ///
+    /// Returns `Some((prev_preview, next_preview, new_rev))` only when the normalized text
+    /// actually changed, so redundant client flushes never emit duplicate events. Late echoes
+    /// matching the just-submitted human prompt within [`Self::LATE_DRAFT_SUPPRESS_WINDOW`] are
+    /// silently dropped.
+    pub fn set_draft_text(&mut self, raw: &str) -> Option<(Option<String>, Option<String>, u64)> {
+        self.set_draft_text_at(raw, Instant::now())
+    }
+
+    pub fn set_draft_text_at(
+        &mut self,
+        raw: &str,
+        now: Instant,
+    ) -> Option<(Option<String>, Option<String>, u64)> {
+        let next = Self::normalize_draft_text(raw);
+        if !next.is_empty()
+            && let Some((ref submitted, submitted_at)) = self.last_submitted_human_text
+            && now.saturating_duration_since(submitted_at) <= Self::LATE_DRAFT_SUPPRESS_WINDOW
+            && submitted.trim() == next.trim()
+        {
+            return None;
+        }
         if next == self.draft_text {
             return None;
         }
@@ -1353,6 +1389,76 @@ impl SessionRuntime {
         self.draft_rev = self.draft_rev.saturating_add(1);
         let next_preview = self.draft_preview();
         Some((prev_preview, next_preview, self.draft_rev))
+    }
+
+    /// Monotonic draft-clear barrier executed on every human prompt submission.
+    ///
+    /// Unconditionally clears `draft_text`, increments `draft_rev += 1` (even when `draft_text`
+    /// was already empty so clients advance past any in-flight stale `SetDraft`), and records
+    /// `submitted_raw` to suppress late out-of-order `SetDraft` packets for 1.5s.
+    pub fn clear_draft_on_submit(&mut self, submitted_raw: &str) -> (Option<String>, u64) {
+        self.clear_draft_on_submit_at(submitted_raw, Instant::now())
+    }
+
+    pub fn clear_draft_on_submit_at(
+        &mut self,
+        submitted_raw: &str,
+        now: Instant,
+    ) -> (Option<String>, u64) {
+        let submitted_norm = Self::normalize_draft_text(submitted_raw);
+        if !submitted_norm.is_empty() {
+            self.last_submitted_human_text = Some((submitted_norm, now));
+        }
+        let prev_preview = self.draft_preview();
+        self.draft_text.clear();
+        self.draft_rev = self.draft_rev.saturating_add(1);
+        (prev_preview, self.draft_rev)
+    }
+
+    fn prune_recent_client_msg_ids(&mut self, now: Instant) {
+        while let Some((_, ts)) = self.recent_client_msg_ids.front() {
+            if now.saturating_duration_since(*ts) > Self::CLIENT_MSG_DEDUP_TTL {
+                self.recent_client_msg_ids.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Check whether `raw_id` was already accepted within [`Self::CLIENT_MSG_DEDUP_TTL`].
+    pub fn has_recent_client_message_id(&mut self, raw_id: &str) -> bool {
+        self.has_recent_client_message_id_at(raw_id, Instant::now())
+    }
+
+    pub fn has_recent_client_message_id_at(&mut self, raw_id: &str, now: Instant) -> bool {
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.prune_recent_client_msg_ids(now);
+        self.recent_client_msg_ids
+            .iter()
+            .any(|(seen, _)| seen == id)
+    }
+
+    /// Record a freshly accepted `client_message_id` into the bounded per-session dedup ring.
+    pub fn record_client_message_id(&mut self, raw_id: &str) {
+        self.record_client_message_id_at(raw_id, Instant::now());
+    }
+
+    pub fn record_client_message_id_at(&mut self, raw_id: &str, now: Instant) {
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.prune_recent_client_msg_ids(now);
+        if self.recent_client_msg_ids.iter().any(|(seen, _)| seen == id) {
+            return;
+        }
+        self.recent_client_msg_ids.push_back((id.to_owned(), now));
+        while self.recent_client_msg_ids.len() > Self::CLIENT_MSG_DEDUP_CAP {
+            self.recent_client_msg_ids.pop_front();
+        }
     }
 
     /// Compact single-line sidebar preview of the current unsent draft (`None` when empty).
@@ -3456,5 +3562,58 @@ mod tests {
             "stale unfinished plan must auto-clear after 2 untouched non-compact cycles"
         );
         assert_eq!(sess.workers["main"].plan_untouched_cycles, 0);
+    }
+
+    #[test]
+    fn draft_submit_barrier_suppresses_late_echo_and_dedups_client_msg_ids() {
+        let mut sess = make_test_session(None);
+        let t0 = Instant::now();
+
+        // 1. Even when draft_text is already empty, clear_draft_on_submit MUST advance draft_rev.
+        assert!(sess.draft_text.is_empty());
+        assert_eq!(sess.draft_rev, 0);
+        let (prev_preview, rev1) = sess.clear_draft_on_submit_at("ship release", t0);
+        assert!(prev_preview.is_none());
+        assert_eq!(rev1, 1);
+        assert!(sess.draft_text.is_empty());
+
+        // 2. Late SetDraft carrying the exact submitted text (even with trailing space) within 1500ms is ignored.
+        assert!(
+            sess.set_draft_text_at("ship release ", t0 + Duration::from_millis(400))
+                .is_none()
+        );
+        assert!(sess.draft_text.is_empty());
+        assert_eq!(sess.draft_rev, 1);
+
+        // 3. Different new draft text within 1500ms IS accepted normally.
+        let changed = sess
+            .set_draft_text_at("next follow-up", t0 + Duration::from_millis(450))
+            .expect("distinct draft accepted");
+        assert_eq!(changed.2, 2);
+        assert_eq!(sess.draft_text, "next follow-up");
+
+        // 4. After 1500ms window passes, even the same text can be typed again cleanly.
+        let (prev2, rev3) = sess.clear_draft_on_submit_at("repeat me", t0 + Duration::from_millis(500));
+        assert_eq!(prev2.as_deref(), Some("next follow-up"));
+        assert_eq!(rev3, 3);
+        let after_window = sess
+            .set_draft_text_at("repeat me", t0 + Duration::from_millis(2_100))
+            .expect("same text allowed after 1.5s window");
+        assert_eq!(after_window.2, 4);
+
+        // 5. Client message ID dedup enforces exact match, bounded capacity (64), and 5m TTL.
+        assert!(!sess.has_recent_client_message_id_at("cm_1", t0));
+        sess.record_client_message_id_at("cm_1", t0);
+        assert!(sess.has_recent_client_message_id_at("cm_1", t0 + Duration::from_secs(60)));
+        // Expired after 5m TTL
+        assert!(!sess.has_recent_client_message_id_at("cm_1", t0 + Duration::from_secs(301)));
+
+        // Capacity cap evicts oldest entry
+        let t1 = t0 + Duration::from_secs(400);
+        for i in 0..70 {
+            sess.record_client_message_id_at(&format!("cm_cap_{i}"), t1);
+        }
+        assert!(!sess.has_recent_client_message_id_at("cm_cap_0", t1));
+        assert!(sess.has_recent_client_message_id_at("cm_cap_69", t1));
     }
 }
