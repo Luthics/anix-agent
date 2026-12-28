@@ -2050,7 +2050,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
         };
-        let app = build_router(state);
+        let app = build_router(state.clone());
 
         // 1. GET /api/sessions/{id}?view=bot_pure&limit_items=1 returns view="bot_pure", truncated=true, 1 item.
         let get_resp = app
@@ -2167,6 +2167,43 @@ mod light_node_tests {
         let q_default: axum::extract::Query<super::bots::GetBotQuery> =
             axum::extract::Query::try_from_uri(&uri_def).unwrap();
         assert_eq!(q_default.0.include_messages, None);
+
+        // 5. Verify corrupted `bot.toml` returns 422 with `invalid bot.toml` diagnostics in
+        //    `deliver_bot_send_in_store` for admin callers (never silently swallowed or queued).
+        let bad_dir = tmp.join("isolated-bots").join("broken-h100");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(
+            bad_dir.join("bot.toml"),
+            "id = \"broken-h100\"\nname = \"bad\\q_escape\"\n",
+        )
+        .unwrap();
+        let bad_store = workbench_core::bots::BotStore::open(tmp.join("isolated-bots"));
+        assert_eq!(bad_store.scan_invalid_configs().len(), 1);
+        let send_req: super::bots::BotSendRequest = serde_json::from_value(serde_json::json!({
+            "text": "hello broken bot"
+        }))
+        .unwrap();
+        let bad_resp = super::bots::deliver_bot_send_in_store(
+            state.clone(),
+            bad_store,
+            HeaderMap::new(),
+            hive_auth::Principal::LocalOwner,
+            "broken-h100".into(),
+            send_req,
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bad_bytes = axum::body::to_bytes(bad_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let bad_json: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert!(
+            bad_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("invalid bot.toml"),
+            "expected invalid bot.toml error, got {bad_json}"
+        );
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

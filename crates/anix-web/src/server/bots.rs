@@ -565,13 +565,22 @@ pub(super) async fn api_list_bots(
     };
     let store = BotStore::open_default();
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
-    let items: Vec<serde_json::Value> = store
-        .list()
+    let (bots, invalid) = store.list_with_errors();
+    let items: Vec<serde_json::Value> = bots
         .iter()
         .filter(|b| can_view_bot(&principal, b))
         .map(|b| compute_bot_runtime_state(&state, b, &store, &cfg, &principal))
         .collect();
-    Json(serde_json::json!({ "bots": items })).into_response()
+    let mut body = serde_json::Map::new();
+    body.insert("bots".to_owned(), serde_json::json!(items));
+    if principal.is_admin() && !invalid.is_empty() {
+        let warnings: Vec<serde_json::Value> = invalid
+            .into_iter()
+            .map(|(bot_id, error)| serde_json::json!({ "bot_id": bot_id, "error": error }))
+            .collect();
+        body.insert("warnings".to_owned(), serde_json::json!(warnings));
+    }
+    Json(serde_json::Value::Object(body)).into_response()
 }
 
 /// First-class cluster-wide logical Bot directory (`GET /api/cluster/bots`), backing `anix` MCP
@@ -867,6 +876,9 @@ pub(super) async fn deliver_bot_send_in_store(
     };
     let mut bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
         _ => {
             return json_err(
                 StatusCode::NOT_FOUND,
@@ -1701,6 +1713,10 @@ pub(super) struct CreateBotRequest {
     #[serde(default)]
     binding: Option<BotBindingPatch>,
     #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    acp_mode: Option<String>,
+    #[serde(default)]
     inbound_filters: Vec<String>,
     #[serde(default)]
     outbound_filters: Vec<String>,
@@ -1766,6 +1782,18 @@ pub(super) async fn api_create_bot(
     {
         return json_err(StatusCode::BAD_REQUEST, err);
     }
+    if spec.binding.effort.is_none()
+        && let Some(ref eff) = req.effort
+        && !eff.trim().is_empty()
+    {
+        spec.binding.effort = Some(eff.trim().to_owned());
+    }
+    if spec.binding.acp_mode.is_none()
+        && let Some(ref mode) = req.acp_mode
+        && !mode.trim().is_empty()
+    {
+        spec.binding.acp_mode = Some(mode.trim().to_owned());
+    }
 
     if let Err(err) = store.save(&spec) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
@@ -1804,9 +1832,16 @@ pub(super) async fn api_get_bot(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     let triggers: Vec<serde_json::Value> = cfg
@@ -1871,6 +1906,10 @@ pub(super) struct UpdateBotRequest {
     allowed_members: Option<Vec<String>>,
     #[serde(default)]
     binding: Option<BotBindingPatch>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    acp_mode: Option<String>,
     #[serde(default)]
     inbound_filters: Option<Vec<String>>,
     #[serde(default)]
@@ -1946,6 +1985,18 @@ pub(super) async fn api_update_bot(
     {
         return json_err(StatusCode::BAD_REQUEST, err);
     }
+    if spec.binding.effort.is_none()
+        && let Some(ref eff) = req.effort
+        && !eff.trim().is_empty()
+    {
+        spec.binding.effort = Some(eff.trim().to_owned());
+    }
+    if spec.binding.acp_mode.is_none()
+        && let Some(ref mode) = req.acp_mode
+        && !mode.trim().is_empty()
+    {
+        spec.binding.acp_mode = Some(mode.trim().to_owned());
+    }
     if let Err(err) = store.save(&spec) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
@@ -2014,9 +2065,16 @@ pub(super) async fn api_get_bot_card(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     let node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
     Json(bot.to_a2a_agent_card(None, node_id)).into_response()
@@ -2124,9 +2182,16 @@ pub(super) async fn api_wake_bot(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     if req.prompt.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "prompt must not be empty");
@@ -2206,9 +2271,16 @@ pub(super) async fn api_list_bot_timers(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     Json(serde_json::json!({
         "bot_id": bot.id,
@@ -2380,9 +2452,16 @@ pub(super) async fn api_list_bot_requests(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     let pending_only = q.pending_only.unwrap_or(false);
     let approver = can_approve_bot(&principal, &bot);
@@ -2571,9 +2650,16 @@ pub(super) async fn api_respond_bot_request(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     let existing = match store.load_request(&bot.id, &raw_req_id) {
         Ok(r) => r,
@@ -2753,9 +2839,16 @@ pub(super) async fn api_list_bot_goals(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     let goals = store.list_goals(&bot.id, q.open_only.unwrap_or(false));
     Json(serde_json::json!({
@@ -2976,9 +3069,16 @@ pub(super) async fn api_mark_bot_read(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let bot = match store.load(&raw_id) {
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
         Ok(b) if can_view_bot(&principal, &b) => b,
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
     let req: MarkBotReadRequest = if body.is_empty() {
         MarkBotReadRequest::default()

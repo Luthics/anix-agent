@@ -59,11 +59,17 @@ pub enum BotAction {
         model: Option<String>,
         #[arg(long)]
         provider: Option<String>,
+        /// Reasoning effort level (e.g. `low`, `medium`, `high`, `xhigh`, `max`).
+        #[arg(long)]
+        effort: Option<String>,
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Approval policy (`auto` default, `ask`, or `plan`).
         #[arg(long, default_value = "auto")]
         policy: String,
+        /// Optional ACP permission mode (e.g. `bypassPermissions`, `dontAsk`, `plan`).
+        #[arg(long = "acp-mode")]
+        acp_mode: Option<String>,
         /// Session mode (`persistent` default or `per_context`).
         #[arg(long = "session-mode", default_value = "persistent")]
         session_mode: String,
@@ -432,15 +438,75 @@ fn try_local_ipc_post(path: &str, body: &serde_json::Value) -> Option<serde_json
     }
 }
 
+fn normalize_opt_str(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    })
+}
+
+struct CreateBotCliParams {
+    id: String,
+    name: Option<String>,
+    description: String,
+    instructions: String,
+    acp_profile: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    effort: Option<String>,
+    cwd: Option<PathBuf>,
+    policy: String,
+    acp_mode: Option<String>,
+    session_mode: String,
+    export: String,
+    idle_sleep_secs: u64,
+}
+
+fn create_bot_in_store(store: &BotStore, p: CreateBotCliParams) -> Result<BotSpec, String> {
+    let clean_id = validate_bot_id(&p.id)?;
+    if store.spec_path(&clean_id).is_file() {
+        return Err(format!("bot `{clean_id}` already exists"));
+    }
+    let mut spec = BotSpec::new(&clean_id, p.name.unwrap_or_else(|| clean_id.clone()))?;
+    spec.description = p.description;
+    spec.instructions = p.instructions;
+    spec.export = BotExportScope::parse_str(&p.export)?;
+    spec.binding.acp_profile = normalize_opt_str(p.acp_profile);
+    spec.binding.model = normalize_opt_str(p.model);
+    spec.binding.provider = normalize_opt_str(p.provider);
+    spec.binding.effort = normalize_opt_str(p.effort);
+    spec.binding.cwd = p.cwd;
+    spec.binding.policy = ApprovalPolicy::parse_str(&p.policy)?;
+    spec.binding.acp_mode = normalize_opt_str(p.acp_mode);
+    spec.binding.session_mode = BotSessionMode::parse_str(&p.session_mode)?;
+    spec.binding.idle_sleep_secs = p.idle_sleep_secs;
+    store.save(&spec)?;
+    Ok(spec)
+}
+
 pub fn run_bot(args: BotCliArgs) -> ExitCode {
     let store = BotStore::open_default();
     match args.action {
         BotAction::Ls { json } => {
-            let bots = store.list();
+            let (bots, errors) = store.list_with_errors();
+            for (bad_id, err) in &errors {
+                eprintln!("warning: skipped bot `{bad_id}`: {err}");
+            }
             if json {
+                let mut payload = serde_json::Map::new();
+                payload.insert("bots".to_owned(), serde_json::json!(bots));
+                if !errors.is_empty() {
+                    let warnings: Vec<serde_json::Value> = errors
+                        .into_iter()
+                        .map(|(bot_id, error)| {
+                            serde_json::json!({ "bot_id": bot_id, "error": error })
+                        })
+                        .collect();
+                    payload.insert("warnings".to_owned(), serde_json::json!(warnings));
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "bots": bots }))
+                    serde_json::to_string_pretty(&serde_json::Value::Object(payload))
                         .unwrap_or_default()
                 );
             } else if bots.is_empty() {
@@ -472,74 +538,67 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             acp_profile,
             model,
             provider,
+            effort,
             cwd,
             policy,
+            acp_mode,
             session_mode,
             export,
             idle_sleep_secs,
             json,
         } => {
-            let clean_id = match validate_bot_id(&id) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("anix-agent bot create: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            if store.spec_path(&clean_id).is_file() {
-                eprintln!("anix-agent bot create: bot `{clean_id}` already exists");
-                return ExitCode::FAILURE;
-            }
-            let mut spec = match BotSpec::new(&clean_id, name.unwrap_or_else(|| clean_id.clone())) {
+            let spec = match create_bot_in_store(
+                &store,
+                CreateBotCliParams {
+                    id,
+                    name,
+                    description,
+                    instructions,
+                    acp_profile,
+                    model,
+                    provider,
+                    effort,
+                    cwd,
+                    policy,
+                    acp_mode,
+                    session_mode,
+                    export,
+                    idle_sleep_secs,
+                },
+            ) {
                 Ok(s) => s,
                 Err(err) => {
                     eprintln!("anix-agent bot create: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            spec.description = description;
-            spec.instructions = instructions;
-            spec.export = match BotExportScope::parse_str(&export) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("anix-agent bot create: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            spec.binding.acp_profile = acp_profile;
-            spec.binding.model = model;
-            spec.binding.provider = provider;
-            spec.binding.cwd = cwd;
-            spec.binding.policy = match ApprovalPolicy::parse_str(&policy) {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("anix-agent bot create: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            spec.binding.session_mode = match BotSessionMode::parse_str(&session_mode) {
-                Ok(m) => m,
-                Err(err) => {
-                    eprintln!("anix-agent bot create: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            spec.binding.idle_sleep_secs = idle_sleep_secs;
-            if let Err(err) = store.save(&spec) {
-                eprintln!("anix-agent bot create: {err}");
-                return ExitCode::FAILURE;
-            }
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&spec).unwrap_or_default()
                 );
             } else {
+                let mut extras = Vec::new();
+                if let Some(ref prof) = spec.binding.acp_profile {
+                    extras.push(format!("acp={prof}"));
+                }
+                if let Some(ref eff) = spec.binding.effort {
+                    extras.push(format!("effort={eff}"));
+                }
+                if let Some(ref mode) = spec.binding.acp_mode {
+                    extras.push(format!("acp_mode={mode}"));
+                }
+                let extra_str = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", extras.join(", "))
+                };
                 println!(
-                    "Created bot `{}` ({}) [policy={}, idle_sleep={}s]",
+                    "Created bot `{}` ({}) [policy={}{}, idle_sleep={}s]",
                     spec.id,
                     spec.name,
                     spec.binding.policy.as_str(),
+                    extra_str,
                     spec.binding.idle_sleep_secs
                 );
             }
@@ -659,6 +718,12 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // Validate `bot.toml` exists and parses cleanly BEFORE attempting IPC or enqueueing,
+            // so malformed TOML fails immediately with the exact parse error instead of queueing.
+            if let Err(err) = store.load(&clean_id) {
+                eprintln!("anix-agent bot wake: {err}");
+                return ExitCode::FAILURE;
+            }
             if let Some(resp) = try_local_ipc_post(
                 &format!("/api/bots/{clean_id}/wake"),
                 &serde_json::json!({ "prompt": prompt, "source": "cli:wake" }),
@@ -1911,5 +1976,92 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn bot_create_cli_persists_effort_and_acp_mode_and_roundtrips_via_store_load() {
+        let parsed = TestBotCli::try_parse_from([
+            "bot",
+            "create",
+            "h100",
+            "--name",
+            "H100 Trainer",
+            "--acp",
+            "agy",
+            "--effort",
+            "xhigh",
+            "--acp-mode",
+            "bypassPermissions",
+            "--policy",
+            "auto",
+        ])
+        .expect("parse bot create with effort and acp-mode");
+
+        let dir = std::env::temp_dir().join(format!(
+            "anix-bot-cli-create-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = BotStore::open(dir.clone());
+
+        match parsed.bot.action {
+            BotAction::Create {
+                id,
+                name,
+                description,
+                instructions,
+                acp_profile,
+                model,
+                provider,
+                effort,
+                cwd,
+                policy,
+                acp_mode,
+                session_mode,
+                export,
+                idle_sleep_secs,
+                ..
+            } => {
+                let saved = create_bot_in_store(
+                    &store,
+                    CreateBotCliParams {
+                        id,
+                        name,
+                        description,
+                        instructions,
+                        acp_profile,
+                        model,
+                        provider,
+                        effort,
+                        cwd,
+                        policy,
+                        acp_mode,
+                        session_mode,
+                        export,
+                        idle_sleep_secs,
+                    },
+                )
+                .expect("create_bot_in_store");
+                assert_eq!(saved.id, "h100");
+                assert_eq!(saved.binding.acp_profile.as_deref(), Some("agy"));
+                assert_eq!(saved.binding.effort.as_deref(), Some("xhigh"));
+                assert_eq!(
+                    saved.binding.acp_mode.as_deref(),
+                    Some("bypassPermissions")
+                );
+
+                // Reload directly from serialized `bot.toml` on disk and confirm 100% parity.
+                let reloaded = store.load("h100").expect("reload bot.toml");
+                assert_eq!(reloaded.binding.acp_profile.as_deref(), Some("agy"));
+                assert_eq!(reloaded.binding.effort.as_deref(), Some("xhigh"));
+                assert_eq!(
+                    reloaded.binding.acp_mode.as_deref(),
+                    Some("bypassPermissions")
+                );
+                assert!(store.scan_invalid_configs().is_empty());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

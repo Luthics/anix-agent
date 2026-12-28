@@ -906,26 +906,49 @@ impl BotStore {
         Ok(dir)
     }
 
-    /// List all valid registered bots sorted by `id`.
-    pub fn list(&self) -> Vec<BotSpec> {
+    /// List all valid registered bots sorted by `id`, alongside `(bot_id, error)` diagnostics for
+    /// any `<id>/bot.toml` files that failed to read or parse.
+    pub fn list_with_errors(&self) -> (Vec<BotSpec>, Vec<(String, String)>) {
         let Ok(entries) = fs::read_dir(&self.root) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let mut out = Vec::new();
+        let mut errors = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
                 continue;
             }
             let spec_file = path.join("bot.toml");
-            if let Ok(raw) = fs::read_to_string(&spec_file)
-                && let Ok(spec) = toml::from_str::<BotSpec>(&raw)
-            {
-                out.push(spec);
+            if !spec_file.is_file() {
+                continue;
+            }
+            let dir_id = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("<unknown>")
+                .to_owned();
+            match fs::read_to_string(&spec_file) {
+                Ok(raw) => match toml::from_str::<BotSpec>(&raw) {
+                    Ok(spec) => out.push(spec),
+                    Err(err) => errors.push((dir_id, format!("invalid bot.toml: {err}"))),
+                },
+                Err(err) => errors.push((dir_id, format!("failed reading bot.toml: {err}"))),
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
-        out
+        errors.sort_by(|a, b| a.0.cmp(&b.0));
+        (out, errors)
+    }
+
+    /// Return `(bot_id, error)` diagnostics for every unreadable or malformed `<id>/bot.toml`.
+    pub fn scan_invalid_configs(&self) -> Vec<(String, String)> {
+        self.list_with_errors().1
+    }
+
+    /// List all valid registered bots sorted by `id`.
+    pub fn list(&self) -> Vec<BotSpec> {
+        self.list_with_errors().0
     }
 
     pub fn load(&self, id: &str) -> Result<BotSpec, String> {
@@ -1011,9 +1034,8 @@ impl BotStore {
     /// is in the future). Returns `Ok(false)` when suppressed by `dedup_key`.
     pub fn enqueue_event(&self, env: &BotEnvelope) -> Result<bool, String> {
         let clean = validate_bot_id(&env.bot_id)?;
-        if !self.spec_path(&clean).is_file() {
-            return Err(format!("bot `{clean}` does not exist"));
-        }
+        // Validate `bot.toml` exists AND parses cleanly before accepting any wakeup event.
+        let _ = self.load(&clean)?;
         self.ensure_bot_layout(&clean)?;
         if let Some(ref key) = env.dedup_key
             && !key.trim().is_empty()
@@ -1052,6 +1074,7 @@ impl BotStore {
     /// supervisor loop.
     pub fn enqueue_and_claim_event(&self, env: &BotEnvelope) -> Result<PathBuf, String> {
         let clean = validate_bot_id(&env.bot_id)?;
+        let _ = self.load(&clean)?;
         self.ensure_bot_layout(&clean)?;
         let inbox = self.inbox_dir(&clean);
         let file_name = format!("{:020}_{}.json", env.created_at_unix.max(0), env.id);
@@ -2573,6 +2596,52 @@ mod tests {
         assert!(format_bot_event_prompt(&claimed_env).contains("[Bot Peer Message]"));
         store.archive_event("ops", &claimed_path);
         assert_eq!(store.pending_inbox_count("ops"), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_bot_toml_is_reported_by_diagnostics_and_rejected_by_enqueue() {
+        let (dir, store) = temp_store("corrupted-toml");
+        let good = BotSpec::new("healthy", "Healthy Bot").unwrap();
+        store.save(&good).unwrap();
+
+        // Write a syntactically broken `bot.toml` for `h100` (e.g. invalid TOML escape `\q`).
+        let bad_dir = store.bot_dir("h100");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(
+            bad_dir.join("bot.toml"),
+            "id = \"h100\"\nname = \"H100\\q_bad_escape\"\n",
+        )
+        .unwrap();
+
+        let (valid, invalid) = store.list_with_errors();
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].id, "healthy");
+        assert_eq!(invalid.len(), 1);
+        assert_eq!(invalid[0].0, "h100");
+        assert!(
+            invalid[0].1.contains("invalid bot.toml"),
+            "expected diagnostic mentioning invalid bot.toml, got {:?}",
+            invalid[0]
+        );
+        assert_eq!(store.scan_invalid_configs(), invalid);
+
+        // Both `enqueue_event` and `enqueue_and_claim_event` must refuse to queue events for `h100`
+        // and surface the exact `invalid bot.toml` parse error.
+        let env = BotEnvelope::new(
+            "h100",
+            BotEventKind::Human,
+            BotEventTrust::Owner,
+            "cli:wake",
+            "ping",
+        );
+        let err = store.enqueue_event(&env).unwrap_err();
+        assert!(err.contains("invalid bot.toml"), "unexpected err: {err}");
+        assert_eq!(store.pending_inbox_count("h100"), 0);
+
+        let err2 = store.enqueue_and_claim_event(&env).unwrap_err();
+        assert!(err2.contains("invalid bot.toml"), "unexpected err2: {err2}");
 
         let _ = fs::remove_dir_all(&dir);
     }
