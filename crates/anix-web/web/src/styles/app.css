@@ -16294,8 +16294,7 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   .anix-bots-hdr-btn-lbl,
   .anix-bots-hdr-ext,
   .anix-bots-hdr-pin,
-  .anix-bots-inspect-btn,
-  .anix-bots-list-pane.mobile-full .anix-bots-roster-pin {
+  .anix-bots-inspect-btn {
     display: none !important;
   }
 
@@ -17779,166 +17778,75 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   flex-shrink: 0;
 }
 
-.anix-im-older-section {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 0.5px solid var(--anix-alias-border-l1);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.anix-im-older-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 8px;
-  font-size: 11.5px;
-  font-weight: 550;
-  color: var(--anix-alias-label-tertiary);
-  transition: background-color 110ms ease, color 110ms ease;
-}
-
-.anix-im-older-toggle:hover {
-  background: var(--anix-alias-interactive-bg-hover);
-  color: var(--anix-alias-label-secondary);
-}
-
-.anix-im-older-toggle-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-
-.anix-im-older-count {
-  font-weight: 500;
-  color: var(--anix-alias-label-caption);
-  font-variant-numeric: tabular-nums;
-}
-
-.anix-im-older-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5.5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 14%, transparent);
-  color: var(--anix-alias-state-business-primary);
-  border: 0.5px solid color-mix(in srgb, var(--anix-alias-state-business-primary) 26%, transparent);
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.anix-im-older-list {
+/* Classic two-section IM list: subtle restrained tint for pinned zone + crisp 0.5px divider */
+.anix-im-pinned-zone {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding-bottom: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--anix-alias-bg-layer-1) 68%, transparent);
 }
 
-.anix-im-older-row {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  padding: 7px 9px;
-  border-radius: 9px;
-  text-align: left;
-  color: var(--anix-alias-label-primary);
-  transition: background-color 110ms ease;
-}
-
-.anix-im-older-row:hover {
-  background: var(--anix-alias-interactive-bg-hover);
-}
-
-.anix-im-older-ico {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  background: var(--anix-alias-bg-layer-1);
-  border: 0.5px solid var(--anix-alias-border-l1);
-  color: var(--anix-alias-label-tertiary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.anix-im-section-divider {
+  height: 0.5px;
+  margin: 6px 6px;
+  background: var(--anix-alias-border-l1);
   flex-shrink: 0;
 }
 
-.anix-im-older-copy {
-  flex: 1;
-  min-width: 0;
+.anix-im-recent-zone {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.anix-im-older-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
+.anix-im-pane .anix-bots-roster-wrap.is-pinned-row .anix-bots-roster-item {
+  padding-right: 34px;
 }
 
-.anix-im-older-title {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--anix-alias-label-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.anix-im-pane.mobile-full .anix-bots-roster-wrap .anix-bots-roster-item {
+  padding-right: 36px;
 }
 
-.anix-im-older-time {
-  font-size: 10.5px;
-  color: var(--anix-alias-label-caption);
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
+.anix-im-pane.mobile-full .anix-bots-roster-wrap.can-reorder .anix-bots-roster-item {
+  padding-right: 58px;
 }
 
-.anix-im-older-sub {
-  font-size: 11px;
-  color: var(--anix-alias-label-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.anix-bots-roster-pin.is-mobile {
+  opacity: 0.42;
+  width: 24px;
+  height: 24px;
+  right: 6px;
 }
 
-.anix-im-older-more {
-  margin-top: 4px;
-  width: 100%;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 0.5px solid var(--anix-alias-border-l1);
-  background: transparent;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--anix-alias-label-secondary);
-  text-align: center;
-  transition: background-color 110ms ease, color 110ms ease;
+.anix-bots-roster-wrap.is-pinned-row .anix-bots-roster-pin.is-mobile {
+  opacity: 0.82;
 }
 
-.anix-im-older-more:hover {
-  background: var(--anix-alias-interactive-bg-hover);
-  color: var(--anix-alias-label-primary);
+.anix-bots-roster-wrap.can-reorder .anix-bots-roster-pin.is-mobile {
+  right: 30px;
 }
 
-/* Directory view subtle "Include Bot & subagent internals" toggle */
+/* Directory view subtle "Include Bot & subagent internals" toggle & non-blocking archived loader */
 .anix-dir-internals-bar {
   padding: 6px 10px 2px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: 6px;
   flex-shrink: 0;
+}
+
+.anix-dir-archived-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--anix-alias-label-tertiary);
 }
 
 .anix-dir-internals-pill {
@@ -17979,10 +17887,6 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   min-height: 0;
   border-right: none;
   background: var(--anix-alias-bg-layer-0);
-}
-
-.anix-im-pane.mobile-full .anix-im-older-row {
-  padding: 9px 10px;
 }
 
 /* ============================================================================

@@ -380,7 +380,7 @@ export async function fetchSessions(
   const includeArchived = Boolean(opts?.includeArchived);
   const cacheKey = `${nodeId ?? '__local__'}|${includeArchived ? 'all' : 'hot'}`;
   const cached = sessionsEtagCache.get(cacheKey);
-  const url = `${nodePrefix(nodeId)}/api/sessions${includeArchived ? '?include_archived=true' : ''}`;
+  const url = `${nodePrefix(nodeId)}/api/sessions${includeArchived ? '?include_archived=1' : ''}`;
   const headers: Record<string, string> = {};
   if (cached?.etag) {
     headers['If-None-Match'] = cached.etag;

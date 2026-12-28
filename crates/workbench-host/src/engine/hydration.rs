@@ -126,6 +126,10 @@ pub(super) fn hydrate_persisted_session_runtime(
     sess
 }
 
+pub(super) const HOT_SUBAGENT_WINDOW_SECS: u64 = 24 * 3600;
+pub(super) const HOT_HUMAN_WINDOW_SECS: u64 = 48 * 3600;
+pub(super) const HOT_HUMAN_MIN_FLOOR: usize = 8;
+
 pub(super) fn is_cold_subagent_item(item: &SessionListItem, cutoff_unix: u64) -> bool {
     let is_subagent = item.parent_session_id.is_some() || item.delegated_by.is_some();
     if !is_subagent {
@@ -136,6 +140,7 @@ pub(super) fn is_cold_subagent_item(item: &SessionListItem, cutoff_unix: u64) ->
         || item.has_unread
         || item.has_pending_approval
         || item.has_pending_elicitation
+        || item.draft_preview.is_some()
     {
         return false;
     }
@@ -145,6 +150,91 @@ pub(super) fn is_cold_subagent_item(item: &SessionListItem, cutoff_unix: u64) ->
         Some(ts) => ts < cutoff_unix,
         None => false,
     }
+}
+
+fn is_bot_associated_item(item: &SessionListItem) -> bool {
+    item.source
+        .as_deref()
+        .is_some_and(|s| s.starts_with("bot:"))
+        || item
+            .workflow_run_id
+            .as_deref()
+            .is_some_and(|w| w.starts_with("bot:"))
+}
+
+fn is_always_hot_item(item: &SessionListItem) -> bool {
+    item.is_open
+        || item.is_busy
+        || item.has_pending_approval
+        || item.has_pending_elicitation
+        || item.has_unread
+        || item.draft_preview.is_some()
+}
+
+/// Filter the full session list down to the default hot working set (`include_archived == false`):
+/// 1. Keep non-cold active subagents (`!is_cold_subagent_item(item, now - 24h)`).
+/// 2. Keep every live/actionable session (`is_open`, `is_busy`, pending approval/elicitation,
+///    `has_unread`, or unsent `draft_preview`).
+/// 3. Keep every Bot-associated session (`source` or `workflow_run_id` starting with `bot:`).
+/// 4. Keep every cold human session updated within the last 48 hours (`updated_at >= now - 48h`).
+/// 5. If fewer than 8 cold human sessions fall within 48 hours, pad with the newest older cold
+///    human sessions (`updated_at DESC`) up to at most 8 so quiet nodes still surface recent work
+///    without pushing 100+ historical sessions over default SSE/WS/HTTP payloads.
+pub(super) fn filter_hot_sessions(
+    all: Vec<SessionListItem>,
+    now_unix: u64,
+) -> Vec<SessionListItem> {
+    let cutoff_24h = now_unix.saturating_sub(HOT_SUBAGENT_WINDOW_SECS);
+    let cutoff_48h = now_unix.saturating_sub(HOT_HUMAN_WINDOW_SECS);
+
+    let mut keep = vec![false; all.len()];
+    let mut recent_cold_human_count: usize = 0;
+    let mut older_cold_humans: Vec<(usize, u64)> = Vec::new();
+
+    for (idx, item) in all.iter().enumerate() {
+        let is_subagent = item.parent_session_id.is_some() || item.delegated_by.is_some();
+        if is_subagent {
+            if !is_cold_subagent_item(item, cutoff_24h) {
+                keep[idx] = true;
+            }
+            continue;
+        }
+        if is_always_hot_item(item) || is_bot_associated_item(item) {
+            keep[idx] = true;
+            continue;
+        }
+        let updated_unix = workbench_core::models::parse_rfc3339_unix(&item.updated_at)
+            .and_then(|t| u64::try_from(t).ok());
+        match updated_unix {
+            None => {
+                keep[idx] = true;
+                recent_cold_human_count += 1;
+            }
+            Some(ts) if ts >= cutoff_48h => {
+                keep[idx] = true;
+                recent_cold_human_count += 1;
+            }
+            Some(ts) => {
+                older_cold_humans.push((idx, ts));
+            }
+        }
+    }
+
+    if recent_cold_human_count < HOT_HUMAN_MIN_FLOOR && !older_cold_humans.is_empty() {
+        let pad_limit = HOT_HUMAN_MIN_FLOOR - recent_cold_human_count;
+        older_cold_humans.sort_by(|(idx_a, ts_a), (idx_b, ts_b)| {
+            ts_b.cmp(ts_a)
+                .then_with(|| all[*idx_a].id.cmp(&all[*idx_b].id))
+        });
+        for (idx, _) in older_cold_humans.into_iter().take(pad_limit) {
+            keep[idx] = true;
+        }
+    }
+
+    all.into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| keep[idx].then_some(item))
+        .collect()
 }
 
 pub(super) fn seed_acp_capabilities_from_cache(sess: &mut SessionRuntime, cache: &ModelsCacheFile) {

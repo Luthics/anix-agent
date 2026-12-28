@@ -71,7 +71,10 @@ import {
 import { useAttentionTracker } from './hooks/useAttentionTracker';
 import { botEntryKey, botEntryMatches, useClusterBots } from './hooks/useClusterBots';
 import { useClusterEvents } from './hooks/useClusterEvents';
-import { useClusterSessions } from './hooks/useClusterSessions';
+import {
+  shouldLoadArchivedClusterSessions,
+  useClusterSessions,
+} from './hooks/useClusterSessions';
 import { usePluginBadges } from './hooks/usePluginBadges';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
 import {
@@ -83,11 +86,18 @@ import {
 import {
   BOT_ORDER_STORE_KEY,
   BOT_ORDER_STORE_NS,
+  IM_PINNED_STORE_KEY,
+  IM_PINNED_STORE_NS,
   botOrdersEqual,
   buildBotOrderPayload,
+  buildImPinnedPayload,
   parseBotOrderValue,
+  parseImPinnedValue,
   readLocalBotOrder,
+  readLocalImPinned,
+  toggleImPinnedKey,
   writeLocalBotOrder,
+  writeLocalImPinned,
 } from './lib/botOrder';
 import { isBotSessionBound } from './lib/botViewState';
 import {
@@ -456,6 +466,11 @@ export function App() {
   const {
     localGatewayId,
     allClusterSessions,
+    allClusterSessionsWithArchived,
+    archivedLoading,
+    archivedSyncProgress,
+    loadArchivedClusterSessions,
+    evictArchivedSession,
     activeAgentsByNode: agentsByNode,
     totalActiveAgents,
     syncProgress: clusterSyncProgress,
@@ -472,9 +487,37 @@ export function App() {
     clusterEvents.sessionsByNode,
     clusterEvents.streamLive,
   );
+
+  // On-demand lazy loading of archived sessions (`?include_archived=1`):
+  // 0 requests while staying in Pure IM view; triggers strictly when switching to Directory view
+  // or opening Cmd+K (deduplicated & cached with ETag 304).
+  const wantsArchivedSessions = shouldLoadArchivedClusterSessions({
+    authRequired,
+    conversationsListMode,
+    commandPaletteOpen,
+  });
+  const archivedGatewaysFingerprint = useMemo(
+    () =>
+      hiveMesh.gateways
+        .filter((g) => g.online)
+        .map((g) => g.id)
+        .sort()
+        .join('|'),
+    [hiveMesh.gateways],
+  );
+  useEffect(() => {
+    if (!wantsArchivedSessions) return;
+    void loadArchivedClusterSessions();
+  }, [wantsArchivedSessions, archivedGatewaysFingerprint, loadArchivedClusterSessions]);
+
   // Cross-device manual Bot roster order: 0ms first-paint from localStorage, synced via PeerStore `ui_prefs/bot_order`.
   const [botOrder, setBotOrder] = useState<string[]>(() => readLocalBotOrder());
   const botOrderWriteGenRef = useRef(0);
+
+  // Cross-device IM pinned conversations (WeChat/Telegram pinned zone + drag order):
+  // 0ms first-paint from localStorage (`anix.im_pinned.v1`), synced via PeerStore `ui_prefs/im_pinned` + SSE.
+  const [imPinned, setImPinned] = useState<string[]>(() => readLocalImPinned());
+  const imPinnedWriteGenRef = useRef(0);
 
   // Normalize any unresolved `local:` prefix once `localGatewayId` resolves.
   useEffect(() => {
@@ -484,6 +527,13 @@ export function App() {
       const normalized = parseBotOrderValue(prev, localGatewayId);
       if (botOrdersEqual(prev, normalized)) return prev;
       writeLocalBotOrder(normalized);
+      return normalized;
+    });
+    setImPinned((prev) => {
+      if (prev.length === 0) return prev;
+      const normalized = parseImPinnedValue(prev, localGatewayId);
+      if (botOrdersEqual(prev, normalized)) return prev;
+      writeLocalImPinned(normalized);
       return normalized;
     });
   }, [localGatewayId]);
@@ -509,10 +559,32 @@ export function App() {
     }
   }, [localGatewayId]);
 
+  const loadRemoteImPinned = useCallback(async () => {
+    const startGen = imPinnedWriteGenRef.current;
+    try {
+      const res = await fetchStoreRecords(
+        IM_PINNED_STORE_NS,
+        { prefix: IM_PINNED_STORE_KEY },
+        null,
+      );
+      if (imPinnedWriteGenRef.current !== startGen) return;
+      const rec = (res.records ?? []).find(
+        (r) => r.key === IM_PINNED_STORE_KEY && !r.deleted,
+      );
+      if (!rec) return;
+      const parsed = parseImPinnedValue(rec.value, localGatewayId);
+      setImPinned((prev) => (botOrdersEqual(prev, parsed) ? prev : parsed));
+      writeLocalImPinned(parsed);
+    } catch {
+      // PeerStore temporarily unreachable; keep localStorage cache seamlessly.
+    }
+  }, [localGatewayId]);
+
   useEffect(() => {
     if (authRequired) return;
     void loadRemoteBotOrder();
-  }, [authRequired, loadRemoteBotOrder]);
+    void loadRemoteImPinned();
+  }, [authRequired, loadRemoteBotOrder, loadRemoteImPinned]);
 
   const lastStoreChangedSeqRef = useRef(0);
   useEffect(() => {
@@ -527,7 +599,15 @@ export function App() {
     ) {
       void loadRemoteBotOrder();
     }
-  }, [authRequired, clusterEvents.lastStoreChanged, loadRemoteBotOrder]);
+    if (
+      evt.ns === IM_PINNED_STORE_NS &&
+      (!evt.key ||
+        evt.key === IM_PINNED_STORE_KEY ||
+        evt.keys.includes(IM_PINNED_STORE_KEY))
+    ) {
+      void loadRemoteImPinned();
+    }
+  }, [authRequired, clusterEvents.lastStoreChanged, loadRemoteBotOrder, loadRemoteImPinned]);
 
   const handleReorderBots = useCallback(
     (nextOrder: string[]) => {
@@ -545,6 +625,43 @@ export function App() {
       });
     },
     [localGatewayId],
+  );
+
+  const persistImPinned = useCallback(
+    (nextPinned: string[]) => {
+      const normalized = parseImPinnedValue(nextPinned, localGatewayId);
+      imPinnedWriteGenRef.current += 1;
+      setImPinned(normalized);
+      writeLocalImPinned(normalized);
+      void putStoreRecord(
+        IM_PINNED_STORE_NS,
+        IM_PINNED_STORE_KEY,
+        buildImPinnedPayload(normalized),
+        null,
+      ).catch(() => {
+        // Optimistic localStorage pinned list remains active even while offline.
+      });
+    },
+    [localGatewayId],
+  );
+
+  const handleReorderImPinned = useCallback(
+    (nextPinned: string[]) => {
+      persistImPinned(nextPinned);
+    },
+    [persistImPinned],
+  );
+
+  const handleToggleImPin = useCallback(
+    (orderKey: string, opts?: { notify?: boolean }) => {
+      const { next, pinned } = toggleImPinnedKey(imPinned, orderKey, localGatewayId);
+      if (botOrdersEqual(imPinned, next)) return;
+      persistImPinned(next);
+      if (opts?.notify) {
+        pushToast(pinned ? t('conv.pinned_toast') : t('conv.unpinned_toast'), 'info');
+      }
+    },
+    [imPinned, localGatewayId, persistImPinned, pushToast, t],
   );
 
   const {
@@ -653,6 +770,7 @@ export function App() {
 
   const handleDeleteClusterSession = useCallback(
     (hostNodeId: string | null, sessionId: string) => {
+      evictArchivedSession(hostNodeId, sessionId);
       if (hostNodeId === activeNodeId) {
         void removeSession(sessionId).catch((e: Error) => pushToast(e.message, 'error'));
       } else {
@@ -661,7 +779,7 @@ export function App() {
           .catch((e: Error) => pushToast(e.message, 'error'));
       }
     },
-    [activeNodeId, removeSession, refreshAgents, pushToast],
+    [activeNodeId, evictArchivedSession, removeSession, refreshAgents, pushToast],
   );
 
   const handleDetachClusterSession = useCallback(
@@ -3126,6 +3244,9 @@ export function App() {
         hideBusyDeliverySwitch={
           activeView === 'bots' && !botChildThread && displayPrefs.botBusyDelivery === 'steer'
         }
+        hideNonHumanQueuedItems={
+          activeView === 'bots' && !botChildThread && botTimelineView === 'bot_pure'
+        }
         externalInsert={composerExternalInsert}
         onConsumeExternalInsert={() => setComposerExternalInsert(null)}
         installedPlugins={installedPlugins}
@@ -3211,8 +3332,13 @@ export function App() {
   }, [botsList, displayPrefs.sidebarPinnedNavIds, host?.default_pinned_nav, installedPlugins]);
 
   const { visible: directorySessions, hiddenCount: hiddenBotInternalsCount } = useMemo(
-    () => filterDirectorySessions(allClusterSessions, botSessionIdSet, dirIncludeBotInternals),
-    [allClusterSessions, botSessionIdSet, dirIncludeBotInternals],
+    () =>
+      filterDirectorySessions(
+        allClusterSessionsWithArchived,
+        botSessionIdSet,
+        dirIncludeBotInternals,
+      ),
+    [allClusterSessionsWithArchived, botSessionIdSet, dirIncludeBotInternals],
   );
 
   const botBadgeTotals = useMemo(
@@ -3283,8 +3409,9 @@ export function App() {
           bots={botsList}
           botsLoading={botsLoading}
           pluginConversations={pluginConvs.conversations}
-          customOrder={botOrder}
-          onReorderBots={handleReorderBots}
+          pinnedOrder={imPinned}
+          onReorderPinned={handleReorderImPinned}
+          onTogglePinConversation={handleToggleImPin}
           humanSessions={humanConversations}
           activeView={activeView}
           selectedBotId={selectedBotId}
@@ -3324,8 +3451,6 @@ export function App() {
             setNewModalOpen(true);
           }}
           onSwitchToDirectoryView={() => handleChangeConversationsListMode('directory')}
-          pinnedNavIds={pinnedRailIdSet}
-          onTogglePinBot={handleTogglePinBot}
         />
       );
     }
@@ -3358,7 +3483,8 @@ export function App() {
         sidebarViewMode={sidebarViewMode}
         onChangeSidebarViewMode={handleChangeSidebarViewMode}
         clusterSessions={directorySessions}
-        syncProgress={clusterSyncProgress}
+        syncProgress={archivedSyncProgress ?? clusterSyncProgress}
+        archivedLoading={archivedLoading}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onSwitchLocalNode={() => handleSwitchNode(null)}
         host={host}
@@ -3366,7 +3492,7 @@ export function App() {
         switchingSessionId={switchingSessionId}
         onSelectClusterSession={(hostNodeId, sid) => {
           setActiveLightNodeId(null);
-          const matched = allClusterSessions.find(
+          const matched = allClusterSessionsWithArchived.find(
             (e) => e.hostNodeId === hostNodeId && e.session.id === sid,
           );
           if (matched && !matched.session.source?.startsWith('bot:')) {
@@ -4557,9 +4683,15 @@ export function App() {
         activeNodeId={activeNodeId}
         activeSessionId={snapshot?.session_id ?? null}
         gateways={hiveMesh.gateways}
-        clusterSessions={allClusterSessions}
-        syncProgress={clusterSyncProgress}
-        onRefreshSessions={refreshAgents}
+        clusterSessions={allClusterSessionsWithArchived}
+        syncProgress={archivedSyncProgress ?? clusterSyncProgress}
+        archivedLoading={archivedLoading}
+        onRefreshSessions={async () => {
+          await Promise.all([
+            refreshAgents(),
+            loadArchivedClusterSessions({ force: true }),
+          ]);
+        }}
         unreadNotifications={unreadNotifications}
         themePref={themePref}
         isCompactMode={compactModeOn}

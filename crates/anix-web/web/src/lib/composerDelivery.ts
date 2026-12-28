@@ -1,4 +1,4 @@
-import type { PromptDelivery } from '../types';
+import type { PromptDelivery, QueuedPromptSnapshot } from '../types';
 
 export interface ComposerDeliveryCaps {
   isBusy: boolean;
@@ -25,4 +25,36 @@ export function resolveComposerDelivery(
     return 'steer';
   }
   return 'queue';
+}
+
+/**
+ * Filter queued prompts shown in the Composer queue drawer.
+ * When `hideNonHumanQueuedItems` is enabled (Bot pure conversation view), internal Agent /
+ * Subagent / Workflow queued turns stay hidden here and remain visible in the Process (`full`)
+ * view so the pure chat UI stays completely clean.
+ */
+export function filterVisibleQueuedItems(
+  items: readonly QueuedPromptSnapshot[],
+  hideNonHumanQueuedItems: boolean,
+): QueuedPromptSnapshot[] {
+  const nonEmpty = items.filter((q) => q.text.trim().length > 0);
+  if (!hideNonHumanQueuedItems) return nonEmpty;
+  return nonEmpty.filter((q) => q.origin?.kind === 'human');
+}
+
+/**
+ * Whether a queued prompt row can show the manual "Steer now" action.
+ * Intentionally independent of `hideBusyDeliverySwitch` (which only hides the bottom delivery
+ * toggle): queued internal `[Agent]` / `[Workflow]` items on Bot pages must still be manually
+ * steerable in Process view.
+ */
+export function canSteerQueuedItem(opts: {
+  supportsNativeSteer: boolean;
+  isBusy: boolean;
+  isBootingAcp: boolean;
+  hasSteerHandler: boolean;
+}): boolean {
+  return Boolean(
+    opts.supportsNativeSteer && opts.isBusy && !opts.isBootingAcp && opts.hasSteerHandler,
+  );
 }

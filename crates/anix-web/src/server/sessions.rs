@@ -100,7 +100,8 @@ pub(super) async fn api_list_sessions(
     let etag = if include_archived {
         format!("\"sg-{sess_gen}-all{scope_tag}\"")
     } else {
-        // Include a 15-minute bucket so finished subagents transition cleanly to cold even on idle hosts.
+        // Include a 15-minute bucket so aging subagents (>24h) and dormant human sessions (>48h)
+        // transition cleanly into archived status even on idle hosts.
         let bucket = (workbench_core::models::now_unix_secs().max(0) as u64) / 900;
         format!("\"sg-{sess_gen}-hot-{bucket}{scope_tag}\"")
     };

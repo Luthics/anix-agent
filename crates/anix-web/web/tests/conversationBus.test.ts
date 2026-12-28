@@ -1,10 +1,24 @@
 import { describe, expect, test } from 'bun:test';
 import type { ClusterBotEntry } from '../src/hooks/useClusterBots';
-import type { ClusterSessionEntry } from '../src/hooks/useClusterSessions';
-import { normalizeBotOrderKey, reorderBotKeysWithinSubset } from '../src/lib/botOrder';
+import {
+  mergeNodeSessionLists,
+  shouldLoadArchivedClusterSessions,
+  type ClusterSessionEntry,
+} from '../src/hooks/useClusterSessions';
+import {
+  normalizeBotOrderKey,
+  parseImPinnedValue,
+  reorderBotKeysWithinSubset,
+  toggleImPinnedKey,
+} from '../src/lib/botOrder';
+import {
+  canSteerQueuedItem,
+  filterVisibleQueuedItems,
+} from '../src/lib/composerDelivery';
 import {
   applyConversationWsEvent,
   buildSyntheticConversationSnapshot,
+  buildTwoSectionImRoster,
   buildUnifiedGlobalOrderKeys,
   canonicalPluginConvOrderKey,
   canonicalSessionOrderKey,
@@ -15,9 +29,9 @@ import {
   mergeUnifiedConversationsRoster,
   partitionImHumanSessions,
   pluginConvSelectionKey,
-  pruneTrailingAutoSessionOrderKeys,
   resolveConversationEndpoint,
   resolveConversationWsUrl,
+  unifiedEntryTimestampMs,
   type PluginConversationItem,
 } from '../src/lib/conversationBus';
 import { resolveInitialMobileNav } from '../src/lib/mobileNav';
@@ -25,7 +39,17 @@ import { formatAppRoute, parseAppRoute } from '../src/lib/router';
 import { evaluateSlotWhen } from '../src/lib/uiSlots';
 import type { ConversationMessageDto } from '../src/types';
 
-function makeBot(nodeId: string, id: string, name = id): ClusterBotEntry {
+function makeBot(
+  nodeId: string,
+  id: string,
+  name = id,
+  opts?: {
+    lastMessageAt?: string | null;
+    lastWakeAt?: string | null;
+    createdAt?: string;
+    unreadCount?: number;
+  },
+): ClusterBotEntry {
   return {
     nodeId,
     hostNodeId: nodeId === 'mb3' ? null : nodeId,
@@ -37,12 +61,14 @@ function makeBot(nodeId: string, id: string, name = id): ClusterBotEntry {
         description: '',
         enabled: true,
         binding: { cwd: '/tmp', policy: 'auto' },
-        created_at: '2026-12-28T00:00:00Z',
-        updated_at: '2026-12-28T00:00:00Z',
+        created_at: opts?.createdAt ?? '2026-12-28T00:00:00Z',
+        updated_at: '2026-12-28T12:00:00Z',
+        last_wake_at: opts?.lastWakeAt ?? null,
       },
       state: 'sleeping',
       pending_requests: 0,
-      unread_count: 0,
+      unread_count: opts?.unreadCount ?? 0,
+      last_message_at: opts?.lastMessageAt ?? null,
       active_goals: 0,
     },
   } as unknown as ClusterBotEntry;
@@ -202,61 +228,241 @@ describe('conversationMessageToTimelineItem & multi-party mapping', () => {
   });
 });
 
-describe('unified roster ordering, anti-dilution partitioning, WS incremental merge, and routing', () => {
-  test('coexists Bots, plugin conversations, and human sessions in shared cross-type drag-reorder order', () => {
-    const bots = [makeBot('mb3', 'alpha'), makeBot('mb3', 'beta')];
+describe('two-section classic IM ordering (pinned-only drag + time-sorted recent), lazy archive, and composer queue', () => {
+  test('pins all 3 types cleanly, keeps pinned zone fixed & reorderable, and sorts unpinned strictly by real timestamp desc', () => {
+    const bots = [
+      makeBot('mb3', 'alpha', 'Alpha', {
+        lastMessageAt: '2026-12-28T08:00:00Z',
+        unreadCount: 5, // unread must NOT jump over newer unpinned items!
+      }),
+      makeBot('mb3', 'beta', 'Beta', {
+        lastMessageAt: null,
+        lastWakeAt: '2026-12-28T10:30:00Z',
+      }),
+      makeBot('mb3', 'gamma', 'Gamma', {
+        lastMessageAt: null,
+        lastWakeAt: null,
+        createdAt: '2026-12-28T06:00:00Z',
+      }),
+    ];
     const convs = [
-      makePluginConv('mb3', 'bridge', 'team-room'),
-      makePluginConv('mb3', 'bridge', 'friend-bot', { kind: 'external_bot' }),
+      makePluginConv('mb3', 'bridge', 'team-room', {
+        last_message_at: '2026-12-28T11:30:00Z',
+      }),
+      makePluginConv('mb3', 'bridge', 'friend-bot', {
+        kind: 'external_bot',
+        last_message_at: '2026-12-28T09:30:00Z',
+      }),
     ];
     const sessions = [
-      makeSessionEntry('mb3', 's-older-recent', '2026-12-28T09:00:00Z'),
+      makeSessionEntry('mb3', 's-older-recent', '2026-12-28T07:00:00Z'),
       makeSessionEntry('debian-dev', 's-newer-recent', '2026-12-28T11:00:00Z'),
     ];
 
     expect(canonicalSessionOrderKey('mb3', 's-1')).toBe('mb3:sess:s-1');
     expect(normalizeBotOrderKey('local:sess:s-1', 'mb3')).toBe('mb3:sess:s-1');
 
-    // Default order: staticBots -> staticPluginConvs -> primarySessions (updated_at desc)
-    const initial = mergeUnifiedConversationsRoster(bots, convs, sessions, [], 'mb3');
-    expect(initial.map((e) => e.orderKey)).toEqual([
-      'mb3:alpha',
-      'mb3:beta',
+    // Unpinned default: strictly reverse-chronological across Bot + Plugin Conv + Human Session
+    const initial = buildTwoSectionImRoster(bots, convs, sessions, [], 'mb3');
+    expect(initial.pinned).toEqual([]);
+    expect(initial.recent.map((e) => e.orderKey)).toEqual([
+      'mb3:conv:bridge:team-room',     // 11:30
+      'debian-dev:sess:s-newer-recent', // 11:00
+      'mb3:beta',                       // 10:30 (last_wake_at fallback)
+      'mb3:conv:bridge:friend-bot',     // 09:30
+      'mb3:alpha',                      // 08:00 (unread=5 does NOT jump!)
+      'mb3:sess:s-older-recent',        // 07:00
+      'mb3:gamma',                      // 06:00 (created_at fallback)
+    ]);
+    expect(unifiedEntryTimestampMs(initial.recent[2])).toBe(Date.parse('2026-12-28T10:30:00Z'));
+
+    // One-click pin across all 3 conversation types (Bot, Plugin Conv, Human Session)
+    let pinned: string[] = [];
+    const p1 = toggleImPinnedKey(pinned, 'mb3:gamma', 'mb3');
+    expect(p1.pinned).toBe(true);
+    pinned = p1.next;
+    const p2 = toggleImPinnedKey(pinned, 'local:sess:s-older-recent', 'mb3');
+    expect(p2.pinned).toBe(true);
+    pinned = p2.next;
+    const p3 = toggleImPinnedKey(pinned, 'mb3:conv:bridge:friend-bot', 'mb3');
+    expect(p3.pinned).toBe(true);
+    pinned = p3.next;
+    expect(parseImPinnedValue({ version: 1, pinned }, 'mb3')).toEqual([
       'mb3:conv:bridge:friend-bot',
-      'mb3:conv:bridge:team-room',
-      'debian-dev:sess:s-newer-recent',
       'mb3:sess:s-older-recent',
+      'mb3:gamma',
     ]);
 
-    // Drag a human session (`debian-dev:sess:s-newer-recent`) to the very top above Bots!
-    const allKeys = buildUnifiedGlobalOrderKeys(['offline-node:bot-z'], initial, 'mb3');
-    const rawReordered = reorderBotKeysWithinSubset({
-      allOrderedKeys: allKeys,
-      visibleKeys: initial.map((e) => e.orderKey),
-      fromKey: 'debian-dev:sess:s-newer-recent',
-      toKey: 'mb3:alpha',
+    const afterPin = buildTwoSectionImRoster(bots, convs, sessions, pinned, 'mb3');
+    expect(afterPin.pinned.map((e) => e.orderKey)).toEqual([
+      'mb3:conv:bridge:friend-bot',
+      'mb3:sess:s-older-recent',
+      'mb3:gamma',
+    ]);
+    expect(afterPin.recent.map((e) => e.orderKey)).toEqual([
+      'mb3:conv:bridge:team-room',
+      'debian-dev:sess:s-newer-recent',
+      'mb3:beta',
+      'mb3:alpha',
+    ]);
+
+    // Pinned-zone drag reorder preserves offline/hidden pinned slots (`offline-node:bot-z`)
+    const withOffline = ['offline-node:bot-z', ...pinned];
+    const allPinnedKeys = buildUnifiedGlobalOrderKeys(withOffline, afterPin.pinned, 'mb3');
+    const reorderedPinned = reorderBotKeysWithinSubset({
+      allOrderedKeys: allPinnedKeys,
+      visibleKeys: afterPin.pinned.map((e) => e.orderKey),
+      fromKey: 'mb3:gamma',
+      toKey: 'mb3:conv:bridge:friend-bot',
       position: 'before',
     });
-    const pruned = pruneTrailingAutoSessionOrderKeys(
-      rawReordered,
-      ['offline-node:bot-z'],
-      'debian-dev:sess:s-newer-recent',
-      'mb3',
-    );
-    // Offline key preserved, dragged session kept at top, untouched trailing recent session NOT locked forever!
-    expect(pruned).toContain('offline-node:bot-z');
-    expect(pruned).toContain('debian-dev:sess:s-newer-recent');
-    expect(pruned).not.toContain('mb3:sess:s-older-recent');
-
-    const afterDrag = mergeUnifiedConversationsRoster(bots, convs, sessions, pruned, 'mb3');
-    expect(afterDrag.map((e) => e.orderKey)).toEqual([
-      'debian-dev:sess:s-newer-recent',
-      'mb3:alpha',
-      'mb3:beta',
+    expect(reorderedPinned).toEqual([
+      'offline-node:bot-z',
+      'mb3:gamma',
       'mb3:conv:bridge:friend-bot',
-      'mb3:conv:bridge:team-room',
       'mb3:sess:s-older-recent',
     ]);
+
+    const afterDrag = buildTwoSectionImRoster(bots, convs, sessions, reorderedPinned, 'mb3');
+    expect(afterDrag.pinned.map((e) => e.orderKey)).toEqual([
+      'mb3:gamma',
+      'mb3:conv:bridge:friend-bot',
+      'mb3:sess:s-older-recent',
+    ]);
+
+    // Unpinning `mb3:sess:s-older-recent` drops it back into the recent zone at its true timestamp slot (07:00)
+    const unpinned = toggleImPinnedKey(reorderedPinned, 'mb3:sess:s-older-recent', 'mb3');
+    expect(unpinned.pinned).toBe(false);
+    const afterUnpin = buildTwoSectionImRoster(bots, convs, sessions, unpinned.next, 'mb3');
+    expect(afterUnpin.pinned.map((e) => e.orderKey)).toEqual([
+      'mb3:gamma',
+      'mb3:conv:bridge:friend-bot',
+    ]);
+    expect(afterUnpin.recent.map((e) => e.orderKey)).toEqual([
+      'mb3:conv:bridge:team-room',
+      'debian-dev:sess:s-newer-recent',
+      'mb3:beta',
+      'mb3:alpha',
+      'mb3:sess:s-older-recent',
+    ]);
+
+    // Flat helper matches `[...pinned, ...recent]`
+    expect(
+      mergeUnifiedConversationsRoster(bots, convs, sessions, unpinned.next, 'mb3').map((e) => e.orderKey),
+    ).toEqual([
+      ...afterUnpin.pinned.map((e) => e.orderKey),
+      ...afterUnpin.recent.map((e) => e.orderKey),
+    ]);
+  });
+
+  test('lazy archived session gating & hot-wins merge never trigger in pure IM mode', () => {
+    expect(
+      shouldLoadArchivedClusterSessions({
+        authRequired: false,
+        conversationsListMode: 'im',
+        commandPaletteOpen: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldLoadArchivedClusterSessions({
+        authRequired: false,
+        conversationsListMode: 'directory',
+        commandPaletteOpen: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldLoadArchivedClusterSessions({
+        authRequired: false,
+        conversationsListMode: 'im',
+        commandPaletteOpen: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldLoadArchivedClusterSessions({
+        authRequired: true,
+        conversationsListMode: 'directory',
+        commandPaletteOpen: true,
+      }),
+    ).toBe(false);
+
+    const hot = [
+      {
+        id: 's-1',
+        title: 'Live Title',
+        cwd: '/work',
+        created_at: '2026-12-28T00:00:00Z',
+        updated_at: '2026-12-28T12:00:00Z',
+        is_busy: true,
+      },
+    ];
+    const archived = [
+      {
+        id: 's-1',
+        title: 'Stale Archived Title',
+        cwd: '/work',
+        created_at: '2026-12-28T00:00:00Z',
+        updated_at: '2026-12-28T11:00:00Z',
+        is_busy: false,
+      },
+      {
+        id: 's-ancient',
+        title: 'Ancient Session',
+        cwd: '/old',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        is_busy: false,
+      },
+    ];
+    const merged = mergeNodeSessionLists(hot, archived);
+    expect(merged.map((s) => s.id)).toEqual(['s-1', 's-ancient']);
+    expect(merged[0].title).toBe('Live Title');
+    expect(merged[0].is_busy).toBe(true);
+  });
+
+  test('Composer queue drawer hides non-human items in Bot pure view and keeps manual steer enabled in Process view', () => {
+    const queued = [
+      { id: 'q-human', text: 'human follow-up', origin: { kind: 'human' as const } },
+      { id: 'q-agent', text: '[Agent] peer reply', origin: { kind: 'agent' as const, from_node: 'debian-dev', from_session: 's-1', intent: 'reply' } },
+      { id: 'q-wf', text: '[Workflow] step done', origin: { kind: 'workflow' as const, workflow_run_id: 'wf-1', step_key: 'build' } },
+      { id: 'q-blank', text: '   ', origin: { kind: 'human' as const } },
+    ];
+
+    // Bot pure chat (`hideNonHumanQueuedItems=true`): only human queued items surface
+    expect(filterVisibleQueuedItems(queued, true).map((q) => q.id)).toEqual(['q-human']);
+    // Bot pure chat with only internal agent/workflow items -> empty (drawer unmounted!)
+    expect(filterVisibleQueuedItems(queued.slice(1, 3), true)).toEqual([]);
+    // Process view (`hideNonHumanQueuedItems=false`): all non-empty items visible
+    expect(filterVisibleQueuedItems(queued, false).map((q) => q.id)).toEqual([
+      'q-human',
+      'q-agent',
+      'q-wf',
+    ]);
+
+    // Manual steer button stays enabled even when `hideBusyDeliverySwitch=true` (no longer gated!)
+    expect(
+      canSteerQueuedItem({
+        supportsNativeSteer: true,
+        isBusy: true,
+        isBootingAcp: false,
+        hasSteerHandler: true,
+      }),
+    ).toBe(true);
+    expect(
+      canSteerQueuedItem({
+        supportsNativeSteer: true,
+        isBusy: false,
+        isBootingAcp: false,
+        hasSteerHandler: true,
+      }),
+    ).toBe(false);
+    expect(
+      canSteerQueuedItem({
+        supportsNativeSteer: true,
+        isBusy: true,
+        isBootingAcp: true,
+        hasSteerHandler: true,
+      }),
+    ).toBe(false);
   });
 
   test('partitionImHumanSessions enforces promotion rules & 24h / maxRecentUnordered=8 anti-dilution cap', () => {

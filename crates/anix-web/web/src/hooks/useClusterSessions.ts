@@ -19,6 +19,44 @@ export function parseIsoMs(iso: string | undefined | null): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+/**
+ * Merge a node's real-time hot sessions with lazily-fetched archived (`include_archived=1`)
+ * sessions. Live hot metadata always wins for any overlapping session ID so busy/unread/open
+ * state stays authoritative while older dormant sessions appear seamlessly in Directory / Cmd+K.
+ */
+export function mergeNodeSessionLists(
+  hot: readonly SessionListItem[],
+  archived: readonly SessionListItem[],
+): SessionListItem[] {
+  if (archived.length === 0) return [...hot];
+  if (hot.length === 0) return [...archived];
+  const seen = new Set<string>();
+  const out: SessionListItem[] = [];
+  for (const s of hot) {
+    seen.add(s.id);
+    out.push(s);
+  }
+  for (const s of archived) {
+    if (seen.has(s.id)) continue;
+    seen.add(s.id);
+    out.push(s);
+  }
+  return out;
+}
+
+/**
+ * Gate on-demand `include_archived=1` history loading so default Pure IM mode sends 0 archive
+ * requests and only triggers when entering Directory view or opening Cmd+K.
+ */
+export function shouldLoadArchivedClusterSessions(params: {
+  authRequired: boolean;
+  conversationsListMode: 'im' | 'directory';
+  commandPaletteOpen: boolean;
+}): boolean {
+  if (params.authRequired) return false;
+  return params.conversationsListMode === 'directory' || params.commandPaletteOpen;
+}
+
 export function isAutomatedSubsession(s: SessionListItem): boolean {
   return Boolean(
     s.parent_session_id?.trim() || s.delegated_by?.trim() || s.muted_in_sidebar,
@@ -257,6 +295,12 @@ export function useClusterSessions(
   streamLive = false,
 ) {
   const [remoteByNode, setRemoteByNode] = useState<Record<string, SessionListItem[]>>({});
+  const [archivedByNode, setArchivedByNode] = useState<Record<string, SessionListItem[]>>({});
+  const [archivedLoading, setArchivedLoading] = useState(false);
+  const [archivedSyncProgress, setArchivedSyncProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [syncProgress, setSyncProgress] = useState<{ done: number; total: number } | null>(null);
   const [windowNowMs, setWindowNowMs] = useState<number>(() => Date.now());
   useEffect(() => {
@@ -266,6 +310,9 @@ export function useClusterSessions(
   const inflightRef = useRef(false);
   const pendingForceRef = useRef(false);
   const pageOffsetRef = useRef(0);
+  const archivedInflightRef = useRef<Promise<void> | null>(null);
+  const archivedLoadedAtRef = useRef<number>(0);
+  const archivedLoadedTargetKeyRef = useRef<string>('');
   const activeNodeIdRef = useRef<string | null>(activeNodeId);
   activeNodeIdRef.current = activeNodeId;
   const gatewaysRef = useRef<GlobalMeshNode[]>(gateways);
@@ -274,11 +321,13 @@ export function useClusterSessions(
   enabledRef.current = enabled;
   const selectedHiveNodeIdRef = useRef<string | null>(selectedHiveNodeId);
   selectedHiveNodeIdRef.current = selectedHiveNodeId;
+  const localGatewayIdRef = useRef<string>('local');
 
   const localGatewayId = useMemo(
     () => gateways.find((g) => g.is_local)?.id ?? localNodeIdFallback ?? 'local',
     [gateways, localNodeIdFallback],
   );
+  localGatewayIdRef.current = localGatewayId;
 
   // Persist loaded live sessions for the current active node into the cross-node cache so
   // switching away to another node never wipes the previous node's sessions from the sidebar.
@@ -508,10 +557,186 @@ export function useClusterSessions(
 
   const refreshClusterSessions = useCallback(() => pollRemote(true), [pollRemote]);
 
+  // On-demand lazy loader for full archived history (`?include_archived=1`), strictly gated to
+  // Directory view and Cmd+K so Pure IM mode incurs 0 archive requests. Deduplicates concurrent
+  // calls, caches across re-opens, leverages HTTP ETag `304 Not Modified`, and never pollutes
+  // hot `sessionsByNode` / `allClusterSessions`.
+  const loadArchivedClusterSessions = useCallback(
+    async (opts?: { force?: boolean }) => {
+      const force = Boolean(opts?.force);
+      if (archivedInflightRef.current) {
+        return archivedInflightRef.current;
+      }
+
+      const onlineWb = gatewaysRef.current.filter((g) => isOnlineWorkbenchGateway(g));
+      const targets: Array<{ id: string; hostNodeId: string | null }> = [];
+      const seenTarget = new Set<string>();
+
+      const liveHostId = activeNodeIdRef.current ?? localGatewayIdRef.current;
+      if (onlineWb.length === 0) {
+        if (liveHostId) {
+          targets.push({ id: liveHostId, hostNodeId: activeNodeIdRef.current });
+          seenTarget.add(liveHostId);
+        }
+      } else {
+        for (const gw of onlineWb) {
+          if (seenTarget.has(gw.id)) continue;
+          seenTarget.add(gw.id);
+          targets.push({ id: gw.id, hostNodeId: gw.is_local ? null : gw.id });
+        }
+        if (liveHostId && !seenTarget.has(liveHostId)) {
+          targets.unshift({ id: liveHostId, hostNodeId: activeNodeIdRef.current });
+          seenTarget.add(liveHostId);
+        }
+      }
+
+      if (targets.length === 0) return;
+
+      const curTargetsKey = targets
+        .map((t) => `${t.id}:${t.hostNodeId ?? '__local__'}`)
+        .sort()
+        .join('|');
+      const ARCHIVE_CACHE_TTL_MS = 30_000;
+      if (
+        !force &&
+        archivedLoadedAtRef.current > 0 &&
+        archivedLoadedTargetKeyRef.current === curTargetsKey &&
+        Date.now() - archivedLoadedAtRef.current < ARCHIVE_CACHE_TTL_MS
+      ) {
+        return;
+      }
+
+      const run = (async () => {
+        setArchivedLoading(true);
+        setArchivedSyncProgress({ done: 0, total: targets.length });
+        try {
+          const next: Record<string, SessionListItem[]> = {};
+          const CONCURRENCY = 4;
+          let cursor = 0;
+          let done = 0;
+
+          const worker = async () => {
+            while (cursor < targets.length) {
+              const idx = cursor++;
+              const target = targets[idx];
+              try {
+                const list = await fetchSessions(target.hostNodeId, { includeArchived: true });
+                next[target.id] = list;
+              } catch {
+                // Keep previously cached archive entries for transient node timeouts.
+              } finally {
+                done += 1;
+                setArchivedSyncProgress({ done, total: targets.length });
+              }
+            }
+          };
+
+          await Promise.all(
+            Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker()),
+          );
+
+          if (Object.keys(next).length > 0) {
+            setArchivedByNode((prev) => ({ ...prev, ...next }));
+            archivedLoadedAtRef.current = Date.now();
+            archivedLoadedTargetKeyRef.current = curTargetsKey;
+          }
+        } finally {
+          setArchivedLoading(false);
+          setArchivedSyncProgress(null);
+          archivedInflightRef.current = null;
+        }
+      })();
+
+      archivedInflightRef.current = run;
+      return run;
+    },
+    [],
+  );
+
+  const evictArchivedSession = useCallback(
+    (hostNodeId: string | null, sessionId: string) => {
+      const targetNodeId = hostNodeId ?? localGatewayIdRef.current;
+      setArchivedByNode((prev) => {
+        const list = prev[targetNodeId];
+        if (!list || !list.some((s) => s.id === sessionId)) return prev;
+        return {
+          ...prev,
+          [targetNodeId]: list.filter((s) => s.id !== sessionId),
+        };
+      });
+    },
+    [],
+  );
+
+  // Merged hot + archived cluster sessions exclusively for Directory view and Cmd+K.
+  const allClusterSessionsWithArchived = useMemo<ClusterSessionEntry[]>(() => {
+    const archivedKeys = Object.keys(archivedByNode);
+    if (archivedKeys.length === 0) return allClusterSessions;
+
+    const out: ClusterSessionEntry[] = [];
+    const seenNodes = new Set<string>();
+    const liveHostId = activeNodeId ?? localGatewayId;
+    const liveIsLocal = activeNodeId === null;
+
+    if (liveHostId) {
+      seenNodes.add(liveHostId);
+      const list = mergeNodeSessionLists(
+        sessionsByNode[liveHostId] ?? [],
+        archivedByNode[liveHostId] ?? [],
+      );
+      for (const session of list) {
+        out.push({
+          hostNodeId: activeNodeId,
+          nodeId: liveHostId,
+          isLocal: liveIsLocal,
+          session,
+        });
+      }
+    }
+
+    for (const gw of gateways) {
+      if (!isOnlineWorkbenchGateway(gw)) continue;
+      if (seenNodes.has(gw.id)) continue;
+      seenNodes.add(gw.id);
+      const list = mergeNodeSessionLists(
+        sessionsByNode[gw.id] ?? [],
+        archivedByNode[gw.id] ?? [],
+      );
+      for (const session of list) {
+        out.push({
+          hostNodeId: gw.is_local ? null : gw.id,
+          nodeId: gw.id,
+          isLocal: Boolean(gw.is_local),
+          session,
+        });
+      }
+    }
+
+    out.sort(
+      (a, b) =>
+        parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at) ||
+        a.nodeId.localeCompare(b.nodeId) ||
+        a.session.id.localeCompare(b.session.id),
+    );
+    return out;
+  }, [
+    archivedByNode,
+    allClusterSessions,
+    activeNodeId,
+    localGatewayId,
+    gateways,
+    sessionsByNode,
+  ]);
+
   return {
     localGatewayId,
     sessionsByNode,
     allClusterSessions,
+    allClusterSessionsWithArchived,
+    archivedLoading,
+    archivedSyncProgress,
+    loadArchivedClusterSessions,
+    evictArchivedSession,
     activeAgentsByNode,
     totalActiveAgents,
     syncProgress,

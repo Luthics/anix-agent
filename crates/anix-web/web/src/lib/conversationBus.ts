@@ -295,129 +295,151 @@ export function collectConversationProviderPlugins(
   return out;
 }
 
+export interface TwoSectionImRoster {
+  pinned: UnifiedRosterEntry[];
+  recent: UnifiedRosterEntry[];
+}
+
 /**
- * Merge native Always-On Bots, plugin-provided conversations, and promoted human sessions
- * into one unified, fixed-order IM roster sharing `PeerStore ui_prefs/bot_order` drag-to-reorder
- * persistence.
+ * Resolve the true last-message / activity timestamp (ms) used to sort unpinned conversations
+ * in strict reverse-chronological order (never jumping solely on read/unread flips).
  *
- * Default order (when not present in `customOrder`):
- *   `staticBots` -> `staticPluginConvs` -> `primarySessions` (sorted `updated_at desc`).
- * When `customOrder` exists, sorts uniformly by `orderRank` across all 3 types with zero jumping.
+ * - Native Bot: `last_message_at` -> fallback `bot.last_wake_at` -> `bot.created_at`.
+ * - Plugin external conversation: `conversation.last_message_at`.
+ * - Human session: `session.updated_at`.
+ */
+export function unifiedEntryTimestampMs(entry: UnifiedRosterEntry): number {
+  if (entry.type === 'bot') {
+    const item = entry.bot.item;
+    return (
+      parseIsoMs(item.last_message_at) ||
+      parseIsoMs(item.bot.last_wake_at) ||
+      parseIsoMs(item.bot.created_at)
+    );
+  }
+  if (entry.type === 'plugin_conv') {
+    return parseIsoMs(entry.conv.conversation.last_message_at);
+  }
+  return parseIsoMs(entry.entry.session.updated_at);
+}
+
+/**
+ * Partition native Bots, plugin external conversations, and human sessions into the classic
+ * two-section WeChat / Telegram IM layout:
+ * - `pinned`: strictly follows `pinnedOrder` (`ui_prefs/im_pinned`), never jumps on activity;
+ *   only this section supports drag-to-reorder.
+ * - `recent`: all unpinned conversations across all 3 types sorted strictly by real
+ *   last-message/activity timestamp descending, with deterministic `orderKey` tie-break.
+ */
+export function buildTwoSectionImRoster(
+  bots: readonly ClusterBotEntry[],
+  pluginConvs: readonly PluginConversationItem[],
+  primarySessions: readonly ClusterSessionEntry[],
+  pinnedOrder: readonly string[],
+  localGatewayId?: string | null,
+): TwoSectionImRoster {
+  const pinnedRank = new Map<string, number>();
+  for (let i = 0; i < pinnedOrder.length; i += 1) {
+    const norm = normalizeBotOrderKey(pinnedOrder[i], localGatewayId);
+    if (norm && !pinnedRank.has(norm)) {
+      pinnedRank.set(norm, i);
+    }
+  }
+
+  const allEntries: UnifiedRosterEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const bot of bots) {
+    const raw = canonicalBotOrderKey(bot);
+    const orderKey = normalizeBotOrderKey(raw, localGatewayId) ?? raw;
+    if (seenKeys.has(orderKey)) continue;
+    seenKeys.add(orderKey);
+    allEntries.push({ type: 'bot', orderKey, bot });
+  }
+
+  for (const conv of pluginConvs) {
+    const orderKey = normalizeBotOrderKey(conv.orderKey, localGatewayId) ?? conv.orderKey;
+    if (seenKeys.has(orderKey)) continue;
+    seenKeys.add(orderKey);
+    allEntries.push({ type: 'plugin_conv', orderKey, conv });
+  }
+
+  for (const entry of primarySessions) {
+    const raw = canonicalSessionOrderKey(entry.nodeId, entry.session.id);
+    const orderKey = normalizeBotOrderKey(raw, localGatewayId) ?? raw;
+    if (seenKeys.has(orderKey)) continue;
+    seenKeys.add(orderKey);
+    allEntries.push({ type: 'session', orderKey, entry });
+  }
+
+  const pinned: UnifiedRosterEntry[] = [];
+  const recent: UnifiedRosterEntry[] = [];
+
+  for (const entry of allEntries) {
+    if (pinnedRank.has(entry.orderKey)) {
+      pinned.push(entry);
+    } else {
+      recent.push(entry);
+    }
+  }
+
+  pinned.sort(
+    (a, b) =>
+      (pinnedRank.get(a.orderKey) ?? Number.MAX_SAFE_INTEGER) -
+        (pinnedRank.get(b.orderKey) ?? Number.MAX_SAFE_INTEGER) ||
+      a.orderKey.localeCompare(b.orderKey),
+  );
+
+  recent.sort(
+    (a, b) =>
+      unifiedEntryTimestampMs(b) - unifiedEntryTimestampMs(a) ||
+      a.orderKey.localeCompare(b.orderKey),
+  );
+
+  return { pinned, recent };
+}
+
+/**
+ * Flat view of the two-section IM roster (`[...pinned, ...recent]`).
  */
 export function mergeUnifiedConversationsRoster(
   bots: readonly ClusterBotEntry[],
   pluginConvs: readonly PluginConversationItem[],
   primarySessions: readonly ClusterSessionEntry[],
-  customOrder: readonly string[],
+  pinnedOrder: readonly string[],
   localGatewayId?: string | null,
 ): UnifiedRosterEntry[] {
-  const orderRank = new Map<string, number>();
-  for (let i = 0; i < customOrder.length; i += 1) {
-    const norm = normalizeBotOrderKey(customOrder[i], localGatewayId);
-    if (norm && !orderRank.has(norm)) {
-      orderRank.set(norm, i);
-    }
-  }
-
-  const staticBots: UnifiedRosterEntry[] = bots.map((bot) => {
-    const raw = canonicalBotOrderKey(bot);
-    return {
-      type: 'bot',
-      orderKey: normalizeBotOrderKey(raw, localGatewayId) ?? raw,
-      bot,
-    };
-  });
-
-  const sortedPluginConvs = [...pluginConvs].sort((a, b) => {
-    const pCmp = a.pluginId.localeCompare(b.pluginId);
-    if (pCmp !== 0) return pCmp;
-    return a.conversation.id.localeCompare(b.conversation.id);
-  });
-  const staticConvs: UnifiedRosterEntry[] = sortedPluginConvs.map((conv) => ({
-    type: 'plugin_conv',
-    orderKey: normalizeBotOrderKey(conv.orderKey, localGatewayId) ?? conv.orderKey,
-    conv,
-  }));
-
-  const sortedSessions = [...primarySessions].sort(compareSessionsByUpdatedDesc);
-  const staticSessions: UnifiedRosterEntry[] = sortedSessions.map((entry) => {
-    const raw = canonicalSessionOrderKey(entry.nodeId, entry.session.id);
-    return {
-      type: 'session',
-      orderKey: normalizeBotOrderKey(raw, localGatewayId) ?? raw,
-      entry,
-    };
-  });
-
-  const combined: UnifiedRosterEntry[] = [...staticBots, ...staticConvs, ...staticSessions];
-  if (orderRank.size === 0) return combined;
-
-  const naturalIdx = new Map<string, number>();
-  for (let i = 0; i < combined.length; i += 1) {
-    naturalIdx.set(combined[i].orderKey, i);
-  }
-
-  return [...combined].sort((a, b) => {
-    const ra = orderRank.get(a.orderKey);
-    const rb = orderRank.get(b.orderKey);
-    if (ra !== undefined && rb !== undefined) return ra - rb;
-    if (ra !== undefined) return -1;
-    if (rb !== undefined) return 1;
-    return (naturalIdx.get(a.orderKey) ?? 0) - (naturalIdx.get(b.orderKey) ?? 0);
-  });
+  const { pinned, recent } = buildTwoSectionImRoster(
+    bots,
+    pluginConvs,
+    primarySessions,
+    pinnedOrder,
+    localGatewayId,
+  );
+  return [...pinned, ...recent];
 }
 
 /**
- * Build global canonical order keys covering offline/hidden persisted keys + all active unified
- * roster entries (native Bots + plugin conversations + promoted human sessions) before committing
- * a drag reorder.
+ * Build canonical pinned keys covering offline/hidden persisted pinned keys + currently visible
+ * pinned entries before committing a pinned-zone drag reorder.
  */
 export function buildUnifiedGlobalOrderKeys(
-  persistedOrder: readonly string[],
-  unifiedEntries: readonly UnifiedRosterEntry[],
+  persistedPinned: readonly string[],
+  pinnedEntries: readonly UnifiedRosterEntry[],
   localGatewayId?: string | null,
 ): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const raw of persistedOrder) {
+  for (const raw of persistedPinned) {
     const k = normalizeBotOrderKey(raw, localGatewayId);
     if (!k || seen.has(k)) continue;
     seen.add(k);
     out.push(k);
   }
-  for (const entry of unifiedEntries) {
+  for (const entry of pinnedEntries) {
     if (seen.has(entry.orderKey)) continue;
     seen.add(entry.orderKey);
     out.push(entry.orderKey);
-  }
-  return out;
-}
-
-/**
- * Trim trailing auto-surfaced `:sess:` keys that were never explicitly persisted and were not
- * dragged by the user, so reordering two Bots never accidentally locks untouched 24h sessions
- * into `customOrder` permanently.
- */
-export function pruneTrailingAutoSessionOrderKeys(
-  nextOrder: readonly string[],
-  persistedOrder: readonly string[],
-  draggedKey: string,
-  localGatewayId?: string | null,
-): string[] {
-  const persistedSet = new Set<string>();
-  for (const raw of persistedOrder) {
-    const norm = normalizeBotOrderKey(raw, localGatewayId);
-    if (norm) persistedSet.add(norm);
-  }
-  const normDragged = normalizeBotOrderKey(draggedKey, localGatewayId) ?? draggedKey;
-  const out = [...nextOrder];
-  while (out.length > 0) {
-    const tail = out[out.length - 1];
-    if (isSessionOrderKey(tail) && tail !== normDragged && !persistedSet.has(tail)) {
-      out.pop();
-    } else {
-      break;
-    }
   }
   return out;
 }

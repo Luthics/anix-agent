@@ -61,7 +61,11 @@ import {
   type JustSentDraftGuard,
 } from '../lib/draftSync';
 import { useI18n } from '../lib/i18n';
-import { resolveComposerDelivery } from '../lib/composerDelivery';
+import {
+  canSteerQueuedItem,
+  filterVisibleQueuedItems,
+  resolveComposerDelivery,
+} from '../lib/composerDelivery';
 import {
   broadcastPluginEvent,
   buildPopoverContextMessage,
@@ -130,8 +134,10 @@ interface ComposerProps {
   sendKeyMode?: SendKeyMode;
   /** Default delivery mode when sending while the worker is busy (`queue` for regular chat, `steer` for Bot chat). */
   defaultBusyDelivery?: PromptDelivery;
-  /** Hide redundant steer/queue switch buttons in queued items when the surface sends via direct steer by default. */
+  /** Hide redundant steer/queue switch buttons in composer footer when the surface sends via direct steer by default. */
   hideBusyDeliverySwitch?: boolean;
+  /** Hide non-human (`agent` / `subagent` / `workflow`) queued items in Bot pure conversation view while keeping them visible in Process (`full`) view. */
+  hideNonHumanQueuedItems?: boolean;
   externalInsert?: { id: number; text: string; mode: 'quote' | 'insert' | 'replace' } | null;
   onConsumeExternalInsert?: () => void;
   /** Hide agent-only controls (model, effort, policy, folder tray, context dock) for plugin-provided human/external-bot conversations. */
@@ -263,7 +269,8 @@ export function Composer({
   onToggleVisualUi,
   sendKeyMode = 'mod_enter',
   defaultBusyDelivery = 'queue',
-  hideBusyDeliverySwitch = false,
+  hideBusyDeliverySwitch: _hideBusyDeliverySwitch = false,
+  hideNonHumanQueuedItems = false,
   externalInsert = null,
   onConsumeExternalInsert,
   externalConversation = false,
@@ -778,7 +785,12 @@ export function Composer({
     () => (focusedWorker?.queued_prompts ?? []).filter((q) => q.text.trim().length > 0),
     [focusedWorker?.queued_prompts],
   );
+  const visibleQueuedItems = useMemo<QueuedPromptSnapshot[]>(
+    () => filterVisibleQueuedItems(queuedItems, hideNonHumanQueuedItems),
+    [queuedItems, hideNonHumanQueuedItems],
+  );
   const hasQueuedMessages = queuedItems.length > 0;
+  const hasVisibleQueuedMessages = visibleQueuedItems.length > 0;
 
   // Strictly capability-driven model catalog: never leak native models into ACP sessions!
   // For cold/dormant ACP sessions whose worker has not booted yet, fall back to cached
@@ -2223,7 +2235,7 @@ export function Composer({
   );
 
   const showTrayContainer =
-    !externalConversation && (!isMobile || showPlanDrawer || hasQueuedMessages);
+    !externalConversation && (!isMobile || showPlanDrawer || hasVisibleQueuedMessages);
 
   return (
     <div
@@ -2234,7 +2246,7 @@ export function Composer({
       {/* Unified tucked top shelf: optional Plan Drawer + Queue Drawer + Desktop Device/Folder bar */}
       {showTrayContainer && (
       <div
-        className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}${showPlanDrawer ? ' has-plan' : ''}`}
+        className={`anix-composer-tray${hasVisibleQueuedMessages ? ' has-queue' : ''}${showPlanDrawer ? ' has-plan' : ''}`}
       >
         {showPlanDrawer && planSummary && (
           <div className={`anix-plan-drawer${planExpanded ? ' expanded' : ''}`}>
@@ -2291,23 +2303,23 @@ export function Composer({
             {planExpanded && <PlanChecklist steps={planSteps} />}
           </div>
         )}
-        {hasQueuedMessages && (
+        {hasVisibleQueuedMessages && (
           <div
-            className={`anix-queue-drawer${queuedItems.length > 5 && !openQueueMenuId ? ' scrollable' : ''}`}
+            className={`anix-queue-drawer${visibleQueuedItems.length > 5 && !openQueueMenuId ? ' scrollable' : ''}`}
             role="status"
             aria-live="polite"
+            data-testid="composer-queue-drawer"
           >
-            {queuedItems.map((item) => {
+            {visibleQueuedItems.map((item) => {
               const rowBusy = Boolean(busyQueueIds[item.id] || busyQueueIds['__all__']);
               const menuOpen = openQueueMenuId === item.id;
               const isHumanItem = item.origin?.kind === 'human';
-              const canSteerItem = Boolean(
-                !hideBusyDeliverySwitch &&
-                  supportsNativeSteer &&
-                  isBusy &&
-                  !isBootingAcp &&
-                  onSteerQueued,
-              );
+              const canSteerItem = canSteerQueuedItem({
+                supportsNativeSteer,
+                isBusy,
+                isBootingAcp,
+                hasSteerHandler: Boolean(onSteerQueued),
+              });
               const originKind =
                 item.origin?.kind === 'subagent' && item.origin.event === 'approval_required'
                   ? 'approval'

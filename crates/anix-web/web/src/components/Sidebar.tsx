@@ -110,6 +110,7 @@ interface SidebarProps {
   onChangeSidebarViewMode: (mode: SidebarViewMode) => void;
   clusterSessions: ClusterSessionEntry[];
   syncProgress: { done: number; total: number } | null;
+  archivedLoading?: boolean;
   onOpenCommandPalette: () => void;
   onSwitchLocalNode: () => void;
   host: HostInfo | null;
@@ -244,6 +245,7 @@ export function Sidebar({
   onChangeSidebarViewMode,
   clusterSessions,
   syncProgress,
+  archivedLoading = false,
   onOpenCommandPalette,
   onSwitchLocalNode: _onSwitchLocalNode,
   host,
@@ -1736,21 +1738,34 @@ export function Sidebar({
         </div>
 
         {/* Subtle default-OFF filter to surface Bot underlying & delegated subagent sessions in Directory view */}
-        {onToggleIncludeBotInternals && (
+        {(onToggleIncludeBotInternals || archivedLoading) && (
           <div className="anix-dir-internals-bar">
-            <button
-              type="button"
-              data-testid="dir-toggle-bot-internals"
-              className={`anix-dir-internals-pill${includeBotInternals ? ' active' : ''}`}
-              aria-pressed={includeBotInternals}
-              onClick={onToggleIncludeBotInternals}
-            >
-              <Bot size={11.5} />
-              <span>{t('conv.dir_include_bot_internals')}</span>
-              {!includeBotInternals && hiddenBotInternalsCount > 0 && (
-                <span className="anix-dir-internals-cnt">{hiddenBotInternalsCount}</span>
-              )}
-            </button>
+            {onToggleIncludeBotInternals && (
+              <button
+                type="button"
+                data-testid="dir-toggle-bot-internals"
+                className={`anix-dir-internals-pill${includeBotInternals ? ' active' : ''}`}
+                aria-pressed={includeBotInternals}
+                onClick={onToggleIncludeBotInternals}
+              >
+                <Bot size={11.5} />
+                <span>{t('conv.dir_include_bot_internals')}</span>
+                {!includeBotInternals && hiddenBotInternalsCount > 0 && (
+                  <span className="anix-dir-internals-cnt">{hiddenBotInternalsCount}</span>
+                )}
+              </button>
+            )}
+            {archivedLoading && (
+              <span
+                className="anix-dir-archived-loading"
+                data-testid="dir-archived-loading"
+                role="status"
+                aria-live="polite"
+              >
+                <Loader2 size={11} className="anix-spin" />
+                <span>{t('conv.loading_archived')}</span>
+              </span>
+            )}
           </div>
         )}
 

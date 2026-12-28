@@ -1141,8 +1141,11 @@ export const EN_MESSAGES = {
   'conv.new_chat': 'New conversation',
   'conv.switch_to_directory': 'Switch to node & project directory view',
   'conv.switch_to_im': 'Switch to pure IM view',
-  'conv.older_section': 'Older conversations',
-  'conv.older_show_more': 'Show {count} more',
+  'conv.pin_to_top': 'Pin to top',
+  'conv.unpin': 'Unpin',
+  'conv.pinned_toast': 'Pinned to top',
+  'conv.unpinned_toast': 'Unpinned',
+  'conv.loading_archived': 'Loading earlier conversations…',
   'conv.dir_include_bot_internals': 'Include Bot & subagent internals',
 
   // Mobile-First Two-Tier Navigation & Compact Composer

@@ -5304,3 +5304,183 @@ async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
         restore_env("ANIX_TRIGGERS_CONFIG", prev_trig);
     }
 }
+
+#[tokio::test]
+async fn sessions_api_hot_trims_old_human_tail_while_include_archived_and_direct_get_keep_all() {
+    use workbench_core::models::now_unix_secs;
+    use workbench_core::session::{SessionMeta, save_session_meta};
+    use workbench_proto::unix_secs_to_rfc3339 as format_rfc3339_unix;
+
+    let harness = IsolatedHarness::new();
+    let app = build_router(harness.state(false, true));
+
+    let sessions_root = harness.engine.sessions_dir().join("legacy-proj");
+    fs::create_dir_all(&sessions_root).unwrap();
+    let now = now_unix_secs();
+
+    let make_meta = |sid: String, title: String, ts: String, source: Option<String>, dir: &std::path::Path| SessionMeta {
+        id: sid,
+        title,
+        cwd: harness.root.join("project"),
+        created_at: ts.clone(),
+        updated_at: ts,
+        agent_path: harness.root.join("default.agent"),
+        model: None,
+        provider: None,
+        reasoning_effort: None,
+        acp_profile: None,
+        acp_session_id: None,
+        acp_mode: None,
+        import_source: None,
+        external_session_id: None,
+        last_context_tokens: None,
+        last_context_max_tokens: None,
+        reply_seq: 1,
+        completion_seq: 1,
+        read_seq: 1,
+        manually_unread: false,
+        last_preview: None,
+        parent_session_id: None,
+        parent_node: None,
+        delegated_by: None,
+        workspace_mode: Some("direct".into()),
+        worktree_branch: None,
+        worktree_repo_root: None,
+        workflow_run_id: None,
+        workflow_step_key: None,
+        source,
+        muted_in_sidebar: false,
+        remote_children: Vec::new(),
+        visual_ui_spec_version: 0,
+        injected_contexts: std::collections::BTreeMap::new(),
+        auto_resume: None,
+        prev_session_id: None,
+        active_wal: dir.join("main.wal.jsonl"),
+        active_leaf: None,
+        approval_policy: ApprovalPolicy::Auto,
+    };
+
+    // Seed 15 old (>48h) cold human sessions + 1 old Bot session directly on disk.
+    for i in 0..15u64 {
+        let sid = format!("s-old-{i:02}");
+        let dir = sessions_root.join(&sid);
+        fs::create_dir_all(&dir).unwrap();
+        let ts = format_rfc3339_unix(now - (72 + i * 2) as i64 * 3600);
+        let meta = make_meta(sid, format!("Legacy Human {i:02}"), ts, None, &dir);
+        save_session_meta(&dir, &meta).unwrap();
+        fs::write(dir.join("main.wal.jsonl"), "{\"type\":\"branch_base\",\"ts\":\"2026-01-01T00:00:00Z\"}\n").unwrap();
+    }
+    {
+        let sid = "s-old-bot".to_owned();
+        let dir = sessions_root.join(&sid);
+        fs::create_dir_all(&dir).unwrap();
+        let ts = format_rfc3339_unix(now - 500 * 3600);
+        let meta = make_meta(sid, "Old Bot".into(), ts, Some("bot:ops".into()), &dir);
+        save_session_meta(&dir, &meta).unwrap();
+        fs::write(dir.join("main.wal.jsonl"), "{\"type\":\"branch_base\",\"ts\":\"2026-01-01T00:00:00Z\"}\n").unwrap();
+    }
+
+    // 1. Default GET /api/sessions returns hot subset: 8 newest old human + 1 bot = 9.
+    let resp_hot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_hot.status(), StatusCode::OK);
+    let hot_list: Vec<serde_json::Value> =
+        serde_json::from_slice(&resp_hot.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let hot_ids: std::collections::HashSet<String> = hot_list
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        hot_list.len(),
+        9,
+        "expected 8 floor humans + 1 bot, got {hot_ids:?}"
+    );
+    assert!(hot_ids.contains("s-old-bot"));
+    assert!(hot_ids.contains("s-old-00"));
+    assert!(hot_ids.contains("s-old-07"));
+    assert!(!hot_ids.contains("s-old-08"));
+    assert!(!hot_ids.contains("s-old-14"));
+
+    // 2. GET /api/sessions?include_archived=1 returns ALL 16 sessions and honors ETag 304.
+    let resp_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions?include_archived=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_all.status(), StatusCode::OK);
+    let all_etag = resp_all
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .expect("include_archived=1 must emit ETag");
+    let all_list: Vec<serde_json::Value> =
+        serde_json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(all_list.len(), 16);
+
+    let resp_all_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions?include_archived=1")
+                .header(header::IF_NONE_MATCH, &all_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_all_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3. Direct GET /api/sessions/{archived_id} succeeds AND promotes it into the hot list (`is_open=true`).
+    let resp_direct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/s-old-14")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_direct.status(), StatusCode::OK);
+
+    let resp_hot_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_hot_after.status(), StatusCode::OK);
+    let hot_after: Vec<serde_json::Value> = serde_json::from_slice(
+        &resp_hot_after.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert!(
+        hot_after
+            .iter()
+            .any(|v| v["id"] == "s-old-14" && v["is_open"] == true),
+        "opening an archived session must promote it to the hot list"
+    );
+}

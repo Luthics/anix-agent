@@ -71,6 +71,7 @@ interface CommandPaletteModalProps {
   gateways: GlobalMeshNode[];
   clusterSessions: ClusterSessionEntry[];
   syncProgress: { done: number; total: number } | null;
+  archivedLoading?: boolean;
   onRefreshSessions: () => Promise<void>;
   unreadNotifications: number;
   themePref: ThemePref;
@@ -172,6 +173,7 @@ export function CommandPaletteModal({
   gateways,
   clusterSessions,
   syncProgress,
+  archivedLoading = false,
   onRefreshSessions,
   unreadNotifications,
   themePref,
@@ -926,10 +928,14 @@ export function CommandPaletteModal({
             autoComplete="off"
             spellCheck={false}
           />
-          {syncProgress && (
-            <span className="anix-cmdk-sync-pill" title={t('cmdk.syncing_tip')}>
+          {(syncProgress || archivedLoading) && (
+            <span
+              className="anix-cmdk-sync-pill"
+              data-testid="cmdk-archived-loading"
+              title={archivedLoading ? t('conv.loading_archived') : t('cmdk.syncing_tip')}
+            >
               <Loader2 size={12} className="anix-spin" />
-              {syncProgress.done}/{syncProgress.total}
+              {syncProgress ? `${syncProgress.done}/${syncProgress.total}` : t('conv.loading_archived')}
             </span>
           )}
           {rawQuery && (

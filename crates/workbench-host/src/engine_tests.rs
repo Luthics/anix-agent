@@ -2283,3 +2283,143 @@ fn direct_steer_commits_to_timeline_immediately_and_handles_race_and_mixed_queue
     engine.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn hot_sessions_filter_keeps_live_bot_48h_and_floor_8_while_trimming_old_human_tail() {
+    use workbench_proto::unix_secs_to_rfc3339 as format_rfc3339_unix;
+
+    let now_unix = workbench_proto::parse_rfc3339_unix("2026-12-28T12:00:00Z").unwrap() as u64;
+    let mk = |id: &str, age_hours: u64| SessionListItem {
+        id: id.into(),
+        title: format!("Session {id}"),
+        cwd: "/work/proj".into(),
+        is_current_project: true,
+        created_at: format_rfc3339_unix((now_unix - age_hours * 3600) as i64),
+        updated_at: format_rfc3339_unix((now_unix - age_hours * 3600) as i64),
+        model: None,
+        provider: None,
+        acp_profile: None,
+        acp_session_id: None,
+        import_source: None,
+        parent_session_id: None,
+        parent_node: None,
+        delegated_by: None,
+        workspace_mode: None,
+        policy: Some(ApprovalPolicy::Auto),
+        acp_mode: None,
+        worktree_branch: None,
+        worktree_repo_root: None,
+        workflow_run_id: None,
+        workflow_step_key: None,
+        source: None,
+        muted_in_sidebar: false,
+        turn_count: 2,
+        is_open: false,
+        is_busy: false,
+        has_unread: false,
+        has_pending_approval: false,
+        has_pending_elicitation: false,
+        last_preview: None,
+        draft_preview: None,
+        active_activity: None,
+    };
+
+    // Case 1: 100 dormant >48h human sessions + 2 recent (<48h) human + 6 protected old flags
+    //         + 2 old bot sessions + 1 cold old subagent + 1 recent (<24h) subagent.
+    let mut items: Vec<SessionListItem> = Vec::new();
+    // 100 old (>48h) dormant human sessions inserted in deliberately non-monotonic order
+    // (age 72h .. 171h; newest 6 are old-000 .. old-005).
+    for i in (0..100).rev() {
+        items.push(mk(&format!("old-{i:03}"), 72 + i as u64));
+    }
+    // 2 recent (<48h) cold human sessions -> floor of 8 needs 6 newest old human sessions!
+    items.push(mk("recent-1", 10));
+    items.push(mk("recent-2", 40));
+
+    // 6 old (>48h) human sessions protected by live/actionable flags:
+    let mut s_open = mk("flag-open", 300);
+    s_open.is_open = true;
+    let mut s_busy = mk("flag-busy", 300);
+    s_busy.is_busy = true;
+    let mut s_unread = mk("flag-unread", 300);
+    s_unread.has_unread = true;
+    let mut s_approval = mk("flag-approval", 300);
+    s_approval.has_pending_approval = true;
+    let mut s_elicit = mk("flag-elicit", 300);
+    s_elicit.has_pending_elicitation = true;
+    let mut s_draft = mk("flag-draft", 300);
+    s_draft.draft_preview = Some("wip draft".into());
+    items.extend([s_open, s_busy, s_unread, s_approval, s_elicit, s_draft]);
+
+    // 2 old Bot-associated sessions (`source` or `workflow_run_id` starting with `bot:`):
+    let mut bot_src = mk("bot-by-source", 500);
+    bot_src.source = Some("bot:ops".into());
+    let mut bot_wf = mk("bot-by-wf", 500);
+    bot_wf.workflow_run_id = Some("bot:ops".into());
+    items.extend([bot_src, bot_wf]);
+
+    // Subagents: cold (>24h) excluded; recent (<24h) and draft-bearing kept.
+    let mut sub_cold = mk("sub-cold", 36);
+    sub_cold.parent_session_id = Some("old-000".into());
+    let mut sub_recent = mk("sub-recent", 12);
+    sub_recent.parent_session_id = Some("old-000".into());
+    let mut sub_draft = mk("sub-draft", 200);
+    sub_draft.delegated_by = Some("codex".into());
+    sub_draft.draft_preview = Some("draft".into());
+    items.extend([sub_cold, sub_recent, sub_draft]);
+
+    let hot = filter_hot_sessions(items, now_unix);
+    let hot_ids: HashSet<String> = hot.iter().map(|s| s.id.clone()).collect();
+
+    // Expected: 6 flag + 2 bot + 2 active subagents + 2 recent (<48h) + 6 padded old = 18 total.
+    assert_eq!(hot.len(), 18, "expected 18 hot sessions, got {hot_ids:?}");
+    for must_keep in [
+        "recent-1",
+        "recent-2",
+        "flag-open",
+        "flag-busy",
+        "flag-unread",
+        "flag-approval",
+        "flag-elicit",
+        "flag-draft",
+        "bot-by-source",
+        "bot-by-wf",
+        "sub-recent",
+        "sub-draft",
+        "old-000",
+        "old-001",
+        "old-002",
+        "old-003",
+        "old-004",
+        "old-005",
+    ] {
+        assert!(hot_ids.contains(must_keep), "missing hot session {must_keep}");
+    }
+    assert!(!hot_ids.contains("sub-cold"), "cold >24h subagent must be dropped");
+    assert!(!hot_ids.contains("old-006"), "7th older cold human must be trimmed");
+    assert!(!hot_ids.contains("old-099"), "oldest cold human must be trimmed");
+
+    // Case 2: >= 8 recent (<48h) cold human sessions -> keep ALL recent, pad 0 older sessions.
+    let mut plenty_recent: Vec<SessionListItem> = (0..10)
+        .map(|i| mk(&format!("r-{i:02}"), 1 + i as u64))
+        .collect();
+    for i in 0..25 {
+        plenty_recent.push(mk(&format!("o-{i:02}"), 60 + i as u64));
+    }
+    let hot2 = filter_hot_sessions(plenty_recent, now_unix);
+    assert_eq!(hot2.len(), 10);
+    assert!(hot2.iter().all(|s| s.id.starts_with("r-")));
+
+    // Case 3: Quiet node with 0 recent (<48h) sessions and 30 old sessions -> keeps exact top 8.
+    let quiet: Vec<SessionListItem> = (0..30)
+        .rev()
+        .map(|i| mk(&format!("q-{i:02}"), 100 + i as u64))
+        .collect();
+    let hot3 = filter_hot_sessions(quiet, now_unix);
+    let hot3_ids: HashSet<String> = hot3.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(hot3.len(), 8);
+    for i in 0..8 {
+        assert!(hot3_ids.contains(&format!("q-{i:02}")));
+    }
+    assert!(!hot3_ids.contains("q-08"));
+}

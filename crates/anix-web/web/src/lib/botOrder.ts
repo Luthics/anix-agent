@@ -4,9 +4,19 @@ export const BOT_ORDER_STORAGE_KEY = 'anix.bot_order.v1';
 export const BOT_ORDER_STORE_NS = 'ui_prefs';
 export const BOT_ORDER_STORE_KEY = 'bot_order';
 
+export const IM_PINNED_STORAGE_KEY = 'anix.im_pinned.v1';
+export const IM_PINNED_STORE_NS = 'ui_prefs';
+export const IM_PINNED_STORE_KEY = 'im_pinned';
+
 export interface PersistedBotOrderPayload {
   version: 1;
   order: string[];
+  updated_at: string;
+}
+
+export interface PersistedImPinnedPayload {
+  version: 1;
+  pinned: string[];
   updated_at: string;
 }
 
@@ -110,6 +120,91 @@ export function writeLocalBotOrder(order: readonly string[]): void {
   } catch {
     // ignore storage quota / private mode failures
   }
+}
+
+/**
+ * Parse and deduplicate a persisted `ui_prefs/im_pinned` value (`{ version: 1, pinned: [...] }`,
+ * `{ order: [...] }`, or plain `string[]`) covering Bots (`<node>:<botId>`), plugin conversations
+ * (`<node>:conv:<plugin>:<id>`), and human sessions (`<node>:sess:<sid>`).
+ */
+export function parseImPinnedValue(
+  raw: unknown,
+  localGatewayId?: string | null,
+): string[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { pinned?: unknown }).pinned)
+      ? (raw as { pinned: unknown[] }).pinned
+      : raw && typeof raw === 'object' && Array.isArray((raw as { order?: unknown }).order)
+        ? (raw as { order: unknown[] }).order
+        : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    const key = normalizeBotOrderKey(item, localGatewayId);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
+}
+
+export function buildImPinnedPayload(pinned: readonly string[]): PersistedImPinnedPayload {
+  return {
+    version: 1,
+    pinned: parseImPinnedValue(pinned),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export function readLocalImPinned(localGatewayId?: string | null): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(IM_PINNED_STORAGE_KEY);
+    if (!raw) return [];
+    return parseImPinnedValue(JSON.parse(raw), localGatewayId);
+  } catch {
+    return [];
+  }
+}
+
+export function writeLocalImPinned(pinned: readonly string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      IM_PINNED_STORAGE_KEY,
+      JSON.stringify(buildImPinnedPayload(pinned)),
+    );
+  } catch {
+    // ignore storage quota / private mode failures
+  }
+}
+
+/**
+ * Toggle a conversation key inside the ordered `im_pinned` list.
+ * Pinning inserts the conversation at the top of the pinned zone; unpinning removes it so it
+ * naturally falls back into the time-sorted recent zone.
+ */
+export function toggleImPinnedKey(
+  currentPinned: readonly string[],
+  rawKey: string,
+  localGatewayId?: string | null,
+): { next: string[]; pinned: boolean } {
+  const normalized = parseImPinnedValue(currentPinned, localGatewayId);
+  const key = normalizeBotOrderKey(rawKey, localGatewayId);
+  if (!key) {
+    return { next: normalized, pinned: false };
+  }
+  if (normalized.includes(key)) {
+    return {
+      next: normalized.filter((k) => k !== key),
+      pinned: false,
+    };
+  }
+  return {
+    next: [key, ...normalized],
+    pinned: true,
+  };
 }
 
 /**

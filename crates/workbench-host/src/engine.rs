@@ -2674,21 +2674,21 @@ impl WorkbenchEngine {
         (*result_arc).clone()
     }
 
-    /// List sessions for HTTP/WebUI surfaces.
+    /// List sessions for HTTP/WebUI/SSE/WS surfaces.
     ///
-    /// When `include_archived == false` (default), keeps ALL root conversations plus any open,
-    /// busy, unread, pending-approval, or recently active (< 24h) subagent/worktree runs, while
-    /// omitting older finished subagent runs so sidebar/Hive polling stays O(active) forever.
+    /// When `include_archived == true`, returns all persisted and open sessions (used on-demand by
+    /// Directory view, `Cmd+K`, and CLI `--all`).
+    /// When `include_archived == false` (default), trims dormant >48h cold human sessions (keeping
+    /// all active subagents, live/open/busy/unread/pending/draft sessions, Bot sessions, human
+    /// sessions updated within 48h, and a floor of the 8 newest cold human sessions) so cluster
+    /// SSE/WS/HTTP payloads stay slim forever.
     pub fn list_sessions_filtered(&self, include_archived: bool) -> Vec<SessionListItem> {
         let all = self.list_sessions();
         if include_archived {
             return all;
         }
         let now_unix = workbench_core::models::now_unix_secs().max(0) as u64;
-        let cutoff = now_unix.saturating_sub(24 * 3600);
-        all.into_iter()
-            .filter(|item| !is_cold_subagent_item(item, cutoff))
-            .collect()
+        filter_hot_sessions(all, now_unix)
     }
 
     fn compute_list_sessions(&self) -> Vec<SessionListItem> {
@@ -6677,8 +6677,10 @@ fn is_valid_acp_mode_request(wire_mode: &str, options: &[workbench_proto::ModeOp
 }
 
 use hydration::{
-    collect_git_diff, fuzzy_file_score, is_cold_subagent_item, seed_acp_capabilities_from_cache,
+    collect_git_diff, filter_hot_sessions, fuzzy_file_score, seed_acp_capabilities_from_cache,
 };
+#[cfg(test)]
+use hydration::is_cold_subagent_item;
 
 fn truncate_line(s: &str, max_chars: usize) -> String {
     let single = s
