@@ -1170,6 +1170,17 @@ export const EN_MESSAGES = {
   'composer.mobile_compact': 'Compact context',
   'composer.mobile_attach_image': 'Attach image',
   'composer.mobile_options_btn': 'Model & options',
+
+  // Generic Plugin UI Slots (Composer & Status Bar)
+  'slots.status_popover_empty': 'No items',
+  'slots.action_failed': 'Plugin action failed',
+  'slots.unsafe_endpoint': 'Blocked unsafe plugin endpoint',
+  'slots.prompt_submit': 'Run',
+  'slots.prompt_cancel': 'Cancel',
+  'slots.more_actions': 'More actions',
+  'slots.attach_files': 'Attach files',
+  'slots.upload_failed': 'File upload failed',
+  'slots.remove_attachment': 'Remove attachment',
 } as const;
 
 export type MsgKey = keyof typeof EN_MESSAGES;

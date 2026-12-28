@@ -27,6 +27,8 @@ import {
   type PluginCreateSessionPayload,
   type PluginNavigateTarget,
 } from './components/PluginHostView';
+import { PluginStatusBar } from './components/PluginStatusBar';
+import { validateInternalNavigatePath, type SlotWhenContext } from './lib/uiSlots';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
@@ -360,8 +362,12 @@ export function App() {
   const [composerExternalInsert, setComposerExternalInsert] = useState<{
     id: number;
     text: string;
-    mode: 'quote' | 'replace';
+    mode: 'quote' | 'insert' | 'replace';
   } | null>(null);
+  const [statusBarRefresh, setStatusBarRefresh] = useState<{
+    tick: number;
+    pluginId: string | null;
+  }>({ tick: 0, pluginId: null });
   const composerInsertSeqRef = useRef(0);
   const manuallyUnreadKeysRef = useRef<Set<string>>(new Set());
   const notifyPrevStateRef = useRef<Map<string, SessionNotifyPrevState>>(new Map());
@@ -1409,6 +1415,77 @@ export function App() {
     clusterEvents.pluginBadges,
     clusterEvents.lastPluginNotify,
     handlePluginNotify,
+  );
+
+  const triggerStatusBarRefresh = useCallback((pluginId?: string | null) => {
+    setStatusBarRefresh((prev) => ({
+      tick: prev.tick + 1,
+      pluginId: pluginId ?? null,
+    }));
+  }, []);
+
+  const handleNavigateInternalPath = useCallback(
+    (rawPath: string) => {
+      const cleanPath = validateInternalNavigatePath(rawPath);
+      if (!cleanPath) return;
+      const [pathname, hashPart] = cleanPath.split('#');
+      const route = parseAppRoute(pathname || '/', hashPart ? `#${hashPart}` : '');
+      const nextMobile = resolveInitialMobileNav(route);
+      setMobileTab(nextMobile.tab);
+      setMobileSurface(nextMobile.surface);
+      setSettingsModalOpen(false);
+      if (route.view === 'bots') {
+        setActiveView('bots');
+        setBotNodeId(route.nodeId);
+        setSelectedBotId(route.botId);
+        return;
+      }
+      if (route.view === 'schedules') {
+        setActiveView('schedules');
+        setScheduleNodeId(route.scheduleNodeId);
+        return;
+      }
+      if (route.view === 'hive') {
+        setActiveView('hive');
+        setSelectedHiveNodeId(route.selectedHiveNodeId);
+        return;
+      }
+      if (route.view === 'usage') {
+        setActiveView('usage');
+        setUsageNodeId(route.usageNodeId);
+        return;
+      }
+      if (route.view === 'workflows') {
+        setActiveView('workflows');
+        setWorkflowRunId(route.workflowRunId);
+        return;
+      }
+      if (route.view === 'tasks') {
+        setActiveView('tasks');
+        setTasksNodeId(route.tasksNodeId);
+        return;
+      }
+      if (route.view === 'plugin') {
+        handleSelectPlugin(route.pluginId, route.menuId, route.subpath);
+        return;
+      }
+      if (route.view === 'iot') {
+        setActiveView('chat');
+        setActiveLightNodeId(route.lightNodeId);
+        return;
+      }
+      setActiveView('chat');
+      setActiveLightNodeId(null);
+      if (route.nodeId !== activeNodeId) {
+        if (route.sessionId) {
+          primeTargetSession(route.nodeId, route.sessionId);
+        }
+        setActiveNodeId(route.nodeId);
+      } else if (route.sessionId) {
+        selectSession(route.sessionId);
+      }
+    },
+    [activeNodeId, handleSelectPlugin, primeTargetSession, selectSession],
   );
 
   const handlePluginNavigate = useCallback(
@@ -2796,6 +2873,26 @@ export function App() {
     t,
   ]);
 
+  const appSlotContext = useMemo<SlotWhenContext>(
+    () => ({
+      view: activeView,
+      isMobile,
+      hasSession: Boolean(snapshot),
+      hasBot: activeView === 'bots' && Boolean(selectedBotId),
+    }),
+    [activeView, isMobile, snapshot, selectedBotId],
+  );
+
+  // Trigger event-driven PluginStatusBar refresh on route/view transitions when any status bar plugin is installed.
+  const hasAnyStatusBarPlugin = useMemo(
+    () => installedPlugins.some((p) => Boolean(p.ui_slots?.status_bar?.path)),
+    [installedPlugins],
+  );
+  useEffect(() => {
+    if (!hasAnyStatusBarPlugin) return;
+    triggerStatusBarRefresh(null);
+  }, [hasAnyStatusBarPlugin, activeView, activeNodeId, selectedBotId, activePluginId, triggerStatusBarRefresh]);
+
   const composerElement = (
     variant: 'hero' | 'docked',
     overrides?: {
@@ -2861,6 +2958,31 @@ export function App() {
         }
         externalInsert={composerExternalInsert}
         onConsumeExternalInsert={() => setComposerExternalInsert(null)}
+        installedPlugins={installedPlugins}
+        slotContext={{
+          view: activeView,
+          isMobile,
+          hasSession: Boolean(effectiveSnapshot),
+          hasBot: activeView === 'bots' && Boolean(selectedBotId),
+        }}
+        activeBotId={activeView === 'bots' ? selectedBotId : null}
+        onRefreshStatusBar={triggerStatusBarRefresh}
+        onSlotNavigate={(target) => {
+          if (target.path) {
+            handleNavigateInternalPath(target.path);
+          } else if (target.view) {
+            handlePluginNavigate({
+              view: target.view,
+              botId: target.botId ?? null,
+              pluginId: target.pluginId ?? null,
+              menuId: target.menuId ?? null,
+              subpath: target.subpath ?? null,
+            });
+          } else if (target.pluginId) {
+            handleSelectPlugin(target.pluginId, target.menuId ?? null, target.subpath ?? null);
+          }
+        }}
+        onToast={pushToast}
         sending={sendingPrompt}
         onSyncDraft={syncSessionDraft}
         onSend={effectiveSnapshot ? handleSend : () => false}
@@ -3179,6 +3301,7 @@ export function App() {
   };
 
   return (
+    <div className="anix-app-shell">
     <div
       className={`anix-frame${railDragging || sidebarDragging ? ' is-resizing-col' : ''}${isMobile ? ' is-mobile' : ''}${showMobileBottomTabs ? ' has-mobile-tabs' : ''}`}
     >
@@ -3367,14 +3490,14 @@ export function App() {
             onRefreshPlugins={() => void refreshPlugins()}
             onOpenSession={handleOpenAgentSession}
             onCreateSession={(payload) => void handlePluginCreateSession(payload)}
-            onComposePrompt={(text) => {
+            onComposePrompt={(text, opts) => {
               setActiveLightNodeId(null);
               handleChangeView('chat');
               composerInsertSeqRef.current += 1;
               setComposerExternalInsert({
                 id: composerInsertSeqRef.current,
                 text,
-                mode: 'replace',
+                mode: opts?.mode === 'insert' ? 'insert' : 'replace',
               });
             }}
             onSetSubpath={(nextSub) => {
@@ -3384,6 +3507,8 @@ export function App() {
             onBadge={handlePluginBadge}
             onNotify={handlePluginNotify}
             onNavigate={handlePluginNavigate}
+            onNavigatePath={handleNavigateInternalPath}
+            onRefreshStatusBar={triggerStatusBarRefresh}
             onRecent={(item) =>
               recordRecent({
                 kind: 'plugin',
@@ -3906,17 +4031,6 @@ export function App() {
         </>
       )}
 
-      {showMobileBottomTabs && (
-        <MobileBottomTabs
-          activeTab={mobileTab}
-          onSelectTab={handleMobileSelectTab}
-          conversationsUnreadCount={conversationsUnreadCount}
-          pluginBadgeCount={pluginBadgeSummary.totalCount}
-          pluginBadgeDot={pluginBadgeSummary.hasDot}
-          moreUnreadCount={unreadNotifications}
-        />
-      )}
-
       <CreateBotModal
         open={createBotModalOpen}
         defaultHostNodeId={createBotDefaultNodeId}
@@ -4189,6 +4303,27 @@ export function App() {
           ))}
         </div>
       )}
+    </div>
+    <PluginStatusBar
+      installedPlugins={installedPlugins}
+      slotContext={appSlotContext}
+      activeNodeId={activeNodeId}
+      isMobile={isMobile}
+      refreshTick={statusBarRefresh.tick}
+      refreshTargetPluginId={statusBarRefresh.pluginId}
+      onNavigatePath={handleNavigateInternalPath}
+      onToast={pushToast}
+    />
+    {showMobileBottomTabs && (
+      <MobileBottomTabs
+        activeTab={mobileTab}
+        onSelectTab={handleMobileSelectTab}
+        conversationsUnreadCount={conversationsUnreadCount}
+        pluginBadgeCount={pluginBadgeSummary.totalCount}
+        pluginBadgeDot={pluginBadgeSummary.hasDot}
+        moreUnreadCount={unreadNotifications}
+      />
+    )}
     </div>
   );
 }

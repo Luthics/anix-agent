@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bot,
@@ -16,6 +16,7 @@ import {
   Loader2,
   MoreHorizontal,
   Network,
+  Paperclip,
   Pencil,
   Plus,
   Puzzle,
@@ -60,13 +61,40 @@ import {
 } from '../lib/draftSync';
 import { useI18n } from '../lib/i18n';
 import { resolveComposerDelivery } from '../lib/composerDelivery';
+import {
+  broadcastPluginEvent,
+  buildPopoverContextMessage,
+  parsePluginBridgeMessage,
+  registerPluginFrame,
+} from '../lib/pluginBridge';
+import {
+  detectHostTheme,
+  injectThemeIntoPluginDocument,
+  readHostPluginThemeTokens,
+} from '../lib/pluginTheme';
+import { renderSlotIcon } from '../lib/slotIcons';
+import {
+  buildIframeAllowAttr,
+  collectComposerActions,
+  collectComposerSlashCommands,
+  computeComposerAcceptAttr,
+  matchFileIngestPlugin,
+  partitionComposerActionsForMobile,
+  resolvePluginAssetUrl,
+  resolvePluginServiceUrl,
+  validateInternalNavigatePath,
+  type ResolvedComposerAction,
+  type SlotWhenContext,
+} from '../lib/uiSlots';
 import type { SendKeyMode } from '../hooks/useDisplayPrefs';
 import type {
   ApprovalPolicy,
   ContextBreakdownDto,
   GlobalMeshNode,
   HostInfo,
+  InstalledPluginDto,
   MentionCandidateDto,
+  PluginIngestedAttachment,
   PromptDelivery,
   QueuedPromptSnapshot,
   SessionSnapshot,
@@ -103,8 +131,27 @@ interface ComposerProps {
   defaultBusyDelivery?: PromptDelivery;
   /** Hide redundant steer/queue switch buttons in queued items when the surface sends via direct steer by default. */
   hideBusyDeliverySwitch?: boolean;
-  externalInsert?: { id: number; text: string; mode: 'quote' | 'replace' } | null;
+  externalInsert?: { id: number; text: string; mode: 'quote' | 'insert' | 'replace' } | null;
   onConsumeExternalInsert?: () => void;
+  /** Installed plugins for declarative `ui_slots` (composer_actions, composer_slash, composer_file_ingest). */
+  installedPlugins?: InstalledPluginDto[];
+  /** Current UI view context used to evaluate `ui_slots.*.when` expressions. */
+  slotContext?: SlotWhenContext;
+  /** Currently selected Bot ID (if viewing a Bot conversation). */
+  activeBotId?: string | null;
+  /** Notify PluginStatusBar to refresh immediately (`anix:refresh-status` or `refresh_status_bar: true`). */
+  onRefreshStatusBar?: (pluginId?: string | null) => void;
+  /** Navigate from a declarative composer slot action or popover iframe. */
+  onSlotNavigate?: (target: {
+    path?: string | null;
+    pluginId?: string | null;
+    menuId?: string | null;
+    view?: SlotWhenContext['view'] | null;
+    botId?: string | null;
+    subpath?: string | null;
+  }) => void;
+  /** Show a host toast message triggered by a plugin slot action or bridge message. */
+  onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   sending?: boolean;
   onSyncDraft?: (sessionId: string, text: string, nodeId: string | null) => void;
   onSend: (
@@ -216,6 +263,12 @@ export function Composer({
   hideBusyDeliverySwitch = false,
   externalInsert = null,
   onConsumeExternalInsert,
+  installedPlugins = [],
+  slotContext,
+  activeBotId = null,
+  onRefreshStatusBar,
+  onSlotNavigate,
+  onToast,
   sending = false,
   onSyncDraft,
   onSend,
@@ -241,13 +294,30 @@ export function Composer({
   const [text, setText] = useState(initialText);
   const [cursor, setCursor] = useState(initialText.length);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
+  const [pluginAttachments, setPluginAttachments] = useState<PluginIngestedAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [busySlotKey, setBusySlotKey] = useState<string | null>(null);
+  const [activeSlotPopover, setActiveSlotPopover] = useState<ResolvedComposerAction | null>(null);
+  const [activePostPrompt, setActivePostPrompt] = useState<{
+    entry: ResolvedComposerAction;
+    value: string;
+  } | null>(null);
   const [busyQueueIds, setBusyQueueIds] = useState<Record<string, boolean>>({});
   const [openQueueMenuId, setOpenQueueMenuId] = useState<string | null>(null);
   const [planExpanded, setPlanExpanded] = useState(false);
   const [planDrawerState, setPlanDrawerState] = useState(INITIAL_PLAN_DRAWER_STATE);
   const [openMenu, setOpenMenu] = useState<
-    'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | 'device' | 'folder' | 'more' | null
+    | 'model'
+    | 'effort'
+    | 'policy'
+    | 'activity'
+    | 'usage'
+    | 'context'
+    | 'device'
+    | 'folder'
+    | 'more'
+    | 'mobile_plus'
+    | null
   >(null);
   const [customDir, setCustomDir] = useState('');
   const [modelSearch, setModelSearch] = useState('');
@@ -264,6 +334,8 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const paletteListRef = useRef<HTMLDivElement | null>(null);
+  const slotPopoverIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const slotPopoverEscCleanupRef = useRef<(() => void) | null>(null);
 
   const focusedWorker = useMemo(() => {
     if (!snapshot) return null;
@@ -522,7 +594,7 @@ export function Composer({
     historyStashRef.current = '';
   }, [draftKey]);
 
-  // Apply external quote / rewind-edit insertions into composer draft and focus textarea.
+  // Apply external quote / insert / rewind-edit insertions into composer draft and focus textarea.
   const lastExternalInsertIdRef = useRef(0);
   useEffect(() => {
     if (!externalInsert || externalInsert.id === lastExternalInsertIdRef.current) return;
@@ -531,9 +603,13 @@ export function Composer({
     const nextValue =
       externalInsert.mode === 'replace'
         ? externalInsert.text
-        : textRef.current.trim().length > 0
-          ? `${textRef.current.trimEnd()}\n\n${externalInsert.text}`
-          : externalInsert.text;
+        : externalInsert.mode === 'insert'
+          ? textRef.current.length > 0
+            ? `${textRef.current}${textRef.current.endsWith(' ') || textRef.current.endsWith('\n') ? '' : ' '}${externalInsert.text}`
+            : externalInsert.text
+          : textRef.current.trim().length > 0
+            ? `${textRef.current.trimEnd()}\n\n${externalInsert.text}`
+            : externalInsert.text;
     updateComposerText(nextValue, true);
     setCursor(nextValue.length);
     setPaletteDismissed(true);
@@ -554,19 +630,58 @@ export function Composer({
   const workerModel = focusedWorker?.model ?? '';
   const loadedCtxSidRef = useRef<string | null>(null);
 
+  const effectiveSlotContext = useMemo<SlotWhenContext>(
+    () =>
+      slotContext ?? {
+        view: activeBotId ? 'bots' : 'chat',
+        isMobile,
+        hasSession: Boolean(snapshot),
+        hasBot: Boolean(activeBotId),
+      },
+    [slotContext, activeBotId, isMobile, snapshot],
+  );
+
+  const matchedSlotActions = useMemo(
+    () => collectComposerActions(installedPlugins, effectiveSlotContext),
+    [installedPlugins, effectiveSlotContext],
+  );
+  const leftSlotActions = useMemo(
+    () => matchedSlotActions.filter((entry) => entry.action.align !== 'right'),
+    [matchedSlotActions],
+  );
+  const rightSlotActions = useMemo(
+    () => matchedSlotActions.filter((entry) => entry.action.align === 'right'),
+    [matchedSlotActions],
+  );
+  const mobileSlotPartition = useMemo(
+    () => partitionComposerActionsForMobile(matchedSlotActions),
+    [matchedSlotActions],
+  );
+  const matchedSlotSlashes = useMemo(
+    () => collectComposerSlashCommands(installedPlugins, effectiveSlotContext),
+    [installedPlugins, effectiveSlotContext],
+  );
+  const fileInputAccept = useMemo(
+    () => computeComposerAcceptAttr(installedPlugins, effectiveSlotContext),
+    [installedPlugins, effectiveSlotContext],
+  );
+
   // Immediately clear stale dock stats, uploaded media attachments, and open popovers when
-  // switching nodes or sessions so Node A's `media_id` is never submitted to Node B.
+  // switching nodes, sessions, or Bots so Node A's `media_id` or popover iframe never leaks.
   useEffect(() => {
     setCtxBreakdown(null);
     loadedCtxSidRef.current = null;
     setAttachments([]);
+    setPluginAttachments([]);
     setOpenMenu(null);
     setOpenQueueMenuId(null);
+    setActiveSlotPopover(null);
+    setActivePostPrompt(null);
     setPlanExpanded(false);
     setBusyQueueIds({});
     setModelSearch('');
     setMobileOptionsOpen(false);
-  }, [sessionId, activeNodeId]);
+  }, [sessionId, activeNodeId, activeBotId]);
 
   useEffect(() => {
     if (!isMobile) setMobileOptionsOpen(false);
@@ -605,16 +720,29 @@ export function Composer({
   }, [sessionId, variant, isBusy, workerTotalTurns, workerCtxTokens, workerModel]);
 
   useEffect(() => {
-    if (!openMenu && !openQueueMenuId) return;
+    if (!openMenu && !openQueueMenuId && !activeSlotPopover && !activePostPrompt) return;
     const onDocClick = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpenMenu(null);
         setOpenQueueMenuId(null);
+        setActiveSlotPopover(null);
+        setActivePostPrompt(null);
+      }
+    };
+    const onDocKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (activeSlotPopover) setActiveSlotPopover(null);
+        if (activePostPrompt) setActivePostPrompt(null);
+        if (openMenu === 'mobile_plus') setOpenMenu(null);
       }
     };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, [openMenu, openQueueMenuId]);
+    document.addEventListener('keydown', onDocKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onDocKey);
+    };
+  }, [openMenu, openQueueMenuId, activeSlotPopover, activePostPrompt]);
 
   useEffect(() => {
     if ((openMenu === 'context' || openMenu === 'usage' || mobileOptionsOpen) && sessionId) {
@@ -850,6 +978,12 @@ export function Composer({
       selectableModels,
       host?.acp_available ?? false,
       host?.custom_commands ?? [],
+      matchedSlotSlashes.map((s) => ({
+        command: s.slash.command,
+        description: s.slash.description,
+        pluginName: s.plugin.name,
+        pluginId: s.plugin.id,
+      })),
     );
     if (slashItems && slashItems.length > 0) {
       return { paletteMode: 'slash', paletteCandidates: slashItems };
@@ -868,6 +1002,7 @@ export function Composer({
     selectableModels,
     host?.acp_available,
     host?.custom_commands,
+    matchedSlotSlashes,
   ]);
 
   useEffect(() => {
@@ -922,19 +1057,455 @@ export function Composer({
     });
   };
 
+  const insertTextIntoComposer = useCallback(
+    (snippet: string, mode: 'insert' | 'replace' = 'insert') => {
+      const clean = snippet;
+      if (!clean) return;
+      historyIdxRef.current = -1;
+      justSentRef.current = null;
+      const nextValue =
+        mode === 'replace'
+          ? clean
+          : textRef.current.length > 0
+            ? `${textRef.current}${textRef.current.endsWith(' ') || textRef.current.endsWith('\n') ? '' : ' '}${clean}`
+            : clean;
+      updateComposerText(nextValue, true);
+      setCursor(nextValue.length);
+      setPaletteDismissed(true);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const end = el.value.length;
+          el.setSelectionRange(end, end);
+        }
+      });
+    },
+    [],
+  );
+
+  const emitSlotToast = useCallback(
+    (message: string, tone?: string | null) => {
+      const clean = message.trim();
+      if (!clean) return;
+      const kind = tone === 'error' ? 'error' : tone === 'success' ? 'success' : 'info';
+      if (onToast) {
+        onToast(clean, kind);
+      } else if (kind === 'error') {
+        onError(clean);
+      }
+    },
+    [onError, onToast],
+  );
+
+  const applySlotActionResponse = useCallback(
+    async (
+      pluginId: string,
+      data: Record<string, unknown>,
+      allowAutoSend: boolean,
+    ) => {
+      if (typeof data.toast === 'string' && data.toast.trim()) {
+        emitSlotToast(data.toast, typeof data.tone === 'string' ? data.tone : 'info');
+      } else if (
+        data.toast &&
+        typeof data.toast === 'object' &&
+        typeof (data.toast as { message?: unknown }).message === 'string'
+      ) {
+        const toastObj = data.toast as { message: string; tone?: string };
+        emitSlotToast(toastObj.message, toastObj.tone);
+      }
+      if (data.refresh_status_bar === true) {
+        onRefreshStatusBar?.(pluginId);
+      } else if (typeof data.refresh_status_bar === 'string' && data.refresh_status_bar.trim()) {
+        onRefreshStatusBar?.(data.refresh_status_bar.trim());
+      }
+      if (typeof data.insert_text === 'string' && data.insert_text.length > 0) {
+        insertTextIntoComposer(data.insert_text, 'insert');
+      }
+      if (typeof data.send_text === 'string' && data.send_text.trim().length > 0) {
+        if (allowAutoSend && snapshot) {
+          const effectiveDelivery = resolveComposerDelivery(undefined, defaultBusyDelivery, {
+            isBusy,
+            isBootingAcp,
+            supportsNativeSteer,
+          });
+          await onSend(
+            data.send_text.trim(),
+            [],
+            effectiveDelivery,
+            createClientMessageId(),
+          );
+        } else {
+          insertTextIntoComposer(data.send_text, 'insert');
+        }
+      }
+    },
+    [
+      defaultBusyDelivery,
+      emitSlotToast,
+      insertTextIntoComposer,
+      isBootingAcp,
+      isBusy,
+      onRefreshStatusBar,
+      onSend,
+      snapshot,
+      supportsNativeSteer,
+    ],
+  );
+
+  const executeSlotPost = useCallback(
+    async (
+      entry: ResolvedComposerAction,
+      promptInput?: string,
+    ) => {
+      const url = resolvePluginServiceUrl(entry.plugin.id, entry.action.endpoint, activeNodeId);
+      if (!url) {
+        emitSlotToast(t('slots.unsafe_endpoint'), 'error');
+        return;
+      }
+      setBusySlotKey(entry.key);
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            action_id: entry.action.id,
+            session_id: sessionId ?? null,
+            node_id: activeNodeId ?? null,
+            bot_id: activeBotId ?? null,
+            view: effectiveSlotContext.view,
+            text: textRef.current,
+            ...(promptInput !== undefined ? { prompt: promptInput } : {}),
+          }),
+        });
+        if (!res.ok) {
+          emitSlotToast(t('slots.action_failed'), 'error');
+          return;
+        }
+        try {
+          const data = (await res.json()) as Record<string, unknown>;
+          const canSendAction = entry.action.permissions?.includes('composer:send') ?? false;
+          await applySlotActionResponse(entry.plugin.id, data, canSendAction);
+        } catch {
+          // 2xx with empty body is valid.
+        }
+      } catch {
+        emitSlotToast(t('slots.action_failed'), 'error');
+      } finally {
+        setBusySlotKey((prev) => (prev === entry.key ? null : prev));
+      }
+    },
+    [
+      activeBotId,
+      activeNodeId,
+      applySlotActionResponse,
+      effectiveSlotContext.view,
+      emitSlotToast,
+      sessionId,
+      t,
+    ],
+  );
+
+  const triggerSlotAction = useCallback(
+    (entry: ResolvedComposerAction) => {
+      setOpenMenu(null);
+      if (entry.action.kind === 'navigate') {
+        setActiveSlotPopover(null);
+        setActivePostPrompt(null);
+        const cleanPath = validateInternalNavigatePath(entry.action.path);
+        if (cleanPath) {
+          onSlotNavigate?.({ path: cleanPath });
+        } else if (entry.action.menu_id) {
+          onSlotNavigate?.({
+            pluginId: entry.plugin.id,
+            menuId: entry.action.menu_id,
+          });
+        }
+        return;
+      }
+      if (entry.action.kind === 'popover_iframe') {
+        setActivePostPrompt(null);
+        setActiveSlotPopover((prev) => (prev?.key === entry.key ? null : entry));
+        return;
+      }
+      if (entry.action.kind === 'post') {
+        setActiveSlotPopover(null);
+        if (entry.action.prompt_placeholder) {
+          setActivePostPrompt((prev) =>
+            prev?.entry.key === entry.key ? null : { entry, value: '' },
+          );
+          return;
+        }
+        setActivePostPrompt(null);
+        void executeSlotPost(entry);
+      }
+    },
+    [executeSlotPost, onSlotNavigate],
+  );
+
+  // Push read-only host context + host theme into mounted `popover_iframe` (0 resident when closed).
+  const postSlotPopoverContext = useCallback(() => {
+    const iframe = slotPopoverIframeRef.current;
+    const win = iframe?.contentWindow;
+    if (!win || !activeSlotPopover) return;
+    const theme = detectHostTheme();
+    const themeTokens = readHostPluginThemeTokens(theme);
+    try {
+      const doc = iframe?.contentDocument;
+      if (doc?.documentElement) {
+        injectThemeIntoPluginDocument(doc, theme, themeTokens);
+      }
+    } catch {
+      // Ignore cross-origin restrictions if any.
+    }
+    win.postMessage(
+      buildPopoverContextMessage({
+        view: effectiveSlotContext.view,
+        nodeId: activeNodeId ?? null,
+        sessionId: sessionId ?? null,
+        botId: activeBotId ?? null,
+        theme,
+      }),
+      window.location.origin,
+    );
+  }, [activeBotId, activeNodeId, activeSlotPopover, effectiveSlotContext.view, sessionId]);
+
+  // Register live `popover_iframe` in centralized `pluginBridge` and immediately unregister on close.
+  const activePopoverFrameId = activeSlotPopover ? `popover_iframe:${activeSlotPopover.key}` : null;
+  useEffect(() => {
+    if (!activeSlotPopover || !activePopoverFrameId) {
+      slotPopoverEscCleanupRef.current?.();
+      slotPopoverEscCleanupRef.current = null;
+      return;
+    }
+    const iframe = slotPopoverIframeRef.current;
+    if (!iframe) return;
+    const unregister = registerPluginFrame({
+      frameId: activePopoverFrameId,
+      pluginId: activeSlotPopover.plugin.id,
+      kind: 'popover_iframe',
+      iframe,
+      permissions: new Set(activeSlotPopover.action.permissions ?? []),
+    });
+    const obs = new MutationObserver(() => postSlotPopoverContext());
+    obs.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['data-anix-dark', 'data-anix-theme-id'],
+    });
+    return () => {
+      obs.disconnect();
+      slotPopoverEscCleanupRef.current?.();
+      slotPopoverEscCleanupRef.current = null;
+      unregister();
+    };
+  }, [activePopoverFrameId, activeSlotPopover, postSlotPopoverContext]);
+
+  // Re-push context whenever active view/session/bot changes while popover is open.
+  useEffect(() => {
+    if (activeSlotPopover) {
+      postSlotPopoverContext();
+    }
+  }, [activeSlotPopover, postSlotPopoverContext]);
+
+  // Same-origin postMessage bridge scoped exclusively to the active `popover_iframe`.
+  useEffect(() => {
+    if (!activeSlotPopover || !activePopoverFrameId) return;
+    const allowAutoSend = activeSlotPopover.action.permissions?.includes('composer:send') ?? false;
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
+      const win = slotPopoverIframeRef.current?.contentWindow;
+      if (!win || ev.source !== win) return;
+      const parsed = parsePluginBridgeMessage(ev.data, {
+        pluginId: activeSlotPopover.plugin.id,
+        allowAutoSend,
+      });
+      if (!parsed) return;
+      if (parsed.type === 'anix:ready') {
+        postSlotPopoverContext();
+        return;
+      }
+      if (parsed.type === 'anix:close') {
+        setActiveSlotPopover(null);
+        return;
+      }
+      if (parsed.type === 'anix:toast') {
+        emitSlotToast(parsed.message, parsed.tone);
+        return;
+      }
+      if (parsed.type === 'anix:refresh-status') {
+        onRefreshStatusBar?.(parsed.pluginId);
+        return;
+      }
+      if (parsed.type === 'anix:event') {
+        broadcastPluginEvent(parsed.name, parsed.payload, {
+          excludeFrameId: activePopoverFrameId,
+        });
+        return;
+      }
+      if (parsed.type === 'anix:navigate') {
+        setActiveSlotPopover(null);
+        if (parsed.path) {
+          onSlotNavigate?.({ path: parsed.path });
+        } else if (parsed.view) {
+          onSlotNavigate?.({
+            view: parsed.view,
+            botId: parsed.botId ?? null,
+            pluginId: parsed.pluginId ?? null,
+            menuId: parsed.menuId ?? null,
+            subpath: parsed.subpath ?? null,
+          });
+        }
+        return;
+      }
+      if (parsed.type === 'anix:compose') {
+        if (parsed.mode === 'send' || parsed.mode === 'steer') {
+          if (snapshot) {
+            const effectiveDelivery = resolveComposerDelivery(
+              parsed.mode === 'steer' ? 'steer' : undefined,
+              defaultBusyDelivery,
+              { isBusy, isBootingAcp, supportsNativeSteer },
+            );
+            void onSend(
+              parsed.text.trim(),
+              parsed.mediaIds,
+              effectiveDelivery,
+              createClientMessageId(),
+            );
+          }
+          if (parsed.closePopover) setActiveSlotPopover(null);
+          return;
+        }
+        insertTextIntoComposer(parsed.text, parsed.mode === 'replace' ? 'replace' : 'insert');
+        if (parsed.closePopover) setActiveSlotPopover(null);
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, [
+    activePopoverFrameId,
+    activeSlotPopover,
+    defaultBusyDelivery,
+    emitSlotToast,
+    insertTextIntoComposer,
+    isBootingAcp,
+    isBusy,
+    onRefreshStatusBar,
+    onSend,
+    onSlotNavigate,
+    postSlotPopoverContext,
+    snapshot,
+    supportsNativeSteer,
+  ]);
+
+  const handleSlotPopoverIframeLoad = useCallback(() => {
+    postSlotPopoverContext();
+    slotPopoverEscCleanupRef.current?.();
+    slotPopoverEscCleanupRef.current = null;
+    try {
+      const doc = slotPopoverIframeRef.current?.contentDocument;
+      if (doc) {
+        const onIframeKey = (e: KeyboardEvent) => {
+          if (e.key === 'Escape') setActiveSlotPopover(null);
+        };
+        doc.addEventListener('keydown', onIframeKey);
+        slotPopoverEscCleanupRef.current = () => {
+          try {
+            doc.removeEventListener('keydown', onIframeKey);
+          } catch {
+            // ignore detached frame
+          }
+        };
+      }
+    } catch {
+      // ignore cross-origin frame
+    }
+  }, [postSlotPopoverContext]);
+
   const handleFiles = async (files: FileList | File[]) => {
     if (binding) return;
-    const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
-    if (imgs.length === 0) return;
+    const list = Array.from(files);
+    if (list.length === 0) return;
+
+    const tasks = list
+      .map((file) => ({
+        file,
+        ingest: matchFileIngestPlugin(installedPlugins, file, effectiveSlotContext),
+      }))
+      .filter((item) => item.ingest !== null || item.file.type.startsWith('image/'));
+    if (tasks.length === 0) return;
+
     setUploading(true);
     try {
-      const uploaded: UploadedMediaDto[] = [];
-      for (const f of imgs) {
-        uploaded.push(await uploadMedia(f));
+      const uploadedImages: UploadedMediaDto[] = [];
+      const ingestedCapsules: PluginIngestedAttachment[] = [];
+
+      for (const { file, ingest } of tasks) {
+        if (ingest) {
+          const url = resolvePluginServiceUrl(ingest.plugin.id, ingest.slot.endpoint, activeNodeId);
+          if (!url) {
+            emitSlotToast(t('slots.unsafe_endpoint'), 'error');
+            continue;
+          }
+          const form = new FormData();
+          form.append('file', file);
+          if (sessionId) form.append('session_id', sessionId);
+          if (activeNodeId) form.append('node_id', activeNodeId);
+          if (activeBotId) form.append('bot_id', activeBotId);
+          form.append('view', effectiveSlotContext.view);
+
+          const res = await fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: form,
+          });
+          if (!res.ok) {
+            throw new Error(t('slots.upload_failed'));
+          }
+          const body = (await res.json()) as Record<string, unknown>;
+          const rawList = Array.isArray(body.attachments)
+            ? body.attachments
+            : body.attachment && typeof body.attachment === 'object'
+              ? [body.attachment]
+              : [body];
+          for (const raw of rawList) {
+            if (!raw || typeof raw !== 'object') continue;
+            const rec = raw as Record<string, unknown>;
+            const label =
+              typeof rec.label === 'string' && rec.label.trim()
+                ? rec.label.trim()
+                : file.name;
+            ingestedCapsules.push({
+              id:
+                typeof rec.id === 'string' && rec.id.trim()
+                  ? rec.id.trim()
+                  : `${ingest.plugin.id}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+              pluginId: ingest.plugin.id,
+              label,
+              summary: typeof rec.summary === 'string' ? rec.summary.trim() : undefined,
+              ref_text: typeof rec.ref_text === 'string' ? rec.ref_text.trim() : undefined,
+              url: typeof rec.url === 'string' ? rec.url.trim() : undefined,
+            });
+          }
+          if (body.refresh_status_bar === true) {
+            onRefreshStatusBar?.(ingest.plugin.id);
+          }
+          if (ingest.mode === 'mirror' && file.type.startsWith('image/')) {
+            uploadedImages.push(await uploadMedia(file));
+          }
+        } else if (file.type.startsWith('image/')) {
+          uploadedImages.push(await uploadMedia(file));
+        }
       }
-      setAttachments((prev) => [...prev, ...uploaded]);
+
+      if (uploadedImages.length > 0) {
+        setAttachments((prev) => [...prev, ...uploadedImages]);
+      }
+      if (ingestedCapsules.length > 0) {
+        setPluginAttachments((prev) => [...prev, ...ingestedCapsules]);
+      }
     } catch (e) {
-      onError(e instanceof Error ? e.message : 'Image upload failed');
+      onError(e instanceof Error ? e.message : t('slots.upload_failed'));
     } finally {
       setUploading(false);
     }
@@ -943,9 +1514,58 @@ export function Composer({
   const handleSend = async (delivery?: PromptDelivery) => {
     if (!snapshot || sending || sendingLocalRef.current || uploading) return;
     const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    if (!trimmed && attachments.length === 0 && pluginAttachments.length === 0) return;
 
-    if (trimmed.startsWith('/') && attachments.length === 0) {
+    if (trimmed.startsWith('/') && attachments.length === 0 && pluginAttachments.length === 0) {
+      const spaceIdx = trimmed.indexOf(' ');
+      const cmdToken = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).toLowerCase();
+      const cmdArgs = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+      const matchedPluginSlash = matchedSlotSlashes.find((s) => s.slash.command === cmdToken);
+      if (matchedPluginSlash) {
+        const url = resolvePluginServiceUrl(
+          matchedPluginSlash.plugin.id,
+          matchedPluginSlash.slash.endpoint,
+          activeNodeId,
+        );
+        if (!url) {
+          emitSlotToast(t('slots.unsafe_endpoint'), 'error');
+          return;
+        }
+        updateComposerText('', true);
+        setCursor(0);
+        setPaletteDismissed(false);
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              command: cmdToken,
+              args: cmdArgs,
+              raw: trimmed,
+              session_id: sessionId ?? null,
+              node_id: activeNodeId ?? null,
+              bot_id: activeBotId ?? null,
+              view: effectiveSlotContext.view,
+            }),
+          });
+          if (!res.ok) {
+            emitSlotToast(t('slots.action_failed'), 'error');
+            return;
+          }
+          try {
+            const data = (await res.json()) as Record<string, unknown>;
+            await applySlotActionResponse(matchedPluginSlash.plugin.id, data, false);
+          } catch {
+            // Empty 2xx is valid.
+          }
+        } catch {
+          emitSlotToast(t('slots.action_failed'), 'error');
+        }
+        return;
+      }
+
       const handled = onSlashCommand(trimmed);
       if (handled) {
         updateComposerText('', true);
@@ -955,6 +1575,20 @@ export function Composer({
         return;
       }
     }
+
+    const attachmentRefs = pluginAttachments
+      .map((att) => {
+        if (att.ref_text) return att.ref_text;
+        const summaryPart = att.summary ? ` — ${att.summary}` : '';
+        const urlPart = att.url ? ` (${att.url})` : '';
+        return `[Attachment: ${att.label}${summaryPart}${urlPart}]`;
+      })
+      .join('\n');
+    const outgoingText = attachmentRefs
+      ? trimmed
+        ? `${trimmed}\n\n${attachmentRefs}`
+        : attachmentRefs
+      : trimmed;
 
     sendingLocalRef.current = true;
     userTypedDuringSendRef.current = false;
@@ -988,7 +1622,7 @@ export function Composer({
     });
     let sent = false;
     try {
-      sent = Boolean(await onSend(trimmed, mediaIds, effectiveDelivery, clientMessageId));
+      sent = Boolean(await onSend(outgoingText, mediaIds, effectiveDelivery, clientMessageId));
     } finally {
       sendingLocalRef.current = false;
     }
@@ -1023,6 +1657,7 @@ export function Composer({
         draftDirtyRef.current = false;
       }
       setAttachments([]);
+      setPluginAttachments([]);
       setPaletteDismissed(false);
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
     }
@@ -1196,7 +1831,10 @@ export function Composer({
   const costDisplay = ctxBreakdown?.cost_display || fmtCost(focusedWorker?.session_cost_usd);
 
   const canSend = Boolean(
-    snapshot && !sending && !uploading && (text.trim().length > 0 || attachments.length > 0),
+    snapshot &&
+      !sending &&
+      !uploading &&
+      (text.trim().length > 0 || attachments.length > 0 || pluginAttachments.length > 0),
   );
   const planSteps = focusedWorker?.plan_steps ?? [];
   const planSummary = useMemo(
@@ -1358,16 +1996,23 @@ export function Composer({
         setCursor(el.selectionStart ?? el.value.length);
       }}
       onPaste={(e) => {
-        const directFiles = Array.from(e.clipboardData.files || []).filter((f) =>
-          f.type.startsWith('image/'),
+        const directFiles = Array.from(e.clipboardData.files || []).filter(
+          (f) =>
+            f.type.startsWith('image/') ||
+            matchFileIngestPlugin(installedPlugins, f, effectiveSlotContext) !== null,
         );
         const itemFiles =
           directFiles.length > 0
             ? directFiles
             : Array.from(e.clipboardData.items || [])
-                .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+                .filter((it) => it.kind === 'file')
                 .map((it) => it.getAsFile())
-                .filter((f): f is File => f !== null);
+                .filter(
+                  (f): f is File =>
+                    f !== null &&
+                    (f.type.startsWith('image/') ||
+                      matchFileIngestPlugin(installedPlugins, f, effectiveSlotContext) !== null),
+                );
         if (itemFiles.length > 0) {
           e.preventDefault();
           void handleFiles(itemFiles);
@@ -2146,7 +2791,7 @@ export function Composer({
           </div>
         )}
 
-        {attachments.length > 0 && (
+        {(attachments.length > 0 || pluginAttachments.length > 0) && (
           <div className="anix-composer-attachments">
             {attachments.map((att) => (
               <div key={att.id} className="anix-attach-pill">
@@ -2156,7 +2801,29 @@ export function Composer({
                 </span>
                 <button
                   type="button"
+                  aria-label={t('slots.remove_attachment')}
                   onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+            {pluginAttachments.map((att) => (
+              <div
+                key={att.id}
+                className="anix-attach-pill plugin-capsule"
+                title={att.summary || att.label}
+                data-testid={`plugin-attachment-${att.id}`}
+              >
+                <Paperclip size={13} style={{ flexShrink: 0, opacity: 0.8 }} />
+                <span className="anix-attach-capsule-label">{att.label}</span>
+                {att.summary && <span className="anix-attach-capsule-sub">{att.summary}</span>}
+                <button
+                  type="button"
+                  aria-label={t('slots.remove_attachment')}
+                  onClick={() =>
+                    setPluginAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                  }
                 >
                   <X size={12} />
                 </button>
@@ -2165,10 +2832,162 @@ export function Composer({
           </div>
         )}
 
+        {/* On-demand controlled `popover_iframe` slot card (unmounts completely on close: 0 resident iframe) */}
+        {activeSlotPopover && activeSlotPopover.action.kind === 'popover_iframe' && (() => {
+          const popoverUrl = resolvePluginAssetUrl(
+            activeSlotPopover.plugin.id,
+            activeSlotPopover.action.entry_path,
+            activeNodeId,
+            {
+              theme: detectHostTheme(),
+              v: activeSlotPopover.plugin.version,
+            },
+          );
+          if (!popoverUrl) return null;
+          const allowAttr = buildIframeAllowAttr(activeSlotPopover.action.permissions);
+          const w = activeSlotPopover.action.width ?? 320;
+          const h = activeSlotPopover.action.height ?? 220;
+          const alignRight = activeSlotPopover.action.align === 'right';
+          return (
+            <div
+              className={`anix-slot-popover-card${alignRight ? ' align-right' : ' align-left'}`}
+              style={{ width: `min(${w}px, calc(100vw - 24px))` }}
+              role="dialog"
+              aria-label={activeSlotPopover.action.label}
+              data-testid="composer-slot-popover"
+            >
+              <div className="anix-slot-popover-hdr">
+                <span className="anix-slot-popover-title">
+                  {renderSlotIcon(activeSlotPopover.action.icon, 13, 'puzzle')}
+                  <span>{activeSlotPopover.action.label}</span>
+                </span>
+                <button
+                  type="button"
+                  className="anix-icon-btn"
+                  aria-label={t('common.close')}
+                  data-testid="composer-slot-popover-close"
+                  onClick={() => setActiveSlotPopover(null)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <iframe
+                ref={slotPopoverIframeRef}
+                key={activeSlotPopover.key}
+                className="anix-slot-popover-iframe"
+                style={{ height: h }}
+                src={popoverUrl}
+                title={activeSlotPopover.action.label}
+                allow={allowAttr || undefined}
+                data-testid="composer-slot-popover-iframe"
+                onLoad={handleSlotPopoverIframeLoad}
+              />
+            </div>
+          );
+        })()}
+
+        {/* Minimal host-native single-line prompt popover for `kind === 'post'` with `prompt_placeholder` */}
+        {activePostPrompt && (
+          <form
+            className={`anix-slot-prompt-popover${activePostPrompt.entry.action.align === 'right' ? ' align-right' : ' align-left'}`}
+            data-testid="composer-slot-prompt-popover"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const promptVal = activePostPrompt.value.trim();
+              if (!promptVal) return;
+              const target = activePostPrompt.entry;
+              setActivePostPrompt(null);
+              void executeSlotPost(target, promptVal);
+            }}
+          >
+            <div className="anix-slot-prompt-hdr">
+              <span className="anix-slot-popover-title">
+                {renderSlotIcon(activePostPrompt.entry.action.icon, 13, 'puzzle')}
+                <span>{activePostPrompt.entry.action.label}</span>
+              </span>
+              <button
+                type="button"
+                className="anix-icon-btn"
+                aria-label={t('slots.prompt_cancel')}
+                onClick={() => setActivePostPrompt(null)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="anix-slot-prompt-row">
+              <input
+                type="text"
+                className="anix-search-input"
+                style={{ paddingLeft: 10, flex: 1, minWidth: 0 }}
+                placeholder={activePostPrompt.entry.action.prompt_placeholder || ''}
+                autoFocus
+                value={activePostPrompt.value}
+                onChange={(e) =>
+                  setActivePostPrompt((prev) =>
+                    prev ? { ...prev, value: e.target.value } : null,
+                  )
+                }
+              />
+              <button
+                type="submit"
+                className="anix-hive-btn primary"
+                disabled={!activePostPrompt.value.trim() || busySlotKey === activePostPrompt.entry.key}
+                style={{ height: 28, padding: '0 10px', flexShrink: 0 }}
+              >
+                {t('slots.prompt_submit')}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {isMobile && openMenu === 'mobile_plus' && mobileSlotPartition.overflow.length > 0 && (
+          <div
+            className="anix-menu-surface align-left anix-mobile-slot-menu"
+            data-testid="mobile-composer-slot-menu"
+          >
+            <button
+              type="button"
+              className="anix-menu-item"
+              onClick={() => {
+                setOpenMenu(null);
+                fileInputRef.current?.click();
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <Plus size={14} />
+                <span>
+                  {fileInputAccept === 'image/*'
+                    ? t('composer.mobile_attach_image')
+                    : t('slots.attach_files')}
+                </span>
+              </span>
+            </button>
+            {mobileSlotPartition.overflow.map((entry) => (
+              <button
+                key={entry.key}
+                type="button"
+                className="anix-menu-item"
+                disabled={busySlotKey === entry.key}
+                data-testid={`mobile-slot-overflow-${entry.action.id}`}
+                onClick={() => triggerSlotAction(entry)}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  {busySlotKey === entry.key ? (
+                    <Loader2 size={14} className="anix-spin" />
+                  ) : (
+                    renderSlotIcon(entry.action.icon, 14, 'puzzle')
+                  )}
+                  <span>{entry.action.label}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept={fileInputAccept}
           multiple
           hidden
           onChange={(e) => {
@@ -2182,9 +3001,25 @@ export function Composer({
             <button
               type="button"
               className="anix-circle-add"
-              title={t('composer.attach_image_tip')}
+              title={
+                mobileSlotPartition.overflow.length > 0
+                  ? t('slots.more_actions')
+                  : fileInputAccept === 'image/*'
+                    ? t('composer.attach_image_tip')
+                    : t('slots.attach_files')
+              }
+              aria-expanded={
+                mobileSlotPartition.overflow.length > 0 ? openMenu === 'mobile_plus' : undefined
+              }
+              data-testid="mobile-composer-plus-btn"
               disabled={uploading || binding}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (mobileSlotPartition.overflow.length > 0) {
+                  setOpenMenu((v) => (v === 'mobile_plus' ? null : 'mobile_plus'));
+                } else {
+                  fileInputRef.current?.click();
+                }
+              }}
             >
               {uploading ? (
                 <Loader2 size={15} className="anix-spin" />
@@ -2193,19 +3028,52 @@ export function Composer({
               )}
             </button>
             <div className="anix-mobile-composer-input-wrap">{textareaElement}</div>
-            <div className="anix-mobile-composer-actions">{sendActionButtons}</div>
+            <div className="anix-mobile-composer-actions">
+              {mobileSlotPartition.pinned.map((entry) => {
+                const isOpen =
+                  activeSlotPopover?.key === entry.key ||
+                  activePostPrompt?.entry.key === entry.key;
+                const isSlotBusy = busySlotKey === entry.key;
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    className={`anix-circle-add anix-slot-action-btn${isOpen ? ' is-open' : ''}`}
+                    title={entry.action.tooltip || entry.action.label}
+                    aria-label={entry.action.label}
+                    aria-expanded={
+                      entry.action.kind === 'popover_iframe' ? isOpen : undefined
+                    }
+                    disabled={isSlotBusy || binding}
+                    data-testid={`composer-slot-btn-${entry.action.id}`}
+                    onClick={() => triggerSlotAction(entry)}
+                  >
+                    {isSlotBusy ? (
+                      <Loader2 size={15} className="anix-spin" />
+                    ) : (
+                      renderSlotIcon(entry.action.icon, 15, 'puzzle')
+                    )}
+                  </button>
+                );
+              })}
+              {sendActionButtons}
+            </div>
           </div>
         ) : (
         <>
         {textareaElement}
 
-        {/* DSH InputBar toolbar: left (+ attach + Permission policy), right (Effort + Model + Send/Stop) */}
+        {/* DSH InputBar toolbar: left (+ attach + left slot actions + Permission policy), right (Effort + Model + right slot actions + Send/Stop) */}
         <div className="anix-composer-toolbar">
           <div className="anix-toolbar-left">
             <button
               type="button"
               className="anix-circle-add"
-              title={t('composer.attach_image_tip')}
+              title={
+                fileInputAccept === 'image/*'
+                  ? t('composer.attach_image_tip')
+                  : t('slots.attach_files')
+              }
               disabled={uploading || binding}
               onClick={() => fileInputRef.current?.click()}
             >
@@ -2215,6 +3083,32 @@ export function Composer({
                 <Plus size={16} strokeWidth={2} />
               )}
             </button>
+
+            {leftSlotActions.map((entry) => {
+              const isOpen =
+                activeSlotPopover?.key === entry.key ||
+                activePostPrompt?.entry.key === entry.key;
+              const isSlotBusy = busySlotKey === entry.key;
+              return (
+                <button
+                  key={entry.key}
+                  type="button"
+                  className={`anix-circle-add anix-slot-action-btn${isOpen ? ' is-open' : ''}`}
+                  title={entry.action.tooltip || entry.action.label}
+                  aria-label={entry.action.label}
+                  aria-expanded={entry.action.kind === 'popover_iframe' ? isOpen : undefined}
+                  disabled={isSlotBusy || binding}
+                  data-testid={`composer-slot-btn-${entry.action.id}`}
+                  onClick={() => triggerSlotAction(entry)}
+                >
+                  {isSlotBusy ? (
+                    <Loader2 size={15} className="anix-spin" />
+                  ) : (
+                    renderSlotIcon(entry.action.icon, 15, 'puzzle')
+                  )}
+                </button>
+              );
+            })}
 
             {snapshot && (
                 <div className="anix-popover-anchor">
@@ -2585,6 +3479,32 @@ export function Composer({
                 );
               })()}
             </div>
+
+            {rightSlotActions.map((entry) => {
+              const isOpen =
+                activeSlotPopover?.key === entry.key ||
+                activePostPrompt?.entry.key === entry.key;
+              const isSlotBusy = busySlotKey === entry.key;
+              return (
+                <button
+                  key={entry.key}
+                  type="button"
+                  className={`anix-circle-add anix-slot-action-btn${isOpen ? ' is-open' : ''}`}
+                  title={entry.action.tooltip || entry.action.label}
+                  aria-label={entry.action.label}
+                  aria-expanded={entry.action.kind === 'popover_iframe' ? isOpen : undefined}
+                  disabled={isSlotBusy || binding}
+                  data-testid={`composer-slot-btn-${entry.action.id}`}
+                  onClick={() => triggerSlotAction(entry)}
+                >
+                  {isSlotBusy ? (
+                    <Loader2 size={15} className="anix-spin" />
+                  ) : (
+                    renderSlotIcon(entry.action.icon, 15, 'puzzle')
+                  )}
+                </button>
+              );
+            })}
 
             {sendActionButtons}
           </div>

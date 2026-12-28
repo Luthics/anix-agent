@@ -1117,6 +1117,15 @@
     "composer.mobile_actions_section": "快捷操作",
     "composer.mobile_compact": "压缩上下文",
     "composer.mobile_attach_image": "添加图片",
-    "composer.mobile_options_btn": "模型与选项"
+    "composer.mobile_options_btn": "模型与选项",
+    "slots.status_popover_empty": "暂无项目",
+    "slots.action_failed": "插件操作失败",
+    "slots.unsafe_endpoint": "已拦截不安全的插件端点",
+    "slots.prompt_submit": "执行",
+    "slots.prompt_cancel": "取消",
+    "slots.more_actions": "更多操作",
+    "slots.attach_files": "添加文件",
+    "slots.upload_failed": "文件上传失败",
+    "slots.remove_attachment": "移除附件"
   }
 }

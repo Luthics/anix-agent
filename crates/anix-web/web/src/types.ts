@@ -1349,6 +1349,97 @@ export interface PluginAttentionSpecDto {
   track_idle?: boolean;
 }
 
+export type PluginComposerActionKind = 'post' | 'popover_iframe' | 'navigate';
+
+export interface PluginComposerActionSlotDto {
+  id: string;
+  label: string;
+  icon?: string | null;
+  tooltip?: string | null;
+  align?: 'left' | 'right' | null;
+  mobile_pinned?: boolean;
+  when?: string | null;
+  kind: PluginComposerActionKind;
+  endpoint?: string | null;
+  prompt_placeholder?: string | null;
+  entry_path?: string | null;
+  width?: number | null;
+  height?: number | null;
+  permissions?: string[];
+  path?: string | null;
+  menu_id?: string | null;
+}
+
+export interface PluginComposerFileIngestSlotDto {
+  endpoint: string;
+  accept: string[];
+  mode?: 'intercept' | 'mirror';
+  when?: string | null;
+}
+
+export interface PluginComposerSlashSlotDto {
+  command: string;
+  description: string;
+  endpoint: string;
+  when?: string | null;
+}
+
+export interface PluginStatusBarSlotDto {
+  path: string;
+  interval_secs?: number;
+  when?: string | null;
+}
+
+export interface PluginUiSlotsSpecDto {
+  composer_actions?: PluginComposerActionSlotDto[];
+  composer_file_ingest?: PluginComposerFileIngestSlotDto | null;
+  composer_slash?: PluginComposerSlashSlotDto[];
+  status_bar?: PluginStatusBarSlotDto | null;
+}
+
+export interface PluginStatusBarPopoverItemDto {
+  label: string;
+  detail?: string | null;
+  badge?: string | number | null;
+  action_navigate?: string | null;
+  action_post?: {
+    url: string;
+    body?: Record<string, unknown>;
+    broadcast_event?: string | null;
+  } | null;
+}
+
+export interface PluginStatusBarItemActionDto {
+  kind: 'navigate' | 'post' | 'popover';
+  path?: string | null;
+  target?: string | null;
+  url?: string | null;
+  body?: Record<string, unknown>;
+  broadcast_event?: string | null;
+  popover_title?: string | null;
+  popover_items?: PluginStatusBarPopoverItemDto[];
+}
+
+export interface PluginStatusBarItemDto {
+  id: string;
+  text: string;
+  icon?: string | null;
+  tooltip?: string | null;
+  align?: 'left' | 'right' | null;
+  tone?: 'neutral' | 'ok' | 'warn' | 'error' | 'accent' | null;
+  badge?: string | number | null;
+  action?: PluginStatusBarItemActionDto | null;
+}
+
+export interface PluginIngestedAttachment {
+  id: string;
+  pluginId: string;
+  label: string;
+  summary?: string;
+  ref_text?: string;
+  url?: string;
+}
+
 export interface InstalledPluginDto {
   id: string;
   name: string;
@@ -1361,6 +1452,7 @@ export interface InstalledPluginDto {
   default_pinned?: boolean;
   status?: PluginStatusSpecDto | null;
   attention?: PluginAttentionSpecDto | null;
+  ui_slots?: PluginUiSlotsSpecDto | null;
   bin?: string | null;
   context?: string | null;
   auto_context?: boolean;

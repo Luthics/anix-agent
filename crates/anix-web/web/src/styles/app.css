@@ -214,10 +214,20 @@ a:hover {
 /* ============================================================================
    AppFrame (DSH 3-column desktop shell with 0.5px hairlines & smooth slide)
    ============================================================================ */
+.anix-app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--anix-alias-bg-base);
+}
+
 .anix-frame {
   position: relative;
   display: flex;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   width: 100%;
   overflow: hidden;
   background: var(--anix-alias-bg-base);
@@ -17996,4 +18006,306 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
 
 .anix-im-pane.mobile-full .anix-im-temp-row {
   padding: 9px 10px;
+}
+
+/* ============================================================================
+   Generic Plugin UI Slots (`ui_slots`: Composer Actions, Popovers, Status Bar)
+   Zero footprint when no enabled plugin declares a slot.
+   ============================================================================ */
+
+.anix-slot-action-btn.is-open {
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 16%, var(--anix-specific-selector));
+  color: var(--anix-alias-state-business-primary);
+}
+
+.anix-attach-pill.plugin-capsule {
+  padding: 4px 8px;
+  gap: 5px;
+  max-width: 240px;
+}
+
+.anix-attach-capsule-label {
+  font-weight: 500;
+  color: var(--anix-alias-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anix-attach-capsule-sub {
+  font-size: 11px;
+  color: var(--anix-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anix-slot-popover-card,
+.anix-slot-prompt-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  z-index: 48;
+  max-width: calc(100vw - 24px);
+  border-radius: var(--anix-radius-lg, 12px);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-layer-1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+}
+
+.anix-slot-popover-card.align-left,
+.anix-slot-prompt-popover.align-left {
+  left: 8px;
+}
+
+.anix-slot-popover-card.align-right,
+.anix-slot-prompt-popover.align-right {
+  right: 8px;
+}
+
+.anix-slot-popover-hdr,
+.anix-slot-prompt-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l1);
+  background: var(--anix-alias-bg-layer-0);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-slot-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anix-slot-popover-iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+
+.anix-slot-prompt-popover {
+  width: min(340px, calc(100vw - 24px));
+}
+
+.anix-slot-prompt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+}
+
+.anix-menu-surface.align-left.anix-mobile-slot-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 8px;
+  right: auto;
+  width: min(228px, calc(100vw - 24px));
+  min-width: 184px !important;
+  z-index: 52;
+}
+
+/* Slim Restrained Plugin Status Bar (25px; only mounted when >=1 plugin declares status_bar) */
+.anix-plugin-statusbar {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 25px;
+  min-height: 25px;
+  padding: 0 10px;
+  border-top: 0.5px solid var(--anix-alias-border-l1);
+  background: var(--anix-specific-sidebar-fill);
+  color: var(--anix-alias-label-secondary);
+  font-size: 11px;
+  line-height: 1;
+  user-select: none;
+  z-index: 35;
+}
+
+.anix-plugin-statusbar.is-mobile {
+  padding: 0 8px calc(env(safe-area-inset-bottom) * 0);
+  gap: 6px;
+}
+
+.anix-psb-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.anix-psb-group::-webkit-scrollbar {
+  display: none;
+}
+
+.anix-psb-group.right {
+  margin-left: auto;
+}
+
+.anix-psb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--anix-alias-label-secondary);
+  background: transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+button.anix-psb-item:hover:not(:disabled),
+button.anix-psb-item.is-open {
+  background: var(--anix-alias-interactive-bg-hover);
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-psb-item.tone-ok {
+  color: var(--anix-alias-state-success-primary, #22c55e);
+}
+
+.anix-psb-item.tone-warn {
+  color: var(--anix-alias-state-warn-primary, #f59e0b);
+}
+
+.anix-psb-item.tone-error {
+  color: var(--anix-alias-state-error-primary, #ef4444);
+}
+
+.anix-psb-item.tone-accent {
+  color: var(--anix-alias-state-business-primary);
+}
+
+.anix-psb-text {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.anix-plugin-statusbar.is-mobile .anix-psb-text {
+  max-width: 110px;
+}
+
+.anix-psb-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--anix-alias-label-primary) 11%, transparent);
+  color: var(--anix-alias-label-primary);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.anix-psb-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  width: min(296px, calc(100vw - 16px));
+  max-height: min(320px, 60vh);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--anix-radius-lg, 12px);
+  border: 0.5px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-layer-1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+  z-index: 60;
+}
+
+.anix-psb-popover.align-left {
+  left: 8px;
+}
+
+.anix-psb-popover.align-right {
+  right: 8px;
+}
+
+.anix-psb-popover-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px 7px 11px;
+  border-bottom: 0.5px solid var(--anix-alias-border-l1);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--anix-alias-label-primary);
+}
+
+.anix-psb-popover-body {
+  padding: 4px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.anix-psb-popover-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--anix-alias-label-tertiary);
+}
+
+.anix-psb-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 7px;
+  text-align: left;
+  color: var(--anix-alias-label-primary);
+  transition: background-color 100ms ease;
+}
+
+.anix-psb-popover-row:hover {
+  background: var(--anix-alias-interactive-bg-hover);
+}
+
+.anix-psb-popover-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.anix-psb-popover-row-main strong {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anix-psb-popover-row-main small {
+  font-size: 11px;
+  color: var(--anix-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

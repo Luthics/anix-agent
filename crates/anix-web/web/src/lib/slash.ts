@@ -240,6 +240,13 @@ export function buildClusterBotMentionCandidates(
   return out;
 }
 
+export interface PluginSlashCommandInput {
+  command: string;
+  description: string;
+  pluginName: string;
+  pluginId: string;
+}
+
 /** Compute live `/` slash command & sub-argument candidates matching `text` (when single-line starting with `/`). */
 export function computeSlashCandidates(
   text: string,
@@ -247,6 +254,7 @@ export function computeSlashCandidates(
   selectableModels: string[],
   acpAvailable: boolean,
   customCommands: CustomSlashCommandDto[],
+  pluginSlashCommands: readonly PluginSlashCommandInput[] = [],
 ): PaletteCandidate[] | null {
   if (!text.startsWith('/') || text.includes('\n')) return null;
 
@@ -301,6 +309,29 @@ export function computeSlashCandidates(
     }
 
     const seenNames = new Set(out.map((c) => c.label.toLowerCase()));
+    for (const pCmd of pluginSlashCommands) {
+      const normalized = pCmd.command.startsWith('/') ? pCmd.command : `/${pCmd.command}`;
+      const lower = normalized.toLowerCase();
+      if (seenNames.has(lower)) continue;
+      if (
+        q === '/' ||
+        lower.includes(q) ||
+        pCmd.description.toLowerCase().includes(q.slice(1)) ||
+        pCmd.pluginName.toLowerCase().includes(q.slice(1))
+      ) {
+        seenNames.add(lower);
+        out.push({
+          id: `plugin_slash:${pCmd.pluginId}:${lower}`,
+          label: normalized,
+          description: pCmd.description || pCmd.pluginName,
+          badge: pCmd.pluginName,
+          insertValue: `${normalized} `,
+          executeOnEnter: false,
+          kind: 'slash',
+        });
+      }
+    }
+
     for (const acpCmd of caps?.available_commands ?? []) {
       const normalized = acpCmd.startsWith('/') ? acpCmd : `/${acpCmd}`;
       const lower = normalized.toLowerCase();

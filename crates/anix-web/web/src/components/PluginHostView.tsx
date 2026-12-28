@@ -6,6 +6,12 @@ import {
   type PluginDynamicAttention,
 } from '../lib/attentionTargets';
 import {
+  broadcastPluginEvent,
+  parsePluginBridgeMessage,
+  registerPluginFrame,
+  type PluginComposeMode,
+} from '../lib/pluginBridge';
+import {
   detectHostTheme,
   injectThemeIntoPluginDocument,
   readHostPluginThemeTokens,
@@ -53,11 +59,13 @@ interface PluginHostViewProps {
   onRefreshPlugins: () => void;
   onOpenSession?: (hostNodeId: string | null, sessionId: string) => void;
   onCreateSession?: (payload: PluginCreateSessionPayload) => void;
-  onComposePrompt?: (text: string) => void;
+  onComposePrompt?: (text: string, opts?: { mode?: PluginComposeMode; mediaIds?: string[] }) => void;
   onSetSubpath?: (subpath: string | null) => void;
   onBadge?: (pluginId: string, menuId: string | null, badge: PluginBadgeDto | null) => void;
   onNotify?: (pluginId: string, notify: PluginNotifyDto) => void;
   onNavigate?: (target: PluginNavigateTarget) => void;
+  onNavigatePath?: (path: string) => void;
+  onRefreshStatusBar?: (pluginId?: string | null) => void;
   onRecent?: (item: PluginRecentPayload) => void;
   /** Report dynamic plugin attention context from `anix:attention` postMessage. */
   onAttentionContext?: (ctx: PluginDynamicAttention | null) => void;
@@ -90,6 +98,8 @@ export function PluginHostView({
   onBadge,
   onNotify,
   onNavigate,
+  onNavigatePath,
+  onRefreshStatusBar,
   onRecent,
   onAttentionContext,
   onPluginActivity,
@@ -266,6 +276,19 @@ export function PluginHostView({
     return () => obs.disconnect();
   }, [postHostContext]);
 
+  // Register live iframe in centralized pluginBridge registry (zero DOM scanning).
+  const frameId = `host_view:${iframeKey}`;
+  useEffect(() => {
+    const el = iframeRef.current;
+    if (!el || !plugin) return;
+    return registerPluginFrame({
+      frameId,
+      pluginId: plugin.id,
+      kind: 'host_view',
+      iframe: el,
+    });
+  }, [frameId, plugin]);
+
   // Safe same-origin bridge from plugin UI to Workbench host.
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {
@@ -276,16 +299,57 @@ export function PluginHostView({
       const payload = data as Record<string, unknown>;
       const type = payload.type;
 
-      if (type === 'anix:ready') {
-        postHostContext();
-      } else if (type === 'anix:toast') {
-        const text = typeof payload.text === 'string' ? payload.text : '';
-        const kind =
-          payload.kind === 'error' || payload.kind === 'success' || payload.kind === 'info'
-            ? payload.kind
-            : 'info';
-        if (text) onToast?.(text, kind);
-      } else if (type === 'anix:open-session' && typeof payload.sessionId === 'string') {
+      const parsed = parsePluginBridgeMessage(payload, {
+        pluginId: plugin?.id ?? pluginId,
+        allowAutoSend: false,
+      });
+      if (parsed) {
+        if (parsed.type === 'anix:ready') {
+          postHostContext();
+          return;
+        }
+        if (parsed.type === 'anix:toast') {
+          const kind =
+            parsed.tone === 'error'
+              ? 'error'
+              : parsed.tone === 'success'
+                ? 'success'
+                : 'info';
+          onToast?.(parsed.message, kind);
+          return;
+        }
+        if (parsed.type === 'anix:compose') {
+          onComposePrompt?.(parsed.text, {
+            mode: parsed.mode,
+            mediaIds: parsed.mediaIds,
+          });
+          return;
+        }
+        if (parsed.type === 'anix:refresh-status') {
+          onRefreshStatusBar?.(parsed.pluginId);
+          return;
+        }
+        if (parsed.type === 'anix:event') {
+          broadcastPluginEvent(parsed.name, parsed.payload, { excludeFrameId: frameId });
+          return;
+        }
+        if (parsed.type === 'anix:navigate') {
+          if (parsed.path) {
+            onNavigatePath?.(parsed.path);
+          } else if (parsed.view) {
+            onNavigate?.({
+              view: parsed.view,
+              botId: parsed.botId ?? null,
+              pluginId: parsed.pluginId ?? null,
+              menuId: parsed.menuId ?? null,
+              subpath: parsed.subpath ?? null,
+            });
+          }
+          return;
+        }
+      }
+
+      if (type === 'anix:open-session' && typeof payload.sessionId === 'string') {
         const nodeId = typeof payload.nodeId === 'string' ? payload.nodeId : null;
         onOpenSession?.(nodeId, payload.sessionId);
       } else if (type === 'anix:create-session') {
@@ -296,8 +360,6 @@ export function PluginHostView({
           acpProfile: typeof payload.acpProfile === 'string' ? payload.acpProfile : undefined,
           prompt: typeof payload.prompt === 'string' ? payload.prompt : undefined,
         });
-      } else if (type === 'anix:compose' && typeof payload.text === 'string') {
-        if (payload.text.trim()) onComposePrompt?.(payload.text);
       } else if (type === 'anix:open-mobile-menu') {
         onOpenMobileMenu();
       } else if (type === 'anix:set-path') {
@@ -361,45 +423,23 @@ export function PluginHostView({
           menuId: resolvedView?.menuId ?? null,
           ...sanitized,
         });
-      } else if (type === 'anix:navigate' && typeof payload.view === 'string') {
-        const v = payload.view;
-        if (
-          v === 'chat' ||
-          v === 'bots' ||
-          v === 'schedules' ||
-          v === 'hive' ||
-          v === 'workflows' ||
-          v === 'tasks' ||
-          v === 'usage' ||
-          v === 'plugin'
-        ) {
-          onNavigate?.({
-            view: v,
-            botId: typeof payload.botId === 'string' ? payload.botId : null,
-            pluginId:
-              typeof payload.pluginId === 'string'
-                ? payload.pluginId
-                : v === 'plugin'
-                  ? (plugin?.id ?? pluginId)
-                  : null,
-            menuId: typeof payload.menuId === 'string' ? payload.menuId : null,
-            subpath: typeof payload.subpath === 'string' ? payload.subpath : null,
-          });
-        }
       }
     };
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
   }, [
+    frameId,
     onAttentionContext,
     onBadge,
     onComposePrompt,
     onCreateSession,
     onNavigate,
+    onNavigatePath,
     onNotify,
     onOpenMobileMenu,
     onOpenSession,
     onRecent,
+    onRefreshStatusBar,
     onSetSubpath,
     onToast,
     plugin,
