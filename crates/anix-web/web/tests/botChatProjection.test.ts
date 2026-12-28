@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'bun:test';
-import { fetchBotDetail } from '../src/api';
-import { computeBotWorkingState, isBotPureTimelineItem } from '../src/lib/botChatProjection';
+import { fetchBotDetail, recoverBot } from '../src/api';
+import {
+  computeBotWorkingState,
+  isBotPureTimelineItem,
+  summarizeBotErrorNotice,
+} from '../src/lib/botChatProjection';
 import type { SessionSnapshot, TimelineItem } from '../src/types';
 
 function makeSnapshot(items: TimelineItem[], busy = false): SessionSnapshot {
@@ -173,6 +177,132 @@ describe('single-track Bot timeline helpers', () => {
 
       await fetchBotDetail('demo', 'debian-dev', { includeMessages: true });
       expect(seenUrl).toBe('/api/nodes/debian-dev/api/bots/demo');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('allows only error-severity notices in bot_pure and hides warning/info/muted notices', () => {
+    const notices: TimelineItem[] = [
+      {
+        seq: 1,
+        id: 'n-info',
+        ts: '2026-12-28T15:03:00Z',
+        kind: 'notice',
+        severity: 'info',
+        text: 'worker started',
+      },
+      {
+        seq: 2,
+        id: 'n-warn',
+        ts: '2026-12-28T15:03:01Z',
+        kind: 'notice',
+        severity: 'warning',
+        text: '⚠ routine warning',
+      },
+      {
+        seq: 3,
+        id: 'n-muted',
+        ts: '2026-12-28T15:03:02Z',
+        kind: 'notice',
+        severity: 'muted',
+        text: 'context warmed',
+      },
+      {
+        seq: 4,
+        id: 'n-err',
+        ts: '2026-12-28T15:03:03Z',
+        kind: 'notice',
+        severity: 'error',
+        text: '✗ [main] provider error (acp_poisoned_model_unrecoverable): failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535',
+      },
+    ];
+    expect(notices.filter(isBotPureTimelineItem).map((it) => it.id)).toEqual(['n-err']);
+  });
+
+  it('summarizes fatal Bot error notices into human-friendly categories and preserves details', () => {
+    const modelErr = summarizeBotErrorNotice(
+      '✗ [main] provider error (acp_poisoned_model_unrecoverable): ACP model session still failed after automatic reconnect recovery: failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535',
+    );
+    expect(modelErr.kind).toBe('model_init');
+    expect(modelErr.compactMessage.startsWith('ACP model session')).toBe(true);
+    expect(modelErr.technicalDetail).toContain('MODEL_PLACEHOLDER_M535');
+
+    const crashErr = summarizeBotErrorNotice('✗ [main] worker exited unexpectedly (exit code 137)');
+    expect(crashErr.kind).toBe('worker_crash');
+    expect(crashErr.compactMessage).toBe('worker exited unexpectedly (exit code 137)');
+
+    const genericErr = summarizeBotErrorNotice('✗ [main] provider error: upstream timeout');
+    expect(genericErr.kind).toBe('generic');
+    expect(genericErr.compactMessage).toBe('upstream timeout');
+    expect(genericErr.technicalDetail).toBe('✗ [main] provider error: upstream timeout');
+  });
+
+  it('keeps direct working state when retrying a human prompt after a trailing error notice', () => {
+    const retriedBusy = computeBotWorkingState(
+      makeSnapshot(
+        [
+          {
+            seq: 1,
+            id: 'u1',
+            ts: '2026-12-28T15:03:00Z',
+            kind: 'user_message',
+            worker_id: 'main',
+            text: 'check status',
+            origin: { kind: 'human' },
+          },
+          {
+            seq: 2,
+            id: 'n-err',
+            ts: '2026-12-28T15:03:05Z',
+            kind: 'notice',
+            severity: 'error',
+            text: '✗ [main] provider error: failed to construct executor',
+          },
+        ],
+        true,
+      ),
+    );
+    expect(retriedBusy).toEqual({ showWorkingIndicator: true, workingInBackground: false });
+  });
+
+  it('recoverBot calls POST /api/bots/{id}/recover with local and remote node routing', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          bot_id: '509',
+          session_id: 's-live',
+          recycled_mux: true,
+          retried: true,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const localRes = await recoverBot('509');
+      expect(localRes.retried).toBe(true);
+      await recoverBot('509', { retryLastPrompt: false }, 'debian-dev');
+      expect(calls).toEqual([
+        {
+          url: '/api/bots/509/recover',
+          method: 'POST',
+          body: '{"retry_last_prompt":true}',
+        },
+        {
+          url: '/api/nodes/debian-dev/api/bots/509/recover',
+          method: 'POST',
+          body: '{"retry_last_prompt":false}',
+        },
+      ]);
     } finally {
       globalThis.fetch = origFetch;
     }

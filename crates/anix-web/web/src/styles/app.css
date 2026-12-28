@@ -16504,6 +16504,173 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   }
 }
 
+/* Restrained Bot Fatal Error Recovery Card (`bot_pure` error notice) */
+.anix-bot-error-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 16px 12px;
+  border-radius: 12px;
+  border: 0.5px solid color-mix(in srgb, var(--anix-alias-state-error-primary) 26%, var(--anix-alias-border-l2));
+  background: color-mix(in srgb, var(--anix-alias-state-warn-primary) 4.5%, var(--anix-alias-bg-layer-1));
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.anix-bot-error-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.anix-bot-error-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: color-mix(in srgb, var(--anix-alias-state-error-primary) 72%, var(--anix-alias-state-warn-primary));
+  flex-shrink: 0;
+}
+
+.anix-bot-error-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--anix-alias-label-primary);
+  min-width: 0;
+}
+
+.anix-bot-error-ts {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--anix-alias-label-caption);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.anix-bot-error-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--anix-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+
+.anix-bot-error-details {
+  font-size: 12px;
+  color: var(--anix-alias-label-tertiary);
+}
+
+.anix-bot-error-details > summary {
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--anix-alias-label-tertiary);
+  transition: color 120ms ease;
+}
+
+.anix-bot-error-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.anix-bot-error-chevron {
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+
+.anix-bot-error-details[open] .anix-bot-error-chevron {
+  transform: rotate(90deg);
+}
+
+.anix-bot-error-details > summary:hover {
+  color: var(--anix-alias-label-secondary);
+}
+
+.anix-bot-error-pre {
+  margin: 7px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 0.5px solid var(--anix-alias-border-l2);
+  background: var(--anix-alias-bg-layer-0);
+  font-family: var(--anix-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--anix-alias-label-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.anix-bot-error-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.anix-bot-error-recover-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 0.5px solid color-mix(in srgb, var(--anix-alias-state-error-primary) 28%, var(--anix-alias-border-l2));
+  background: var(--anix-alias-bg-layer-0);
+  color: var(--anix-alias-label-primary);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.anix-bot-error-recover-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--anix-alias-label-primary) 6%, var(--anix-alias-bg-layer-0));
+  border-color: color-mix(in srgb, var(--anix-alias-state-error-primary) 42%, var(--anix-alias-border-l2));
+}
+
+.anix-bot-error-recover-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.anix-bot-error-inspect-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--anix-alias-label-tertiary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.anix-bot-error-inspect-btn:hover {
+  color: var(--anix-alias-label-primary);
+  background: color-mix(in srgb, var(--anix-alias-label-primary) 5%, transparent);
+}
+
+@media (max-width: 768px) {
+  .anix-bot-error-card {
+    padding: 12px 13px 11px;
+  }
+
+  .anix-bot-error-recover-btn {
+    height: 34px;
+    padding: 0 13px;
+  }
+}
+
 /* Subtle Session Roll-over Divider */
 .anix-bot-rollover-divider {
   display: flex;

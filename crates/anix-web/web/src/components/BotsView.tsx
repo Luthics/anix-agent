@@ -53,6 +53,7 @@ import {
   deleteTrigger,
   ensureBotSession,
   fetchBotDetail,
+  recoverBot,
   respondBotRequest,
   rolloverBotSession,
   toggleTrigger,
@@ -367,6 +368,7 @@ export function BotsView({
   const [showClosedGoals, setShowClosedGoals] = useState(false);
   const [savingGoal, setSavingGoal] = useState(false);
   const [rollingOver, setRollingOver] = useState(false);
+  const [recoveringBot, setRecoveringBot] = useState(false);
 
   // Optional inline Schedule Reminder inside Triggers drawer
   const [schedulePrompt, setSchedulePrompt] = useState('');
@@ -880,6 +882,27 @@ export function BotsView({
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setRollingOver(false);
+    }
+  };
+
+  const handleRecoverBot = async () => {
+    const bid = detail?.bot.id ?? selectedEntry?.item.bot.id ?? selectedBotId;
+    if (!bid || recoveringBot) return;
+    setRecoveringBot(true);
+    try {
+      const res = await recoverBot(bid, { retryLastPrompt: true }, effectiveNodeId);
+      onToast(
+        res.retried ? t('bots.toast_recovered_retried') : t('bots.toast_recovered'),
+        'success',
+      );
+      if (res.session_id) {
+        onBindBotSession(bid, effectiveNodeId, res.session_id);
+      }
+      await Promise.all([refreshList(), refreshDetail(bid)]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setRecoveringBot(false);
     }
   };
 
@@ -2131,6 +2154,8 @@ export function BotsView({
                             botId: activeBotId || '',
                             botName: activeBotName,
                             goals: botGoals,
+                            recovering: recoveringBot,
+                            onRecoverBot: () => void handleRecoverBot(),
                             onInspectSession: (sid) => {
                               const target = sid || resolvedBotSessionId;
                               if (!target) return;

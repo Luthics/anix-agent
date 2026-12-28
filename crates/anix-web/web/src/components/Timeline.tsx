@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  AlertTriangle,
   ArrowDown,
   BellRing,
   Bot,
@@ -22,6 +23,7 @@ import {
   ListChecks,
   Loader2,
   Quote,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -31,7 +33,11 @@ import {
 } from 'lucide-react';
 import { resolveMediaUrl } from '../api';
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
-import { computeBotWorkingState, isBotPureTimelineItem } from '../lib/botChatProjection';
+import {
+  computeBotWorkingState,
+  isBotPureTimelineItem,
+  summarizeBotErrorNotice,
+} from '../lib/botChatProjection';
 import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../lib/clipboard';
 import {
   fmtBytes,
@@ -72,6 +78,8 @@ export interface BotTimelineViewConfig {
   botName: string;
   goals: BotGoalDto[];
   onInspectSession: (sessionId?: string) => void;
+  recovering?: boolean;
+  onRecoverBot?: () => void;
 }
 
 interface TimelineProps {
@@ -906,6 +914,10 @@ const TimelineRow = memo(function TimelineRow({
   botContext?: {
     goalTitles: Map<string, string>;
     onInspectSession: (sessionId?: string) => void;
+    recovering?: boolean;
+    onRecoverBot?: () => void;
+    isBusy?: boolean;
+    latestErrorNoticeId?: string | null;
   } | null;
 }) {
   const { t } = useI18n();
@@ -1158,6 +1170,86 @@ const TimelineRow = memo(function TimelineRow({
         />
       );
     case 'notice': {
+      if (botContext && item.severity === 'error') {
+        const parsed = summarizeBotErrorNotice(item.text);
+        const headline =
+          parsed.kind === 'model_init'
+            ? t('bots.error_card_model_title')
+            : parsed.kind === 'worker_crash'
+              ? t('bots.error_card_crash_title')
+              : t('bots.error_card_title');
+        const bodyText =
+          parsed.kind === 'model_init'
+            ? t('bots.error_card_model_hint')
+            : parsed.kind === 'worker_crash'
+              ? t('bots.error_card_crash_hint')
+              : parsed.compactMessage;
+        const rawDetails =
+          parsed.kind === 'generic'
+            ? parsed.technicalDetail
+            : parsed.technicalDetail || parsed.compactMessage;
+        const showRecover =
+          Boolean(botContext.onRecoverBot) &&
+          (item.id === botContext.latestErrorNoticeId || !botContext.isBusy);
+        return (
+          <article
+            className="anix-bot-error-card"
+            role="alert"
+            data-testid="bot-error-recovery-card"
+          >
+            <div className="anix-bot-error-head">
+              <span className="anix-bot-error-ico" aria-hidden="true">
+                <AlertTriangle size={13.5} />
+              </span>
+              <span className="anix-bot-error-title">{headline}</span>
+              {item.ts && (
+                <span className="anix-bot-error-ts">{fmtRelativeTime(item.ts)}</span>
+              )}
+            </div>
+            <p className="anix-bot-error-body">{bodyText}</p>
+            {rawDetails && (
+              <details className="anix-bot-error-details">
+                <summary>
+                  <ChevronRight size={12} className="anix-bot-error-chevron" aria-hidden="true" />
+                  <span>{t('bots.error_card_details')}</span>
+                </summary>
+                <pre className="anix-bot-error-pre">{rawDetails}</pre>
+              </details>
+            )}
+            <div className="anix-bot-error-actions">
+              {showRecover && (
+                <button
+                  type="button"
+                  className="anix-bot-error-recover-btn"
+                  data-testid="bot-error-recover-btn"
+                  disabled={Boolean(botContext.recovering)}
+                  onClick={() => botContext.onRecoverBot?.()}
+                >
+                  {botContext.recovering ? (
+                    <Loader2 size={12.5} className="anix-spin" />
+                  ) : (
+                    <RefreshCw size={12.5} />
+                  )}
+                  <span>
+                    {botContext.recovering
+                      ? t('bots.error_recovering')
+                      : t('bots.error_recover_btn')}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="anix-bot-error-inspect-btn"
+                data-testid="bot-error-inspect-btn"
+                onClick={() => botContext.onInspectSession()}
+              >
+                <span>{t('bots.error_inspect_process')}</span>
+                <ExternalLink size={11} />
+              </button>
+            </div>
+          </article>
+        );
+      }
       const cls =
         item.severity === 'error'
           ? ' error'
@@ -1487,17 +1579,35 @@ export function Timeline({
     });
   }, []);
 
-  const botContext = useMemo(
-    () =>
-      botView
-        ? { goalTitles: botGoalTitles, onInspectSession: botView.onInspectSession }
-        : null,
-    [botView, botGoalTitles],
-  );
-
   const botPureItems = useMemo(
     () => (botView ? items.filter(isBotPureTimelineItem) : []),
     [botView, items],
+  );
+
+  const latestBotErrorNoticeId = useMemo(() => {
+    if (!botView) return null;
+    for (let i = botPureItems.length - 1; i >= 0; i -= 1) {
+      const it = botPureItems[i];
+      if (it.kind === 'notice' && it.severity === 'error') {
+        return it.id;
+      }
+    }
+    return null;
+  }, [botView, botPureItems]);
+
+  const botContext = useMemo(
+    () =>
+      botView
+        ? {
+            goalTitles: botGoalTitles,
+            onInspectSession: botView.onInspectSession,
+            recovering: Boolean(botView.recovering),
+            onRecoverBot: botView.onRecoverBot,
+            isBusy,
+            latestErrorNoticeId: latestBotErrorNoticeId,
+          }
+        : null,
+    [botView, botGoalTitles, isBusy, latestBotErrorNoticeId],
   );
 
   const projectedRows = useMemo<ProjectedTimelineRow[]>(
@@ -1533,7 +1643,10 @@ export function Timeline({
       if (it.kind === 'tool_call' || it.kind === 'reasoning') {
         return expandedIds.has(it.id) ? 180 : 28;
       }
-      if (it.kind === 'notice' || it.kind === 'compact' || it.kind === 'fold' || it.kind === 'bot_rollover') return 34;
+      if (it.kind === 'notice') {
+        return botView && it.severity === 'error' ? 148 : 34;
+      }
+      if (it.kind === 'compact' || it.kind === 'fold' || it.kind === 'bot_rollover') return 34;
       if (it.kind === 'user_message') return 68;
       if (it.kind === 'bot_say') {
         return Math.min(360, Math.max(88, Math.ceil((it.text.length || 120) / 3.2)));
@@ -1859,13 +1972,19 @@ export function Timeline({
               virtualizer.getVirtualItems().map((vRow) => {
                 const row = projectedRows[vRow.index];
                 if (!row) return null;
+                const isBotErrorCard =
+                  Boolean(botView) &&
+                  row.kind === 'item' &&
+                  row.item.kind === 'notice' &&
+                  row.item.severity === 'error';
                 const isProcess =
-                  row.kind === 'turn_summary' ||
-                  row.kind === 'process_group' ||
-                  row.item.kind === 'tool_call' ||
-                  row.item.kind === 'reasoning' ||
-                  row.item.kind === 'notice' ||
-                  row.item.kind === 'compact';
+                  !isBotErrorCard &&
+                  (row.kind === 'turn_summary' ||
+                    row.kind === 'process_group' ||
+                    row.item.kind === 'tool_call' ||
+                    row.item.kind === 'reasoning' ||
+                    row.item.kind === 'notice' ||
+                    row.item.kind === 'compact');
                 const gapClass =
                   row.kind === 'turn_summary' && !row.open
                     ? 'gap-turn-summary'

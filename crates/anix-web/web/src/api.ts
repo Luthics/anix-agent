@@ -1931,6 +1931,30 @@ export function markBotRead(
   );
 }
 
+export interface RecoverBotResponse {
+  ok: boolean;
+  bot_id: string;
+  session_id: string | null;
+  recycled_mux: boolean;
+  retried: boolean;
+}
+
+export function recoverBot(
+  id: string,
+  opts: { retryLastPrompt?: boolean } = {},
+  nodeId: string | null = null,
+): Promise<RecoverBotResponse> {
+  return requestJson<RecoverBotResponse>(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/recover`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ retry_last_prompt: opts.retryLastPrompt ?? true }),
+      timeoutMs: 20_000,
+    },
+  );
+}
+
 export function rolloverBotSession(
   id: string,
   note?: string,
