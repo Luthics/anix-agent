@@ -1589,16 +1589,43 @@ export function App() {
     [localGatewayId, handleSwitchNode],
   );
 
+  const lastBotBindKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (activeView !== 'bots') {
+      lastBotBindKeyRef.current = null;
+    }
+  }, [activeView]);
+
   const handleBindBotSession = useCallback(
     (botId: string | null, hostNodeId: string | null, sessionId: string | null) => {
       const normalizedHost =
         hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
-      setActiveBotBinding(
-        botId ? { botId, hostNodeId: normalizedHost, sessionId } : null,
-      );
-      if (!sessionId) return;
+      const bindKey = `${botId ?? ''}:${normalizedHost ?? ''}:${sessionId ?? ''}`;
+      setActiveBotBinding((prev) => {
+        if (!botId) return prev === null ? null : null;
+        if (
+          prev &&
+          prev.botId === botId &&
+          prev.hostNodeId === normalizedHost &&
+          prev.sessionId === sessionId
+        ) {
+          return prev;
+        }
+        return { botId, hostNodeId: normalizedHost, sessionId };
+      });
+      if (!sessionId) {
+        lastBotBindKeyRef.current = bindKey;
+        return;
+      }
       const normalizedActiveNode =
         activeNodeId && activeNodeId !== localGatewayId ? activeNodeId : null;
+      if (
+        lastBotBindKeyRef.current === bindKey &&
+        normalizedHost === normalizedActiveNode
+      ) {
+        return;
+      }
+      lastBotBindKeyRef.current = bindKey;
       if (normalizedHost === normalizedActiveNode) {
         selectSession(sessionId, { view: 'bot_pure' });
       } else {
@@ -1625,6 +1652,9 @@ export function App() {
       setMobileSurface('detail');
       handleChangeView('bots');
       const matched = botsList.find((e) => botEntryMatches(e, botId, resolvedNode));
+      // Bind synchronously in the click event so cached snapshots hydrate in the exact same
+      // React render frame (`liveChatBound === true` on frame 1 -> zero welcome flash!).
+      handleBindBotSession(botId, resolvedNode, matched?.item.bot.session_id ?? null);
       recordRecent({
         kind: 'bot',
         botId,
@@ -1633,7 +1663,29 @@ export function App() {
         subtitle: resolvedNode ? `@${botId} · ${resolvedNode}` : `@${botId}`,
       });
     },
-    [botsList, handleChangeView, localGatewayId, recordRecent],
+    [botsList, handleBindBotSession, handleChangeView, localGatewayId, recordRecent],
+  );
+
+  const handleBotsViewSelectBot = useCallback(
+    (bid: string | null, nid: string | null) => {
+      const resolved = nid && nid !== localGatewayId ? nid : null;
+      setBotNodeId(resolved);
+      setSelectedBotId(bid);
+      if (bid) {
+        const matched = botsList.find((e) => botEntryMatches(e, bid, resolved));
+        handleBindBotSession(bid, resolved, matched?.item.bot.session_id ?? null);
+      } else {
+        handleBindBotSession(null, null, null);
+      }
+      if (isMobile) {
+        setMobileTab('bots');
+        setMobileSurface(bid ? 'detail' : 'list');
+        if (bid) {
+          setActiveView('bots');
+        }
+      }
+    },
+    [botsList, handleBindBotSession, isMobile, localGatewayId],
   );
 
   const handleTogglePinBot = useCallback(
@@ -2805,16 +2857,7 @@ export function App() {
             localGatewayId={localGatewayId}
             selectedNodeId={botNodeId}
             selectedBotId={selectedBotId}
-            onSelectBot={(bid, nid) => {
-              const resolved = nid && nid !== localGatewayId ? nid : null;
-              setBotNodeId(resolved);
-              setSelectedBotId(bid);
-              if (bid) {
-                setMobileTab('bots');
-                setMobileSurface('detail');
-                setActiveView('bots');
-              }
-            }}
+            onSelectBot={handleBotsViewSelectBot}
             bots={botsList}
             botsLoading={botsLoading}
             customOrder={botOrder}
@@ -3298,15 +3341,7 @@ export function App() {
             localGatewayId={localGatewayId}
             selectedNodeId={botNodeId}
             selectedBotId={selectedBotId}
-            onSelectBot={(bid, nid) => {
-              const resolved = nid && nid !== localGatewayId ? nid : null;
-              setBotNodeId(resolved);
-              setSelectedBotId(bid);
-              if (isMobile) {
-                setMobileTab('bots');
-                setMobileSurface(bid ? 'detail' : 'list');
-              }
-            }}
+            onSelectBot={handleBotsViewSelectBot}
             bots={botsList}
             botsLoading={botsLoading}
             customOrder={botOrder}

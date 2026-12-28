@@ -1,5 +1,30 @@
 export type BotComposerMode = 'live' | 'binding' | 'cold_starter';
 
+export type BotChatStage = 'chat' | 'binding' | 'welcome';
+
+/**
+ * Determine which main stage surface to render for the active Bot:
+ * - `chat`: WebSocket snapshot is bound and has pure chat items or is actively busy.
+ * - `binding`: Bot already has a persisted `session_id` and is awaiting WS snapshot binding.
+ *   Never render `.anix-bots-welcome-wrap` here; keep `liveComposerSlot` docked at the bottom!
+ * - `welcome`: ONLY when the Bot is genuinely cold (`!hasSessionId`) OR already bound and
+ *   confirmed idle with zero pure chat messages.
+ */
+export function resolveBotChatStage(params: {
+  hasSessionId: boolean;
+  liveChatBound: boolean;
+  hasMessages: boolean;
+  isBusy: boolean;
+}): BotChatStage {
+  if (params.liveChatBound && (params.hasMessages || params.isBusy)) {
+    return 'chat';
+  }
+  if (params.hasSessionId && !params.liveChatBound) {
+    return 'binding';
+  }
+  return 'welcome';
+}
+
 /**
  * Normalize a host node identifier so local host references (`null`, `undefined`, `""`, or
  * `localGatewayId`) compare equal to `null`.

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   isBotSessionBound,
   normalizeBotHostNodeId,
+  resolveBotChatStage,
   resolveBotComposerMode,
   shouldShowMobileFullBotRoster,
 } from '../src/lib/botViewState';
@@ -28,6 +29,65 @@ describe('botViewState: composer mode & no fallback flash', () => {
     expect(resolveBotComposerMode({ botSessionId: 's-0c097a4c52', liveChatBound: true })).toBe(
       'live',
     );
+  });
+});
+
+describe('botViewState: three-state chat stage & zero welcome flash', () => {
+  test('returns binding (NEVER welcome) whenever a warm Bot has session_id and is not yet bound', () => {
+    expect(
+      resolveBotChatStage({
+        hasSessionId: true,
+        liveChatBound: false,
+        hasMessages: false,
+        isBusy: false,
+      }),
+    ).toBe('binding');
+    expect(
+      resolveBotChatStage({
+        hasSessionId: true,
+        liveChatBound: false,
+        hasMessages: true,
+        isBusy: true,
+      }),
+    ).toBe('binding');
+  });
+
+  test('returns chat when bound with messages or while busy', () => {
+    expect(
+      resolveBotChatStage({
+        hasSessionId: true,
+        liveChatBound: true,
+        hasMessages: true,
+        isBusy: false,
+      }),
+    ).toBe('chat');
+    expect(
+      resolveBotChatStage({
+        hasSessionId: true,
+        liveChatBound: true,
+        hasMessages: false,
+        isBusy: true,
+      }),
+    ).toBe('chat');
+  });
+
+  test('returns welcome ONLY for genuinely cold Bots or bound confirmed-empty idle sessions', () => {
+    expect(
+      resolveBotChatStage({
+        hasSessionId: false,
+        liveChatBound: false,
+        hasMessages: false,
+        isBusy: false,
+      }),
+    ).toBe('welcome');
+    expect(
+      resolveBotChatStage({
+        hasSessionId: true,
+        liveChatBound: true,
+        hasMessages: false,
+        isBusy: false,
+      }),
+    ).toBe('welcome');
   });
 });
 

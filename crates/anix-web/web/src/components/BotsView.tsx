@@ -80,7 +80,11 @@ import {
   setCachedBotDetail,
   updateCachedBotDetail,
 } from '../lib/botDetailCache';
-import { resolveBotComposerMode, shouldShowMobileFullBotRoster } from '../lib/botViewState';
+import {
+  resolveBotChatStage,
+  resolveBotComposerMode,
+  shouldShowMobileFullBotRoster,
+} from '../lib/botViewState';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtBytes, fmtRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
@@ -591,11 +595,17 @@ export function BotsView({
     }
   };
 
-  const hasVisiblePureChat = useMemo(() => {
+  const hasSessionId = Boolean(resolvedBotSessionId && resolvedBotSessionId.trim().length > 0);
+  const hasPureChatMessages = useMemo(() => {
     if (!liveChatBound || !activeSnapshot) return false;
-    if (activeBusy) return true;
     return activeSnapshot.timeline.items.some(isBotPureTimelineItem);
-  }, [liveChatBound, activeSnapshot, activeBusy]);
+  }, [liveChatBound, activeSnapshot]);
+  const chatStage = resolveBotChatStage({
+    hasSessionId,
+    liveChatBound,
+    hasMessages: hasPureChatMessages,
+    isBusy: activeBusy,
+  });
 
   const agentCardText = useMemo(
     () => (detail?.agent_card ? JSON.stringify(detail.agent_card, null, 2) : ''),
@@ -1011,11 +1021,9 @@ export function BotsView({
   const activeOpenGoalCount = detail
     ? openGoals.length
     : (selectedEntry?.item.open_goals_count ?? 0);
-  // Decouple main chat stage from `fetchBotDetail`: once the Bot entry is known and the live
-  // WS snapshot (or 0ms cache) is bound, render the full chat immediately without blank Loading!
-  const canRenderChatStage = Boolean(
-    detail || (selectedEntry && liveChatBound && activeSnapshot),
-  );
+  // Decouple main chat stage from `fetchBotDetail`: once the Bot entry or cached detail is known,
+  // render the header & stage immediately (`chat` / quiet `binding` / `welcome`) without flashes.
+  const canRenderChatStage = Boolean(detail || selectedEntry);
 
   const activeBotPinned = activeBotId
     ? pinnedNavIds.has(botNavId(activeBotId, effectiveNodeId))
@@ -1861,9 +1869,9 @@ export function BotsView({
               </div>
             )}
 
-            {/* Main Pure Minimalist Chat Area (unified Timeline in botView mode OR Clean Welcome Hero) */}
+            {/* Main Pure Minimalist Chat Area (unified Timeline / calm binding placeholder / Welcome Hero) */}
             <div className="anix-bots-chat-stage">
-              {hasVisiblePureChat ? (
+              {chatStage === 'chat' ? (
                 <>
                   <Timeline
                     snapshot={liveChatBound ? activeSnapshot : null}
@@ -1920,6 +1928,27 @@ export function BotsView({
                       </div>
                     </div>
                   )}
+                </>
+              ) : chatStage === 'binding' ? (
+                <>
+                  <div
+                    className="anix-bots-binding-stage"
+                    data-testid="bot-binding-stage"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <span className="anix-bots-binding-hint">
+                      {t('composer.connecting_session')}
+                    </span>
+                  </div>
+                  {liveOverlaysSlot}
+                  <AsyncQuestionsBanner
+                    questions={sessionQuestions}
+                    botRequests={pendingBotRequests}
+                    onRespondQuestion={onRespondSessionQuestion}
+                    onRespondBotRequest={handleRespondBotReq}
+                  />
+                  {liveComposerSlot}
                 </>
               ) : (
                 <div className="anix-bots-welcome-wrap">
