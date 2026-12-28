@@ -151,6 +151,7 @@ fn build_canonical_wire_fixture() -> Value {
                 origin: Some(workbench_proto::PromptOrigin::Human),
                 steering: false,
                 media: Vec::new(),
+                sender: None,
             },
         },
         TimelineItem {
@@ -294,6 +295,7 @@ fn build_canonical_wire_fixture() -> Value {
             session_id: "s-root-01".to_owned(),
             text: "Draft follow-up".to_owned(),
             rev: 1,
+            source_client_id: None,
         },
     ];
 

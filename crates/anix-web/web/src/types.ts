@@ -241,6 +241,17 @@ export interface TimelineMedia {
   filename: string;
 }
 
+export type MessageSenderKind = 'human' | 'bot' | 'external_bot' | 'bridge' | 'system' | string;
+
+export interface MessageSenderDto {
+  id: string;
+  name: string;
+  kind?: MessageSenderKind | null;
+  is_self?: boolean | null;
+  avatar_text?: string | null;
+  badge?: string | null;
+}
+
 export type TimelineItem =
   | (TimelineItemBase & {
       kind: 'user_message';
@@ -249,6 +260,7 @@ export type TimelineItem =
       origin?: PromptOrigin | null;
       steering?: boolean;
       media?: TimelineMedia[];
+      sender?: MessageSenderDto | null;
     })
   | (TimelineItemBase & {
       kind: 'reasoning';
@@ -310,6 +322,7 @@ export type TimelineItem =
       title?: string | null;
       level?: string | null;
       goal_id?: string | null;
+      sender?: MessageSenderDto | null;
     })
   | (TimelineItemBase & {
       kind: 'bot_rollover';
@@ -1390,11 +1403,71 @@ export interface PluginStatusBarSlotDto {
   when?: string | null;
 }
 
+export interface PluginConversationProviderSpecDto {
+  list_path: string;
+  messages_path: string;
+  send_path: string;
+  mark_read_path?: string | null;
+  events_ws_path?: string | null;
+}
+
+export type ConversationEntryKind = 'human' | 'group' | 'external_bot' | 'channel';
+
+export interface ConversationEntryDto {
+  id: string;
+  kind: ConversationEntryKind | string;
+  name: string;
+  avatar_text?: string | null;
+  subtitle?: string | null;
+  unread_count?: number;
+  last_preview?: string | null;
+  last_message_at?: string | null;
+  online?: boolean;
+  busy?: boolean;
+  badge?: string | null;
+}
+
+export interface ConversationMessageDto {
+  id: string;
+  ts: string;
+  text: string;
+  sender: MessageSenderDto;
+  media?: TimelineMedia[];
+}
+
+export interface ConversationMessagesResponseDto {
+  items: ConversationMessageDto[];
+  has_more?: boolean;
+}
+
+export interface ConversationSendResponseDto {
+  ok: boolean;
+  message?: ConversationMessageDto | null;
+  error?: string;
+}
+
+export type ConversationWsEventDto =
+  | {
+      type: 'message_created';
+      conversation_id: string;
+      message: ConversationMessageDto;
+    }
+  | {
+      type: 'conversation_updated';
+      conversation: ConversationEntryDto;
+    }
+  | {
+      type: 'typing';
+      conversation_id: string;
+      busy: boolean;
+    };
+
 export interface PluginUiSlotsSpecDto {
   composer_actions?: PluginComposerActionSlotDto[];
   composer_file_ingest?: PluginComposerFileIngestSlotDto | null;
   composer_slash?: PluginComposerSlashSlotDto[];
   status_bar?: PluginStatusBarSlotDto | null;
+  conversation_provider?: PluginConversationProviderSpecDto | null;
 }
 
 export interface PluginStatusBarPopoverItemDto {

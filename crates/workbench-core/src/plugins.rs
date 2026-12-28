@@ -155,6 +155,26 @@ pub struct PluginStatusBarSlot {
     pub when: Option<String>,
 }
 
+/// Declarative Conversation Bus provider (`ui_slots.conversation_provider`).
+///
+/// Allows any POSIX plugin to expose human chats, team rooms, bridge channels, or external
+/// protocol bots directly inside the native Workbench IM roster, `<Timeline>`, and `<Composer>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginConversationProviderSpec {
+    /// Relative plugin service path returning conversation summaries (`{ items: [...] }` or array).
+    pub list_path: String,
+    /// Relative plugin service path template supporting `{id}` for fetching paginated messages.
+    pub messages_path: String,
+    /// Relative plugin service path template supporting `{id}` for sending a message.
+    pub send_path: String,
+    /// Optional relative plugin service path template supporting `{id}` for marking a conversation read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_read_path: Option<String>,
+    /// Optional relative plugin service WebSocket path (resolved under `/ws/plugins/<id>/service/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_ws_path: Option<String>,
+}
+
 /// VS Code-inspired declarative UI extension slots (`manifest.ui_slots`), 100% optional and domain-agnostic.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginUiSlotsSpec {
@@ -166,6 +186,8 @@ pub struct PluginUiSlotsSpec {
     pub composer_slash: Vec<PluginComposerSlashSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_bar: Option<PluginStatusBarSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_provider: Option<PluginConversationProviderSpec>,
 }
 
 impl PluginUiSlotsSpec {
@@ -174,6 +196,7 @@ impl PluginUiSlotsSpec {
             && self.composer_file_ingest.is_none()
             && self.composer_slash.is_empty()
             && self.status_bar.is_none()
+            && self.conversation_provider.is_none()
     }
 
     /// Strict validation & normalization of all `ui_slots` entries.
@@ -220,11 +243,17 @@ impl PluginUiSlotsSpec {
             None => None,
         };
 
+        let conversation_provider = match &self.conversation_provider {
+            Some(spec) => Some(validate_conversation_provider_slot(spec)?),
+            None => None,
+        };
+
         Ok(PluginUiSlotsSpec {
             composer_actions,
             composer_file_ingest,
             composer_slash,
             status_bar,
+            conversation_provider,
         })
     }
 
@@ -269,11 +298,17 @@ impl PluginUiSlotsSpec {
             .as_ref()
             .and_then(|spec| validate_status_bar_slot(spec).ok());
 
+        let conversation_provider = self
+            .conversation_provider
+            .as_ref()
+            .and_then(|spec| validate_conversation_provider_slot(spec).ok());
+
         let out = PluginUiSlotsSpec {
             composer_actions,
             composer_file_ingest,
             composer_slash,
             status_bar,
+            conversation_provider,
         };
         if out.is_empty() { None } else { Some(out) }
     }
@@ -1251,6 +1286,91 @@ fn validate_status_bar_slot(spec: &PluginStatusBarSlot) -> Result<PluginStatusBa
         path,
         interval_secs,
         when,
+    })
+}
+
+/// Validate a conversation ID used in `conversation_provider` path substitution.
+/// Rejects slashes, backslashes, traversal (`..`, `%2e`, `%2f`, `%5c`), whitespace, and control chars.
+pub fn validate_conversation_id(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    let lower = clean.to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 128
+        || clean == "."
+        || clean == ".."
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+        || contains_encoded_traversal(&lower)
+    {
+        return Err(format!("invalid conversation id `{raw}`"));
+    }
+    Ok(clean.to_owned())
+}
+
+/// Validate a relative plugin service path template for `conversation_provider`.
+///
+/// When `allow_id_placeholder` is `true`, permits exact `{id}` path/query placeholders while
+/// rejecting any other `{...}` template syntax and enforcing the full `validate_plugin_service_endpoint`
+/// containment invariants (no absolute URLs, no `..`, no reserved host namespaces).
+pub fn validate_plugin_service_template_endpoint(
+    raw: &str,
+    allow_id_placeholder: bool,
+) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("empty conversation_provider endpoint".to_owned());
+    }
+    let sentinel = "__anix_conv_id__";
+    let check_str = if allow_id_placeholder {
+        clean.replace("{id}", sentinel)
+    } else {
+        clean.to_owned()
+    };
+    if check_str.contains('{') || check_str.contains('}') {
+        return Err(format!(
+            "unsupported template placeholder in conversation_provider endpoint `{raw}` (only `{{id}}` is allowed)"
+        ));
+    }
+    let normalized = validate_plugin_service_endpoint(&check_str)?;
+    if allow_id_placeholder {
+        Ok(normalized.replace(sentinel, "{id}"))
+    } else {
+        Ok(normalized)
+    }
+}
+
+fn validate_conversation_provider_slot(
+    spec: &PluginConversationProviderSpec,
+) -> Result<PluginConversationProviderSpec, String> {
+    let list_path = validate_plugin_service_template_endpoint(&spec.list_path, false)?;
+    let messages_path = validate_plugin_service_template_endpoint(&spec.messages_path, true)?;
+    let send_path = validate_plugin_service_template_endpoint(&spec.send_path, true)?;
+    let mark_read_path = match spec
+        .mark_read_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_plugin_service_template_endpoint(raw, true)?),
+        None => None,
+    };
+    let events_ws_path = match spec
+        .events_ws_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_plugin_service_template_endpoint(raw, false)?),
+        None => None,
+    };
+    Ok(PluginConversationProviderSpec {
+        list_path,
+        messages_path,
+        send_path,
+        mark_read_path,
+        events_ws_path,
     })
 }
 
@@ -2504,6 +2624,51 @@ mod tests {
         .unwrap();
         let loaded_bad = install_plugin_dir(&bad_src, &plugins_dir, None).unwrap();
         assert!(loaded_bad.manifest.ui_slots.is_none());
+
+        // 5. `ui_slots.conversation_provider` parses `{id}` templates and rejects unsafe paths/placeholders.
+        let conv_src = root.join("conv-bridge");
+        fs::create_dir_all(&conv_src).unwrap();
+        fs::write(
+            conv_src.join("manifest.json"),
+            r#"{
+              "id": "conv-bridge",
+              "name": "External Bot Bridge",
+              "ui_slots": {
+                "conversation_provider": {
+                  "list_path": "conversations",
+                  "messages_path": "conversations/{id}/messages",
+                  "send_path": "/conversations/{id}/send",
+                  "mark_read_path": "conversations/{id}/read",
+                  "events_ws_path": "/events/ws"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let conv_plug = install_plugin_dir(&conv_src, &plugins_dir, None).unwrap();
+        let cp = conv_plug
+            .manifest
+            .ui_slots
+            .expect("conv ui_slots")
+            .conversation_provider
+            .expect("conversation_provider");
+        assert_eq!(cp.list_path, "/conversations");
+        assert_eq!(cp.messages_path, "/conversations/{id}/messages");
+        assert_eq!(cp.send_path, "/conversations/{id}/send");
+        assert_eq!(
+            cp.mark_read_path.as_deref(),
+            Some("/conversations/{id}/read")
+        );
+        assert_eq!(cp.events_ws_path.as_deref(), Some("/events/ws"));
+
+        assert!(validate_conversation_id("room-123").is_ok());
+        assert!(validate_conversation_id("../secret").is_err());
+        assert!(validate_conversation_id("a/b").is_err());
+        assert!(validate_plugin_service_template_endpoint("/conversations/{other}/send", true).is_err());
+        assert!(validate_plugin_service_template_endpoint("/conversations/{id}", false).is_err());
+        assert!(validate_plugin_service_template_endpoint("https://evil.com/{id}", true).is_err());
+        assert!(validate_plugin_service_template_endpoint("/api/sessions/{id}/send", true).is_err());
+        assert!(validate_plugin_service_template_endpoint("/conversations/../{id}", true).is_err());
 
         let _ = fs::remove_dir_all(root);
     }

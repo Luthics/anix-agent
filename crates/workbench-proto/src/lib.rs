@@ -59,7 +59,7 @@ pub use time::{
 };
 pub use tool_norm::{parse_acp_cost_usd, parse_acp_usage_value};
 pub use timeline::{
-    DEFAULT_BOT_PURE_LIMIT_ITEMS, DeltaField, NoticeSeverity, SnapshotOptions,
+    DEFAULT_BOT_PURE_LIMIT_ITEMS, DeltaField, MessageSender, NoticeSeverity, SnapshotOptions,
     TimelineHistoryPage, TimelineItem, TimelineItemKind, TimelineMedia, TimelinePatch,
     TimelineSnapshot, TimelineView, ToolCallDetail, ToolCallMeta, ToolCategory, ToolChipTone,
     ToolParamChip, filter_patches_for_view, is_bot_pure_item,

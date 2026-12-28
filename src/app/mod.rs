@@ -1526,6 +1526,7 @@ impl Workbench {
                         origin,
                         steering,
                         media,
+                        ..
                     } => {
                         if let Some(pos) = self
                             .local_submitted_prompts

@@ -1283,6 +1283,7 @@ mod light_node_tests {
                 origin: Some(workbench_proto::PromptOrigin::Human),
                 steering: false,
                 media: Vec::new(),
+                sender: None,
             },
         });
         assert!(!super::recovery::is_inflight_turn_already_delivered(
@@ -2781,6 +2782,13 @@ mod light_node_tests {
                   "path": "/status",
                   "interval_secs": 2,
                   "when": "all"
+                },
+                "conversation_provider": {
+                  "list_path": "conversations",
+                  "messages_path": "conversations/{id}/messages",
+                  "send_path": "conversations/{id}/send",
+                  "mark_read_path": "conversations/{id}/read",
+                  "events_ws_path": "events/ws"
                 }
               }
             }"#,
@@ -2866,6 +2874,23 @@ mod light_node_tests {
         assert_eq!(slots["composer_slash"][0]["command"], "/note");
         assert_eq!(slots["status_bar"]["path"], "/status");
         assert_eq!(slots["status_bar"]["interval_secs"], 5);
+        assert_eq!(slots["conversation_provider"]["list_path"], "/conversations");
+        assert_eq!(
+            slots["conversation_provider"]["messages_path"],
+            "/conversations/{id}/messages"
+        );
+        assert_eq!(
+            slots["conversation_provider"]["send_path"],
+            "/conversations/{id}/send"
+        );
+        assert_eq!(
+            slots["conversation_provider"]["mark_read_path"],
+            "/conversations/{id}/read"
+        );
+        assert_eq!(
+            slots["conversation_provider"]["events_ws_path"],
+            "/events/ws"
+        );
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

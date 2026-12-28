@@ -107,6 +107,28 @@ pub struct TimelineMedia {
     pub filename: String,
 }
 
+/// First-class participant identity attached to multi-party or external-protocol timeline messages.
+///
+/// Always optional (`None` on legacy single-user sessions) so existing `timeline.jsonl` logs
+/// deserialize unchanged with zero migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSender {
+    pub id: String,
+    pub name: String,
+    /// Participant role/source kind (`"human"` | `"bot"` | `"external_bot"` | `"bridge"` | `"system"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `true` when sent by the local viewer (right-aligned bubble); `false` for other parties (left-aligned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_self: Option<bool>,
+    /// Optional 1–2 char monogram shown in the compact sender avatar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_text: Option<String>,
+    /// Optional subtle source/protocol badge (e.g. `"External Bot"`, `"Bridge"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+}
+
 /// Structured conversation / execution item stored in a session timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -121,6 +143,9 @@ pub enum TimelineItemKind {
         steering: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         media: Vec<TimelineMedia>,
+        /// Optional first-class participant identity for multi-party / external-protocol rooms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<MessageSender>,
     },
     Reasoning {
         worker_id: String,
@@ -205,6 +230,9 @@ pub enum TimelineItemKind {
         level: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goal_id: Option<String>,
+        /// Optional first-class participant identity (e.g. external protocol bot / bridged sender).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<MessageSender>,
     },
     /// Subtle session roll-over divider linking a fresh Bot shift to its retired predecessor.
     BotRollover {
@@ -427,6 +455,7 @@ mod tests {
                 origin: Some(PromptOrigin::Human),
                 steering: false,
                 media: Vec::new(),
+                sender: None,
             },
         );
         let human_steer = mk_item(
@@ -437,6 +466,7 @@ mod tests {
                 origin: Some(PromptOrigin::Human),
                 steering: true,
                 media: Vec::new(),
+                sender: None,
             },
         );
         let legacy_human = mk_item(
@@ -447,6 +477,7 @@ mod tests {
                 origin: None,
                 steering: false,
                 media: Vec::new(),
+                sender: None,
             },
         );
         let workflow_wake = mk_item(
@@ -460,6 +491,7 @@ mod tests {
                 }),
                 steering: false,
                 media: Vec::new(),
+                sender: None,
             },
         );
         let peer_msg = mk_item(
@@ -477,6 +509,7 @@ mod tests {
                 }),
                 steering: false,
                 media: Vec::new(),
+                sender: None,
             },
         );
         let bot_say = mk_item(
@@ -487,6 +520,7 @@ mod tests {
                 title: None,
                 level: Some("ambient".into()),
                 goal_id: None,
+                sender: None,
             },
         );
         let rollover = mk_item(
@@ -634,5 +668,57 @@ mod tests {
         };
         let encoded = serde_json::to_string(&pure_snap).unwrap();
         assert!(encoded.contains(r#""view":"bot_pure""#));
+    }
+
+    #[test]
+    fn message_sender_roundtrips_and_legacy_json_omits_sender_cleanly() {
+        // 1. Legacy JSON without `sender` deserializes with `sender: None` and omits it on re-encode.
+        let legacy_user = r#"{"seq":1,"id":"m1","ts":"2026-12-28T10:00:00Z","kind":"user_message","worker_id":"main","text":"hi"}"#;
+        let parsed_user: TimelineItem = serde_json::from_str(legacy_user).unwrap();
+        match &parsed_user.kind {
+            TimelineItemKind::UserMessage { sender, text, .. } => {
+                assert_eq!(text, "hi");
+                assert!(sender.is_none());
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+        assert!(!serde_json::to_string(&parsed_user).unwrap().contains("sender"));
+
+        let legacy_bot = r#"{"seq":2,"id":"b1","ts":"2026-12-28T10:00:01Z","kind":"bot_say","message_id":"bm_1","text":"ok"}"#;
+        let parsed_bot: TimelineItem = serde_json::from_str(legacy_bot).unwrap();
+        match &parsed_bot.kind {
+            TimelineItemKind::BotSay { sender, text, .. } => {
+                assert_eq!(text, "ok");
+                assert!(sender.is_none());
+            }
+            other => panic!("expected BotSay, got {other:?}"),
+        }
+        assert!(!serde_json::to_string(&parsed_bot).unwrap().contains("sender"));
+
+        // 2. Populated `MessageSender` round-trips cleanly on both UserMessage and BotSay.
+        let sender = MessageSender {
+            id: "ext:coze-1".into(),
+            name: "Alice".into(),
+            kind: Some("external_bot".into()),
+            is_self: Some(false),
+            avatar_text: Some("AL".into()),
+            badge: Some("A2A".into()),
+        };
+        let item = mk_item(
+            "bs_sender",
+            TimelineItemKind::BotSay {
+                message_id: "bm_sender".into(),
+                text: "hello from external protocol".into(),
+                title: None,
+                level: Some("ambient".into()),
+                goal_id: None,
+                sender: Some(sender.clone()),
+            },
+        );
+        let raw = serde_json::to_string(&item).unwrap();
+        assert!(raw.contains(r#""avatar_text":"AL""#));
+        assert!(raw.contains(r#""is_self":false"#));
+        let back: TimelineItem = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, item);
     }
 }

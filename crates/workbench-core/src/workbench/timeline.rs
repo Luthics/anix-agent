@@ -521,6 +521,7 @@ impl TimelineProjection {
                 title,
                 level,
                 goal_id,
+                sender: None,
             },
         };
         self.items.push(item.clone());
@@ -587,6 +588,7 @@ impl TimelineProjection {
                             origin: origin.clone(),
                             steering: false,
                             media: Vec::new(),
+                            sender: None,
                         },
                     );
                 }
@@ -1080,6 +1082,7 @@ impl TimelineProjection {
                 origin,
                 steering,
                 media,
+                sender: None,
             },
         );
         patch
@@ -2139,6 +2142,7 @@ fn build_replay_item_kind(
                     origin,
                     steering: false,
                     media: Vec::new(),
+                    sender: None,
                 },
             )
         }
