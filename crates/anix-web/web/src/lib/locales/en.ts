@@ -1181,6 +1181,19 @@ export const EN_MESSAGES = {
   'slots.attach_files': 'Attach files',
   'slots.upload_failed': 'File upload failed',
   'slots.remove_attachment': 'Remove attachment',
+
+  // Universal Conversation Bus (Multi-party Timeline & External Protocol Bots)
+  'conv.kind_human': 'Direct',
+  'conv.kind_group': 'Group',
+  'conv.kind_external_bot': 'External Bot',
+  'conv.kind_channel': 'Channel',
+  'conv.badge_external_bot': 'External Bot',
+  'conv.badge_bridge': 'Bridge',
+  'conv.status_online': 'Online',
+  'conv.status_typing': 'Typing…',
+  'conv.load_older': 'Load earlier messages',
+  'conv.empty_messages': 'No messages yet. Say hello below.',
+  'conv.not_found': 'Conversation unavailable',
 } as const;
 
 export type MsgKey = keyof typeof EN_MESSAGES;

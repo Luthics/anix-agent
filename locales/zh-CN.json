@@ -1126,6 +1126,17 @@
     "slots.more_actions": "更多操作",
     "slots.attach_files": "添加文件",
     "slots.upload_failed": "文件上传失败",
-    "slots.remove_attachment": "移除附件"
+    "slots.remove_attachment": "移除附件",
+    "conv.kind_human": "私聊",
+    "conv.kind_group": "群聊",
+    "conv.kind_external_bot": "外部 Bot",
+    "conv.kind_channel": "频道",
+    "conv.badge_external_bot": "外部 Bot",
+    "conv.badge_bridge": "桥接",
+    "conv.status_online": "在线",
+    "conv.status_typing": "对方正在输入…",
+    "conv.load_older": "加载更早消息",
+    "conv.empty_messages": "暂无消息，在下方发送第一条吧。",
+    "conv.not_found": "该对话暂不可用"
   }
 }

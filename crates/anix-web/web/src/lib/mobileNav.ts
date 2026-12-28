@@ -11,6 +11,7 @@ export type MobileSurfaceMode = 'list' | 'detail';
 export type AppViewKind =
   | 'chat'
   | 'bots'
+  | 'conversation'
   | 'schedules'
   | 'hive'
   | 'plugin'
@@ -34,6 +35,8 @@ export function resolveInitialMobileNav(route: AppRoute): {
   switch (route.view) {
     case 'bots':
       return { tab: 'conversations', surface: route.botId ? 'detail' : 'list' };
+    case 'conversation':
+      return { tab: 'conversations', surface: 'detail' };
     case 'chat':
       return { tab: 'conversations', surface: route.sessionId ? 'detail' : 'list' };
     case 'iot':
@@ -52,6 +55,7 @@ export function resolveInitialMobileNav(route: AppRoute): {
 export function mobileTabForView(view: AppViewKind): MobileTabId {
   switch (view) {
     case 'bots':
+    case 'conversation':
     case 'chat':
       return 'conversations';
     case 'plugin':

@@ -5,6 +5,12 @@ export type AppRoute =
       botId: string | null;
     }
   | {
+      view: 'conversation';
+      nodeId: string | null;
+      pluginId: string;
+      conversationId: string;
+    }
+  | {
       view: 'schedules';
       scheduleNodeId: string | null;
     }
@@ -82,6 +88,15 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
     };
   }
 
+  if (segs[0] === 'conversations' && segs[1] && segs[2]) {
+    return {
+      view: 'conversation',
+      nodeId: null,
+      pluginId: segs[1],
+      conversationId: segs[2],
+    };
+  }
+
   if (segs[0] === 'schedules' || segs[0] === 'triggers') {
     return {
       view: 'schedules',
@@ -144,6 +159,14 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
         botId: segs[3] || null,
       };
     }
+    if (segs[2] === 'conversations' && segs[3] && segs[4]) {
+      return {
+        view: 'conversation',
+        nodeId,
+        pluginId: segs[3],
+        conversationId: segs[4],
+      };
+    }
     const sessionId = segs[2] === 's' && segs[3] ? segs[3] : null;
     return {
       view: 'chat',
@@ -175,6 +198,10 @@ export function formatAppRoute(route: AppRoute): string {
       return route.botId ? `${base}/${encodeURIComponent(route.botId)}` : base;
     }
     return route.botId ? `/bots/${encodeURIComponent(route.botId)}` : '/bots';
+  }
+  if (route.view === 'conversation') {
+    const suffix = `/conversations/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.conversationId)}`;
+    return route.nodeId ? `/nodes/${encodeURIComponent(route.nodeId)}${suffix}` : suffix;
   }
   if (route.view === 'schedules') {
     return route.scheduleNodeId

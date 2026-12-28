@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, X } from 'lucide-react';
+import { ArrowLeft, Bot, Hash, Loader2, RefreshCw, User, Users, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
 import { AsyncQuestionsBanner } from './components/AsyncQuestionsBanner';
 import { AuthTokenModal } from './components/AuthTokenModal';
@@ -28,6 +28,15 @@ import {
   type PluginNavigateTarget,
 } from './components/PluginHostView';
 import { PluginStatusBar } from './components/PluginStatusBar';
+import {
+  usePluginConversations,
+  type ActivePluginConversationSelection,
+} from './hooks/usePluginConversations';
+import {
+  buildSyntheticConversationSnapshot,
+  computePluginConvBadgeTotals,
+  pluginConvSelectionKey,
+} from './lib/conversationBus';
 import { validateInternalNavigatePath, type SlotWhenContext } from './lib/uiSlots';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
@@ -187,10 +196,22 @@ export function App() {
   );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage'>(() =>
+  const [activeView, setActiveView] = useState<
+    | 'chat'
+    | 'bots'
+    | 'conversation'
+    | 'schedules'
+    | 'hive'
+    | 'plugin'
+    | 'workflows'
+    | 'tasks'
+    | 'usage'
+  >(() =>
     initialRoute.view === 'bots'
       ? 'bots'
-      : initialRoute.view === 'schedules'
+      : initialRoute.view === 'conversation'
+        ? 'conversation'
+        : initialRoute.view === 'schedules'
         ? 'schedules'
         : initialRoute.view === 'hive'
       ? 'hive'
@@ -206,9 +227,23 @@ export function App() {
                 ? 'bots'
                 : 'chat',
   );
-  const lastConversationViewRef = useRef<'bots' | 'chat'>(
-    initialRoute.view === 'chat' && (initialRoute.sessionId || initialRoute.nodeId) ? 'chat' : 'bots',
+  const lastConversationViewRef = useRef<'bots' | 'chat' | 'conversation'>(
+    initialRoute.view === 'conversation'
+      ? 'conversation'
+      : initialRoute.view === 'chat' && (initialRoute.sessionId || initialRoute.nodeId)
+        ? 'chat'
+        : 'bots',
   );
+  const [selectedPluginConv, setSelectedPluginConv] =
+    useState<ActivePluginConversationSelection | null>(() =>
+      initialRoute.view === 'conversation'
+        ? {
+            pluginId: initialRoute.pluginId,
+            conversationId: initialRoute.conversationId,
+            hostNodeId: initialRoute.nodeId,
+          }
+        : null,
+    );
   const [conversationsListMode, setConversationsListMode] = useState<'im' | 'directory'>(() => {
     try {
       const saved = window.localStorage.getItem('anix.conversations_list_mode.v1');
@@ -993,7 +1028,9 @@ export function App() {
       ? 'iot'
       : activeView === 'bots' && botChildThread !== null
         ? 'chat'
-        : activeView;
+        : activeView === 'conversation'
+          ? 'chat'
+          : activeView;
 
   const attentionNodeId = useMemo(() => {
     if (attentionEffectiveView === 'chat') return activeNodeId;
@@ -1167,11 +1204,53 @@ export function App() {
       attentionEffectiveView === 'plugin' ? (activeDynamicPluginAttention?.active ?? null) : null,
   });
 
+  const pluginConvs = usePluginConversations({
+    installedPlugins,
+    localGatewayId,
+    activeSelection: activeView === 'conversation' ? selectedPluginConv : null,
+    onToast: pushToast,
+  });
+
+  const activePluginConvSelectionKey =
+    activeView === 'conversation' && selectedPluginConv
+      ? pluginConvSelectionKey(
+          selectedPluginConv.hostNodeId,
+          selectedPluginConv.pluginId,
+          selectedPluginConv.conversationId,
+        )
+      : null;
+
+  const activePluginConvItem = useMemo(() => {
+    if (!activePluginConvSelectionKey) return null;
+    return (
+      pluginConvs.conversations.find((c) => c.selectionKey === activePluginConvSelectionKey) ?? null
+    );
+  }, [activePluginConvSelectionKey, pluginConvs.conversations]);
+
+  const activePluginConvBucket = activePluginConvSelectionKey
+    ? (pluginConvs.messagesByKey[activePluginConvSelectionKey] ?? null)
+    : null;
+
+  const activePluginConvSnapshot = useMemo(() => {
+    if (!activePluginConvItem) return null;
+    return buildSyntheticConversationSnapshot(
+      activePluginConvItem,
+      activePluginConvBucket?.items ?? [],
+      activePluginConvBucket?.hasMore ?? false,
+    );
+  }, [activePluginConvItem, activePluginConvBucket?.items, activePluginConvBucket?.hasMore]);
+
+  const pluginConvBadgeTotals = useMemo(
+    () =>
+      computePluginConvBadgeTotals(pluginConvs.conversations, activePluginConvSelectionKey),
+    [pluginConvs.conversations, activePluginConvSelectionKey],
+  );
+
   // Dynamic browser tab title `(N) ... · Anix` + live favicon unread/approval badge dot.
   // Intentionally decoupled from temporary human chat unread flags (which live strictly inside
-  // the bottom `Temporary chats` section badge) — tracks Bot unread/pending requests + notifications only.
+  // the bottom `Temporary chats` section badge) — tracks Bot + Conversation Bus unreads + notifications only.
   useEffect(() => {
-    let unreadOrActionCount = unreadNotifications;
+    let unreadOrActionCount = unreadNotifications + pluginConvBadgeTotals.totalUnread;
     let hasUrgentAction = false;
     for (const entry of botsList) {
       const unread = entry.item.unread_count ?? 0;
@@ -1186,7 +1265,11 @@ export function App() {
     }
 
     const contextTitle =
-      activeView === 'bots'
+      activeView === 'conversation'
+        ? activePluginConvItem?.conversation.name ||
+          selectedPluginConv?.conversationId ||
+          'Conversation'
+        : activeView === 'bots'
         ? selectedBotId
           ? `Bot · ${selectedBotId}`
           : 'Bots'
@@ -1235,6 +1318,9 @@ export function App() {
   }, [
     allClusterSessions,
     botsList,
+    pluginConvBadgeTotals.totalUnread,
+    activePluginConvItem?.conversation.name,
+    selectedPluginConv?.conversationId,
     unreadNotifications,
     activeView,
     selectedBotId,
@@ -1424,6 +1510,19 @@ export function App() {
     }));
   }, []);
 
+  const handleSelectPluginConversation = useCallback(
+    (pluginId: string, conversationId: string, hostNodeId: string | null = null) => {
+      lastConversationViewRef.current = 'conversation';
+      setActiveLightNodeId(null);
+      setSettingsModalOpen(false);
+      setSelectedPluginConv({ pluginId, conversationId, hostNodeId });
+      setActiveView('conversation');
+      setMobileTab('conversations');
+      setMobileSurface('detail');
+    },
+    [],
+  );
+
   const handleNavigateInternalPath = useCallback(
     (rawPath: string) => {
       const cleanPath = validateInternalNavigatePath(rawPath);
@@ -1438,6 +1537,10 @@ export function App() {
         setActiveView('bots');
         setBotNodeId(route.nodeId);
         setSelectedBotId(route.botId);
+        return;
+      }
+      if (route.view === 'conversation') {
+        handleSelectPluginConversation(route.pluginId, route.conversationId, route.nodeId);
         return;
       }
       if (route.view === 'schedules') {
@@ -1485,7 +1588,7 @@ export function App() {
         selectSession(route.sessionId);
       }
     },
-    [activeNodeId, handleSelectPlugin, primeTargetSession, selectSession],
+    [activeNodeId, handleSelectPlugin, handleSelectPluginConversation, primeTargetSession, selectSession],
   );
 
   const handlePluginNavigate = useCallback(
@@ -1522,6 +1625,13 @@ export function App() {
     const targetPath =
       isMobile && mobileSurface === 'list'
         ? '/'
+        : activeView === 'conversation' && selectedPluginConv
+          ? formatAppRoute({
+              view: 'conversation',
+              nodeId: selectedPluginConv.hostNodeId,
+              pluginId: selectedPluginConv.pluginId,
+              conversationId: selectedPluginConv.conversationId,
+            })
         : activeView === 'bots'
         ? formatAppRoute({ view: 'bots', nodeId: botNodeId, botId: selectedBotId })
         : activeView === 'schedules'
@@ -1574,7 +1684,7 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [isMobile, mobileSurface, mobileTab, activeView, botNodeId, selectedBotId, scheduleNodeId, selectedHiveNodeId, activePluginId, activePluginMenuId, activePluginSubpath, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [isMobile, mobileSurface, mobileTab, activeView, selectedPluginConv, botNodeId, selectedBotId, scheduleNodeId, selectedHiveNodeId, activePluginId, activePluginMenuId, activePluginSubpath, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
@@ -1598,6 +1708,15 @@ export function App() {
         setActiveView('bots');
         setBotNodeId(route.nodeId);
         setSelectedBotId(route.botId);
+        return;
+      }
+      if (route.view === 'conversation') {
+        setActiveView('conversation');
+        setSelectedPluginConv({
+          pluginId: route.pluginId,
+          conversationId: route.conversationId,
+          hostNodeId: route.nodeId,
+        });
         return;
       }
       if (route.view === 'schedules') {
@@ -3062,15 +3181,16 @@ export function App() {
     [botsList, activeView, selectedBotId, effectiveBotNodeId, localGatewayId],
   );
 
-  // Global / top-left / mobile bottom-tab / back-pill badges count Bot unread & pending requests
-  // only; temporary chat unreads are isolated to the bottom `Temporary chats` collapsible badge.
-  const conversationsUnreadCount = botBadgeTotals.totalUnread;
+  // Global / top-left / mobile bottom-tab / back-pill badges count Bot + Conversation Bus unreads
+  // & pending requests only; temporary chat unreads remain isolated to the bottom collapsible badge.
+  const conversationsUnreadCount = botBadgeTotals.totalUnread + pluginConvBadgeTotals.totalUnread;
   const conversationsHasWarnBadge = useMemo(
     () => botsList.some((b) => (b.item.pending_requests ?? 0) > 0),
     [botsList],
   );
-  const otherUnreadForBotBack = botBadgeTotals.otherUnread;
-  const otherUnreadForChatBack = botBadgeTotals.totalUnread;
+  const otherUnreadForBotBack = botBadgeTotals.otherUnread + pluginConvBadgeTotals.totalUnread;
+  const otherUnreadForConvBack = botBadgeTotals.totalUnread + pluginConvBadgeTotals.otherUnread;
+  const otherUnreadForChatBack = botBadgeTotals.totalUnread + pluginConvBadgeTotals.totalUnread;
 
   const pluginBadgeSummary = useMemo(
     () => computePluginBadgeSummary(installedPlugins, pluginBadges),
@@ -3081,7 +3201,7 @@ export function App() {
   const isMobileListTier = isMobile && mobileSurface === 'list';
 
   const activeBotSessionBound = isBotSessionBound({
-    activeView,
+    activeView: activeView === 'conversation' ? 'bots' : activeView,
     selectedBotId,
     targetSessionId: effectiveBotTargetSessionId,
     targetHostNodeId: effectiveBotTargetNodeId,
@@ -3103,16 +3223,19 @@ export function App() {
           localGatewayId={localGatewayId}
           bots={botsList}
           botsLoading={botsLoading}
+          pluginConversations={pluginConvs.conversations}
           customOrder={botOrder}
           onReorderBots={handleReorderBots}
           tempSessions={humanTempSessions}
           activeView={activeView}
           selectedBotId={selectedBotId}
           selectedBotNodeId={botNodeId}
+          selectedPluginConv={selectedPluginConv}
           activeSessionId={activeLightNode ? null : (snapshot?.session_id ?? null)}
           activeSessionNodeId={activeNodeId}
           switchingSessionId={switchingSessionId}
           onSelectBot={handleSelectBot}
+          onSelectPluginConversation={handleSelectPluginConversation}
           onSelectTempSession={(hostNodeId, sid) => {
             setActiveLightNodeId(null);
             const matched = allClusterSessions.find(
@@ -3131,6 +3254,7 @@ export function App() {
           }}
           onRefresh={() => {
             void refreshBotsList('all');
+            void pluginConvs.refreshAll();
           }}
           onOpenCreateBot={handleOpenCreateBotModal}
           onOpenNewTempSession={(hostNodeId) => {
@@ -3159,7 +3283,7 @@ export function App() {
         mobileFullPage={mobileFull}
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-        activeView={activeView}
+        activeView={activeView === 'conversation' ? 'bots' : activeView}
         onChangeView={handleChangeView}
         installedPlugins={installedPlugins}
         activePluginId={activePluginId}
@@ -3311,7 +3435,7 @@ export function App() {
           expanded={railExpanded}
           width={currentRailWidth}
           onToggleExpanded={toggleRailExpanded}
-          activeView={activeView}
+          activeView={activeView === 'conversation' ? 'bots' : activeView}
           activeBotId={selectedBotId}
           activeBotNodeId={botNodeId}
           activePluginId={activePluginId}
@@ -3387,9 +3511,13 @@ export function App() {
         </>
       )}
 
-      {!isMobile && (activeView === 'bots' || activeView === 'chat') && renderConversationsListPane(false)}
+      {!isMobile &&
+        (activeView === 'bots' || activeView === 'chat' || activeView === 'conversation') &&
+        renderConversationsListPane(false)}
 
-      {!sidebarCollapsed && !isMobile && (activeView === 'bots' || activeView === 'chat') && (
+      {!sidebarCollapsed &&
+        !isMobile &&
+        (activeView === 'bots' || activeView === 'chat' || activeView === 'conversation') && (
         <div
           className={`anix-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
           onMouseDown={(e) => {
@@ -3524,6 +3652,216 @@ export function App() {
             onPluginActivity={notifyAttentionActivity}
             onToast={pushToast}
           />
+        </main>
+      ) : activeView === 'conversation' ? (
+        <main className="anix-center">
+          <div className="anix-conv-stage" data-testid="plugin-conversation-stage">
+            <header className="anix-bots-header anix-conv-header">
+              <div className="anix-bots-header-left">
+                {isMobile && (
+                  <button
+                    type="button"
+                    className="anix-mobile-back-pill"
+                    data-testid="conv-mobile-back-btn"
+                    onClick={() => handleMobileBackToTab('conversations')}
+                    aria-label={t('mobile.back')}
+                  >
+                    <ArrowLeft size={17} />
+                    {otherUnreadForConvBack > 0 && (
+                      <span className="anix-mobile-back-count">
+                        {otherUnreadForConvBack > 99 ? '99+' : otherUnreadForConvBack}
+                      </span>
+                    )}
+                  </button>
+                )}
+                {activePluginConvItem && (() => {
+                  const conv = activePluginConvItem.conversation;
+                  const kind = (conv.kind || 'human').toLowerCase();
+                  const badge =
+                    conv.badge?.trim() ||
+                    (kind === 'external_bot'
+                      ? t('conv.badge_external_bot')
+                      : activePluginConvItem.pluginName);
+                  return (
+                    <>
+                      <span className={`anix-bots-avatar anix-conv-avatar sm kind-${kind}`}>
+                        {conv.avatar_text?.trim() ? (
+                          <span className="anix-conv-avatar-text">
+                            {conv.avatar_text.trim().slice(0, 2)}
+                          </span>
+                        ) : kind === 'group' ? (
+                          <Users size={14} strokeWidth={1.8} />
+                        ) : kind === 'external_bot' ? (
+                          <Bot size={14} strokeWidth={1.8} />
+                        ) : kind === 'channel' ? (
+                          <Hash size={13.5} strokeWidth={1.8} />
+                        ) : (
+                          <User size={14} strokeWidth={1.8} />
+                        )}
+                      </span>
+                      <div className="anix-conv-header-title-wrap">
+                        <span className="anix-bots-header-name" data-testid="conv-header-title">
+                          {conv.name}
+                        </span>
+                        <span className="anix-conv-header-meta">
+                          {conv.busy ? (
+                            <span className="anix-conv-status-pill typing">
+                              {t('conv.status_typing')}
+                            </span>
+                          ) : conv.online ? (
+                            <span className="anix-conv-status-pill online">
+                              {t('conv.status_online')}
+                            </span>
+                          ) : conv.subtitle ? (
+                            <span className="anix-conv-header-sub">{conv.subtitle}</span>
+                          ) : null}
+                          {badge && <span className="anix-conv-kind-pill">{badge}</span>}
+                        </span>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+              <div className="anix-bots-header-right">
+                {selectedPluginConv && (
+                  <button
+                    type="button"
+                    className="anix-icon-btn"
+                    title={t('common.refresh')}
+                    aria-label={t('common.refresh')}
+                    onClick={() => {
+                      void pluginConvs.refreshAll();
+                      void pluginConvs.loadMessages(
+                        selectedPluginConv.pluginId,
+                        selectedPluginConv.conversationId,
+                        { hostNodeId: selectedPluginConv.hostNodeId },
+                      );
+                    }}
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                )}
+              </div>
+            </header>
+
+            {activePluginConvItem && activePluginConvSnapshot ? (
+              <>
+                <div className="anix-conv-timeline-wrap">
+                  {activePluginConvBucket?.loading &&
+                  (activePluginConvBucket?.items.length ?? 0) === 0 ? (
+                    <div className="anix-conv-empty">
+                      <Loader2 size={16} className="anix-spin" />
+                      <span>{t('common.loading')}</span>
+                    </div>
+                  ) : (activePluginConvBucket?.items.length ?? 0) === 0 ? (
+                    <div className="anix-conv-empty">{t('conv.empty_messages')}</div>
+                  ) : (
+                    <Timeline
+                      snapshot={activePluginConvSnapshot}
+                      activeNodeId={activePluginConvItem.hostNodeId}
+                      compactMetrics={true}
+                      loadingEarlier={Boolean(activePluginConvBucket?.loadingOlder)}
+                      onLoadEarlier={
+                        activePluginConvBucket?.hasMore &&
+                        activePluginConvBucket.items.length > 0
+                          ? () =>
+                              pluginConvs.loadMessages(
+                                activePluginConvItem.pluginId,
+                                activePluginConvItem.conversation.id,
+                                {
+                                  before: activePluginConvBucket.items[0].id,
+                                  hostNodeId: activePluginConvItem.hostNodeId,
+                                },
+                              )
+                          : undefined
+                      }
+                      onQuoteText={(quoted) => {
+                        composerInsertSeqRef.current += 1;
+                        setComposerExternalInsert({
+                          id: composerInsertSeqRef.current,
+                          text: quoted,
+                          mode: 'quote',
+                        });
+                      }}
+                      onPrefillReply={(replyText) => {
+                        composerInsertSeqRef.current += 1;
+                        setComposerExternalInsert({
+                          id: composerInsertSeqRef.current,
+                          text: replyText,
+                          mode: 'replace',
+                        });
+                      }}
+                    />
+                  )}
+                </div>
+
+                <Composer
+                  variant="docked"
+                  host={host}
+                  snapshot={activePluginConvSnapshot}
+                  activeNodeId={activePluginConvItem.hostNodeId}
+                  localNodeId={clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? null}
+                  clusterBots={botsList}
+                  gateways={hiveMesh.gateways}
+                  recentDirs={recentDirs}
+                  onSelectNode={handleSwitchNode}
+                  onSelectDirectory={() => {}}
+                  onOpenHiveView={() => handleChangeView('hive')}
+                  onOpenNewModal={() => {}}
+                  compactMetrics={true}
+                  isMobile={isMobile}
+                  sendKeyMode={displayPrefs.sendKeyMode}
+                  externalConversation={true}
+                  externalInsert={composerExternalInsert}
+                  onConsumeExternalInsert={() => setComposerExternalInsert(null)}
+                  installedPlugins={installedPlugins}
+                  slotContext={{
+                    view: 'conversation',
+                    isMobile,
+                    hasSession: true,
+                    hasBot: false,
+                  }}
+                  onRefreshStatusBar={triggerStatusBarRefresh}
+                  onSlotNavigate={(target) => {
+                    if (target.path) {
+                      handleNavigateInternalPath(target.path);
+                    } else if (target.view) {
+                      handlePluginNavigate({
+                        view: target.view,
+                        botId: target.botId ?? null,
+                        pluginId: target.pluginId ?? null,
+                        menuId: target.menuId ?? null,
+                        subpath: target.subpath ?? null,
+                      });
+                    } else if (target.pluginId) {
+                      handleSelectPlugin(target.pluginId, target.menuId ?? null, target.subpath ?? null);
+                    }
+                  }}
+                  onToast={pushToast}
+                  onSend={(text, mediaIds, _delivery, clientMessageId) =>
+                    pluginConvs.sendMessage(
+                      activePluginConvItem.pluginId,
+                      activePluginConvItem.conversation.id,
+                      text,
+                      {
+                        clientMessageId,
+                        mediaIds,
+                        hostNodeId: activePluginConvItem.hostNodeId,
+                      },
+                    )
+                  }
+                  onSlashCommand={() => false}
+                  onInterrupt={() => {}}
+                  onSetModel={() => {}}
+                  onSetPolicy={() => {}}
+                  onCompact={() => {}}
+                  onError={(msg) => pushToast(msg, 'error')}
+                />
+              </>
+            ) : (
+              <div className="anix-conv-empty">{t('conv.not_found')}</div>
+            )}
+          </div>
         </main>
       ) : activeView === 'bots' ? (
         <main className="anix-center">
@@ -4144,7 +4482,7 @@ export function App() {
       <CommandPaletteModal
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
-        activeView={activeView}
+        activeView={activeView === 'conversation' ? 'bots' : activeView}
         installedPlugins={installedPlugins}
         bots={botsList}
         onSelectBot={handleSelectBot}

@@ -15,6 +15,8 @@ export type PluginComposeMode = 'insert' | 'replace' | 'send' | 'steer';
 
 export type PluginToastTone = 'info' | 'success' | 'warn' | 'error';
 
+export type PluginNavigateView = Exclude<SlotViewKind, 'conversation'>;
+
 export type ParsedPluginBridgeMessage =
   | { type: 'anix:ready' }
   | {
@@ -27,7 +29,7 @@ export type ParsedPluginBridgeMessage =
   | {
       type: 'anix:navigate';
       path?: string;
-      view?: SlotViewKind;
+      view?: PluginNavigateView;
       botId?: string | null;
       pluginId?: string | null;
       menuId?: string | null;
@@ -58,7 +60,7 @@ export interface PluginPopoverContextPayload {
   theme: 'dark' | 'light';
 }
 
-const VALID_VIEWS = new Set<SlotViewKind>([
+const VALID_VIEWS = new Set<PluginNavigateView>([
   'chat',
   'bots',
   'schedules',
@@ -224,8 +226,8 @@ export function parsePluginBridgeMessage(
         path: cleanPath,
       };
     }
-    if (typeof payload.view === 'string' && VALID_VIEWS.has(payload.view as SlotViewKind)) {
-      const view = payload.view as SlotViewKind;
+    if (typeof payload.view === 'string' && VALID_VIEWS.has(payload.view as PluginNavigateView)) {
+      const view = payload.view as PluginNavigateView;
       return {
         type: 'anix:navigate',
         view,

@@ -68,7 +68,13 @@ import {
   type ProjectedTimelineRow,
   type ProjectedTurnSummaryRow,
 } from '../lib/transcriptProjection';
-import type { BotGoalDto, SessionSnapshot, TimelineItem } from '../types';
+import type {
+  BotGoalDto,
+  MessageSenderDto,
+  SessionSnapshot,
+  TimelineItem,
+  TimelineMedia,
+} from '../types';
 import { FilePreviewModal, type FilePreviewTarget } from './FilePreviewModal';
 import { PlanChecklist } from './PlanChecklist';
 import { RunningTasksDrawer } from './RunningTasksDrawer';
@@ -876,6 +882,114 @@ const ToolCallRow = memo(function ToolCallRow({
   );
 });
 
+function partyAvatarMonogram(sender: MessageSenderDto): string {
+  const explicit = sender.avatar_text?.trim();
+  if (explicit) return explicit.slice(0, 2);
+  const name = sender.name.trim();
+  if (!name) return '?';
+  const words = name.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${Array.from(words[0])[0] ?? ''}${Array.from(words[1])[0] ?? ''}`.toUpperCase();
+  }
+  return Array.from(name).slice(0, 2).join('').toUpperCase();
+}
+
+const PartyMessageRow = memo(function PartyMessageRow({
+  sender,
+  text,
+  ts,
+  media,
+  isLast,
+  nodeId,
+  sessionId,
+  onPrefillReply,
+}: {
+  sender: MessageSenderDto;
+  text: string;
+  ts?: string;
+  media?: TimelineMedia[];
+  isLast: boolean;
+  nodeId?: string | null;
+  sessionId?: string | null;
+  onPrefillReply?: (text: string) => void;
+}) {
+  const { t } = useI18n();
+  const kind = (sender.kind ?? 'human').toLowerCase();
+  const isBotKind = kind === 'external_bot' || kind === 'bot';
+  const badgeText =
+    sender.badge?.trim() ||
+    (kind === 'external_bot'
+      ? t('conv.badge_external_bot')
+      : kind === 'bridge'
+        ? t('conv.badge_bridge')
+        : null);
+
+  return (
+    <div
+      className={`anix-party-row kind-${isBotKind ? 'bot' : kind === 'bridge' ? 'bridge' : 'human'}`}
+      data-testid="timeline-party-msg"
+      data-sender-id={sender.id}
+      data-sender-kind={kind}
+    >
+      <span
+        className={`anix-party-avatar kind-${isBotKind ? 'bot' : kind === 'bridge' ? 'bridge' : 'human'}`}
+        aria-hidden="true"
+      >
+        {isBotKind && !sender.avatar_text?.trim() ? (
+          <Bot size={13.5} strokeWidth={1.85} />
+        ) : (
+          <span>{partyAvatarMonogram(sender)}</span>
+        )}
+      </span>
+      <div className="anix-party-main">
+        <div className="anix-party-hdr">
+          <span className="anix-party-name">{sender.name}</span>
+          {badgeText && <span className="anix-party-badge">{badgeText}</span>}
+          {ts && <span className="anix-party-ts">{fmtRelativeTime(ts)}</span>}
+        </div>
+        <div className="anix-party-body">
+          {media && media.length > 0 && (
+            <div className="anix-user-media-grid" style={{ marginBottom: text.trim() ? 6 : 0 }}>
+              {media.map((m) => {
+                const src = resolveMediaUrl(m.url, nodeId ?? null);
+                return (
+                  <a
+                    key={m.id}
+                    href={src}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="anix-user-media-link"
+                    title={m.filename}
+                  >
+                    <img
+                      src={src}
+                      alt={m.filename}
+                      className="anix-user-media-img"
+                      loading="lazy"
+                    />
+                  </a>
+                );
+              })}
+            </div>
+          )}
+          <RichMessageContent
+            text={text}
+            streaming={false}
+            nodeId={nodeId}
+            sessionId={sessionId}
+            onPrefillReply={onPrefillReply}
+          />
+        </div>
+        {text.trim().length > 0 && (
+          <div className={`anix-msg-actions${isLast ? ' visible' : ''}`} style={{ marginTop: 4 }}>
+            <CopyIconButton text={text} title={t('timeline.copy_message')} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
 const TimelineRow = memo(function TimelineRow({
   item,
   isLast,
@@ -923,6 +1037,20 @@ const TimelineRow = memo(function TimelineRow({
   const { t } = useI18n();
   switch (item.kind) {
     case 'user_message': {
+      if (item.sender && item.sender.is_self === false) {
+        return (
+          <PartyMessageRow
+            sender={item.sender}
+            text={item.text}
+            ts={item.ts}
+            media={item.media}
+            isLast={isLast}
+            nodeId={nodeId}
+            sessionId={sessionId}
+            onPrefillReply={onPrefillReply}
+          />
+        );
+      }
       const origin = item.origin;
       if (origin && origin.kind === 'agent') {
         const refParts = [origin.node_id, origin.session_id].filter(Boolean).join(':');
@@ -1297,6 +1425,19 @@ const TimelineRow = memo(function TimelineRow({
         </div>
       );
     case 'bot_say': {
+      if (item.sender && item.sender.is_self === false) {
+        return (
+          <PartyMessageRow
+            sender={item.sender}
+            text={item.text}
+            ts={item.ts}
+            isLast={isLast}
+            nodeId={nodeId}
+            sessionId={sessionId}
+            onPrefillReply={onPrefillReply}
+          />
+        );
+      }
       if (botContext) {
         const level = item.level || 'ambient';
         const goalTitle = item.goal_id ? botContext.goalTitles.get(item.goal_id) : undefined;

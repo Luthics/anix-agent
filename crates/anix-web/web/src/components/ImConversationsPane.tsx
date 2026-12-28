@@ -12,6 +12,7 @@ import {
   ChevronRight,
   FolderTree,
   GripVertical,
+  Hash,
   MessageSquare,
   Pin,
   PinOff,
@@ -19,6 +20,8 @@ import {
   RefreshCw,
   Server,
   SquarePen,
+  User,
+  Users,
 } from 'lucide-react';
 import {
   botEntryKey,
@@ -29,10 +32,14 @@ import {
 import type { ClusterSessionEntry } from '../hooks/useClusterSessions';
 import {
   botOrdersEqual,
-  buildGlobalBotOrderKeys,
-  canonicalBotOrderKey,
   reorderBotKeysWithinSubset,
 } from '../lib/botOrder';
+import {
+  buildUnifiedGlobalOrderKeys,
+  mergeUnifiedConversationsRoster,
+  pluginConvSelectionKey,
+  type PluginConversationItem,
+} from '../lib/conversationBus';
 import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { countTempSessionUnread } from '../lib/mobileNav';
@@ -49,17 +56,38 @@ export interface ImConversationsPaneProps {
   localGatewayId: string | null;
   bots: ClusterBotEntry[];
   botsLoading?: boolean;
+  /** Plugin-provided conversations (humans, team rooms, external protocol bots) merged on equal footing with Bots. */
+  pluginConversations?: readonly PluginConversationItem[];
   customOrder?: readonly string[];
   onReorderBots?: (nextOrder: string[]) => void;
   /** Human-initiated temporary sessions strictly filtered by `filterHumanTempSessions`. */
   tempSessions: readonly ClusterSessionEntry[];
-  activeView: 'chat' | 'bots' | 'schedules' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
+  activeView:
+    | 'chat'
+    | 'bots'
+    | 'conversation'
+    | 'schedules'
+    | 'hive'
+    | 'plugin'
+    | 'workflows'
+    | 'tasks'
+    | 'usage';
   selectedBotId: string | null;
   selectedBotNodeId: string | null;
+  selectedPluginConv?: {
+    pluginId: string;
+    conversationId: string;
+    hostNodeId: string | null;
+  } | null;
   activeSessionId: string | null;
   activeSessionNodeId: string | null;
   switchingSessionId: string | null;
   onSelectBot: (botId: string, hostNodeId: string | null) => void;
+  onSelectPluginConversation?: (
+    pluginId: string,
+    conversationId: string,
+    hostNodeId: string | null,
+  ) => void;
   onSelectTempSession: (hostNodeId: string | null, sessionId: string) => void;
   onRefresh: () => void;
   onOpenCreateBot: (defaultHostNodeId?: string | null) => void;
@@ -88,16 +116,19 @@ export function ImConversationsPane({
   localGatewayId,
   bots,
   botsLoading = false,
+  pluginConversations = [],
   customOrder = [],
   onReorderBots,
   tempSessions,
   activeView,
   selectedBotId,
   selectedBotNodeId,
+  selectedPluginConv = null,
   activeSessionId,
   activeSessionNodeId,
   switchingSessionId,
   onSelectBot,
+  onSelectPluginConversation,
   onSelectTempSession,
   onRefresh,
   onOpenCreateBot,
@@ -126,6 +157,27 @@ export function ImConversationsPane({
   const visibleBots = useMemo(
     () => filterClusterBots(bots, rosterNodeFilter),
     [bots, rosterNodeFilter],
+  );
+
+  const visiblePluginConvs = useMemo(() => {
+    if (!rosterNodeFilter) return pluginConversations;
+    return pluginConversations.filter((c) => c.nodeId === rosterNodeFilter);
+  }, [pluginConversations, rosterNodeFilter]);
+
+  const allUnifiedRoster = useMemo(
+    () => mergeUnifiedConversationsRoster(bots, pluginConversations, customOrder, localGatewayId),
+    [bots, pluginConversations, customOrder, localGatewayId],
+  );
+
+  const visibleUnifiedRoster = useMemo(
+    () =>
+      mergeUnifiedConversationsRoster(
+        visibleBots,
+        visiblePluginConvs,
+        customOrder,
+        localGatewayId,
+      ),
+    [visibleBots, visiblePluginConvs, customOrder, localGatewayId],
   );
 
   const distinctVisibleNodeCount = useMemo(
@@ -196,18 +248,18 @@ export function ImConversationsPane({
     };
   }, [newMenuOpen]);
 
-  // Manual pointer drag-to-reorder (100% parity with `2ff1077`: desktop row/grip + mobile touch grip).
-  const canReorderRoster = Boolean(onReorderBots) && visibleBots.length > 1;
+  // Manual pointer drag-to-reorder across ALL unified roster items (native Bots + plugin conversations).
+  const canReorderRoster = Boolean(onReorderBots) && visibleUnifiedRoster.length > 1;
   const rosterRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const suppressRowClickRef = useRef(false);
   const [rosterDrag, setRosterDrag] = useState<RosterDragState | null>(null);
   const rosterDragRef = useRef<RosterDragState | null>(null);
   rosterDragRef.current = rosterDrag;
 
-  const visibleBotsRef = useRef(visibleBots);
-  visibleBotsRef.current = visibleBots;
-  const allBotsRef = useRef(bots);
-  allBotsRef.current = bots;
+  const visibleUnifiedRef = useRef(visibleUnifiedRoster);
+  visibleUnifiedRef.current = visibleUnifiedRoster;
+  const allUnifiedRef = useRef(allUnifiedRoster);
+  allUnifiedRef.current = allUnifiedRoster;
   const customOrderRef = useRef(customOrder);
   customOrderRef.current = customOrder;
   const localGatewayIdRef = useRef(localGatewayId);
@@ -248,11 +300,11 @@ export function ImConversationsPane({
     const hitTestTarget = (
       clientY: number,
     ): { targetKey: string; position: 'before' | 'after' } | null => {
-      const list = visibleBotsRef.current;
+      const list = visibleUnifiedRef.current;
       if (list.length === 0) return null;
       const measured: Array<{ key: string; rect: DOMRect }> = [];
       for (const entry of list) {
-        const key = canonicalBotOrderKey(entry);
+        const key = entry.orderKey;
         const el = rosterRowRefs.current.get(key);
         if (!el) continue;
         measured.push({ key, rect: el.getBoundingClientRect() });
@@ -319,12 +371,12 @@ export function ImConversationsPane({
       if (!commit || cur.targetKey === cur.fromKey) return;
       const reorder = onReorderBotsRef.current;
       if (!reorder) return;
-      const allOrderedKeys = buildGlobalBotOrderKeys(
+      const allOrderedKeys = buildUnifiedGlobalOrderKeys(
         customOrderRef.current,
-        allBotsRef.current,
+        allUnifiedRef.current,
         localGatewayIdRef.current,
       );
-      const visibleKeys = visibleBotsRef.current.map(canonicalBotOrderKey);
+      const visibleKeys = visibleUnifiedRef.current.map((e) => e.orderKey);
       const nextOrder = reorderBotKeysWithinSubset({
         allOrderedKeys,
         visibleKeys,
@@ -373,8 +425,8 @@ export function ImConversationsPane({
       <div className="anix-bots-list-hdr">
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
           <span className="anix-bots-list-title">{t('nav.chat')}</span>
-          {visibleBots.length > 0 && (
-            <span className="anix-bots-tab-count">{visibleBots.length}</span>
+          {visibleUnifiedRoster.length > 0 && (
+            <span className="anix-bots-tab-count">{visibleUnifiedRoster.length}</span>
           )}
         </div>
         <div className="anix-im-hdr-actions">
@@ -472,11 +524,11 @@ export function ImConversationsPane({
       )}
 
       <div className={`anix-bots-list-scroll${rosterDrag?.active ? ' is-reordering' : ''}`}>
-        {botsLoading ? (
+        {botsLoading && visibleUnifiedRoster.length === 0 ? (
           <div className="anix-bots-empty" style={{ border: 'none', padding: '24px 12px' }}>
             {t('common.loading')}
           </div>
-        ) : visibleBots.length === 0 ? (
+        ) : visibleUnifiedRoster.length === 0 ? (
           <div className="anix-bots-empty" style={{ padding: '24px 12px' }}>
             <span className="anix-bots-empty-ico">
               <Bot size={18} />
@@ -492,19 +544,8 @@ export function ImConversationsPane({
             </button>
           </div>
         ) : (
-          visibleBots.map((entry) => {
-            const item = entry.item;
-            const active =
-              activeView === 'bots' &&
-              botEntryMatches(entry, selectedBotId, effectiveBotNodeId);
-            const isPinned = pinnedNavIds.has(botNavId(item.bot.id, entry.hostNodeId));
-            const showNodeTag =
-              distinctVisibleNodeCount > 1 && rosterNodeFilter === null && !entry.isLocal;
-            const unreadCount = item.unread_count ?? 0;
-            const pendingReqs = item.pending_requests ?? 0;
-            const lastTime = item.last_message_at ? fmtRelativeTime(item.last_message_at) : '';
-            const previewText = item.last_message_preview?.trim() || '';
-            const orderKey = canonicalBotOrderKey(entry);
+          visibleUnifiedRoster.map((unified) => {
+            const orderKey = unified.orderKey;
             const isDraggingRow = Boolean(rosterDrag?.active && rosterDrag.fromKey === orderKey);
             const showDropBefore = Boolean(
               rosterDrag?.active &&
@@ -518,6 +559,147 @@ export function ImConversationsPane({
                 rosterDrag.targetKey === orderKey &&
                 rosterDrag.position === 'after',
             );
+
+            if (unified.type === 'plugin_conv') {
+              const convItem = unified.conv;
+              const conv = convItem.conversation;
+              const activeSelKey = selectedPluginConv
+                ? pluginConvSelectionKey(
+                    selectedPluginConv.hostNodeId,
+                    selectedPluginConv.pluginId,
+                    selectedPluginConv.conversationId,
+                  )
+                : null;
+              const active =
+                activeView === 'conversation' && activeSelKey === convItem.selectionKey;
+              const unreadCount = Math.max(0, Math.floor(conv.unread_count ?? 0));
+              const lastTime = conv.last_message_at ? fmtRelativeTime(conv.last_message_at) : '';
+              const previewText = conv.last_preview?.trim() || conv.subtitle?.trim() || '';
+              const kind = (conv.kind || 'human').toLowerCase();
+              const badgeText =
+                conv.badge?.trim() ||
+                (kind === 'external_bot'
+                  ? t('conv.badge_external_bot')
+                  : kind === 'group'
+                    ? t('conv.kind_group')
+                    : kind === 'channel'
+                      ? t('conv.kind_channel')
+                      : null);
+              const dotState = conv.busy ? 'running' : conv.online ? 'awake' : 'sleeping';
+              return (
+                <div
+                  key={convItem.orderKey}
+                  ref={(el) => {
+                    if (el) {
+                      rosterRowRefs.current.set(orderKey, el);
+                    } else {
+                      rosterRowRefs.current.delete(orderKey);
+                    }
+                  }}
+                  data-conv-id={conv.id}
+                  data-conv-plugin={convItem.pluginId}
+                  data-bot-order-key={orderKey}
+                  data-testid={`plugin-conv-row-${conv.id}`}
+                  className={`anix-bots-roster-wrap${canReorderRoster ? ' can-reorder' : ''}${isDraggingRow ? ' is-dragging' : ''}${showDropBefore ? ' drop-before' : ''}${showDropAfter ? ' drop-after' : ''}`}
+                >
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      if (!isMobile && canReorderRoster) {
+                        startRosterDrag(e, orderKey, { fromHandle: false });
+                      }
+                    }}
+                    onClick={() => {
+                      if (suppressRowClickRef.current) return;
+                      onSelectPluginConversation?.(
+                        convItem.pluginId,
+                        conv.id,
+                        convItem.hostNodeId,
+                      );
+                    }}
+                    className={`anix-bots-roster-item${active ? ' active' : ''}${unreadCount > 0 ? ' has-unread' : ''}`}
+                  >
+                    <span className={`anix-bots-avatar anix-conv-avatar kind-${kind}`}>
+                      {conv.avatar_text?.trim() ? (
+                        <span className="anix-conv-avatar-text">
+                          {conv.avatar_text.trim().slice(0, 2)}
+                        </span>
+                      ) : kind === 'group' ? (
+                        <Users size={15.5} strokeWidth={1.8} />
+                      ) : kind === 'external_bot' ? (
+                        <Bot size={15.5} strokeWidth={1.8} />
+                      ) : kind === 'channel' ? (
+                        <Hash size={15} strokeWidth={1.8} />
+                      ) : (
+                        <User size={15.5} strokeWidth={1.8} />
+                      )}
+                      {(conv.online || conv.busy) && (
+                        <span className={`anix-bots-avatar-dot ${dotState}`} />
+                      )}
+                    </span>
+                    <span className="anix-bots-roster-copy">
+                      <span className="anix-bots-roster-top">
+                        <span className="anix-bots-roster-name">{conv.name}</span>
+                        <span className="anix-bots-roster-badges">
+                          {lastTime && <span className="anix-bots-roster-time">{lastTime}</span>}
+                          {unreadCount > 0 && (
+                            <span
+                              className="anix-bots-roster-pill unread"
+                              data-testid={`plugin-conv-unread-${conv.id}`}
+                              title={t('bots.roster_unread', { count: unreadCount })}
+                            >
+                              {unreadCount > 99 ? '99+' : unreadCount}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                      <span className="anix-bots-roster-meta-row">
+                        {previewText ? (
+                          <span className="anix-bots-roster-preview" title={previewText}>
+                            {previewText}
+                          </span>
+                        ) : (
+                          <span className="anix-bots-roster-slug">{convItem.pluginName}</span>
+                        )}
+                        {badgeText && (
+                          <span className="anix-conv-kind-pill" title={convItem.pluginName}>
+                            {badgeText}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                  {canReorderRoster && (
+                    <span
+                      role="button"
+                      tabIndex={-1}
+                      aria-label={t('bots.drag_reorder_handle')}
+                      title={t('bots.drag_reorder_handle')}
+                      data-testid={`conv-drag-handle-${conv.id}`}
+                      className="anix-bots-roster-grip"
+                      style={{ touchAction: 'none' }}
+                      onPointerDown={(e) => startRosterDrag(e, orderKey, { fromHandle: true })}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <GripVertical size={isMobile ? 15 : 13} strokeWidth={1.8} />
+                    </span>
+                  )}
+                </div>
+              );
+            }
+
+            const entry = unified.bot;
+            const item = entry.item;
+            const active =
+              activeView === 'bots' &&
+              botEntryMatches(entry, selectedBotId, effectiveBotNodeId);
+            const isPinned = pinnedNavIds.has(botNavId(item.bot.id, entry.hostNodeId));
+            const showNodeTag =
+              distinctVisibleNodeCount > 1 && rosterNodeFilter === null && !entry.isLocal;
+            const unreadCount = item.unread_count ?? 0;
+            const pendingReqs = item.pending_requests ?? 0;
+            const lastTime = item.last_message_at ? fmtRelativeTime(item.last_message_at) : '';
+            const previewText = item.last_message_preview?.trim() || '';
             return (
               <div
                 key={botEntryKey(entry.hostNodeId, item.bot.id)}

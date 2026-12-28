@@ -9,6 +9,7 @@ import type {
 export type SlotViewKind =
   | 'chat'
   | 'bots'
+  | 'conversation'
   | 'schedules'
   | 'hive'
   | 'workflows'
@@ -151,7 +152,9 @@ export function evaluateSlotWhen(
       case 'chat':
         return ctx.view === 'chat';
       case 'conversations':
-        return ctx.view === 'bots' || ctx.view === 'chat';
+        return ctx.view === 'bots' || ctx.view === 'chat' || ctx.view === 'conversation';
+      case 'conversation':
+        return ctx.view === 'conversation';
       case 'mobile':
         return Boolean(ctx.isMobile);
       case 'desktop':

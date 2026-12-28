@@ -133,6 +133,8 @@ interface ComposerProps {
   hideBusyDeliverySwitch?: boolean;
   externalInsert?: { id: number; text: string; mode: 'quote' | 'insert' | 'replace' } | null;
   onConsumeExternalInsert?: () => void;
+  /** Hide agent-only controls (model, effort, policy, folder tray, context dock) for plugin-provided human/external-bot conversations. */
+  externalConversation?: boolean;
   /** Installed plugins for declarative `ui_slots` (composer_actions, composer_slash, composer_file_ingest). */
   installedPlugins?: InstalledPluginDto[];
   /** Current UI view context used to evaluate `ui_slots.*.when` expressions. */
@@ -146,7 +148,7 @@ interface ComposerProps {
     path?: string | null;
     pluginId?: string | null;
     menuId?: string | null;
-    view?: SlotWhenContext['view'] | null;
+    view?: Exclude<SlotWhenContext['view'], 'conversation'> | null;
     botId?: string | null;
     subpath?: string | null;
   }) => void;
@@ -263,6 +265,7 @@ export function Composer({
   hideBusyDeliverySwitch = false,
   externalInsert = null,
   onConsumeExternalInsert,
+  externalConversation = false,
   installedPlugins = [],
   slotContext,
   activeBotId = null,
@@ -699,7 +702,7 @@ export function Composer({
   // Populate DSH bottom dock (Activity / Usage / ContextMeter) on session open and turn/telemetry
   // milestones — intentionally NOT on every timeline item/tool delta — with debouncing after initial load.
   useEffect(() => {
-    if (!sessionId || variant !== 'docked') return;
+    if (!sessionId || variant !== 'docked' || externalConversation) return;
     let cancelled = false;
     const isInitialForSession = loadedCtxSidRef.current !== sessionId;
     const delayMs = isInitialForSession ? 0 : 300;
@@ -717,7 +720,7 @@ export function Composer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [sessionId, variant, isBusy, workerTotalTurns, workerCtxTokens, workerModel]);
+  }, [sessionId, variant, externalConversation, isBusy, workerTotalTurns, workerCtxTokens, workerModel]);
 
   useEffect(() => {
     if (!openMenu && !openQueueMenuId && !activeSlotPopover && !activePostPrompt) return;
@@ -745,12 +748,12 @@ export function Composer({
   }, [openMenu, openQueueMenuId, activeSlotPopover, activePostPrompt]);
 
   useEffect(() => {
-    if ((openMenu === 'context' || openMenu === 'usage' || mobileOptionsOpen) && sessionId) {
+    if ((openMenu === 'context' || openMenu === 'usage' || mobileOptionsOpen) && sessionId && !externalConversation) {
       fetchContext(sessionId)
         .then((res) => setCtxBreakdown(res))
         .catch(() => {});
     }
-  }, [openMenu, mobileOptionsOpen, sessionId]);
+  }, [openMenu, mobileOptionsOpen, sessionId, externalConversation]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -2190,7 +2193,8 @@ export function Composer({
     </>
   );
 
-  const showTrayContainer = !isMobile || showPlanDrawer || hasQueuedMessages;
+  const showTrayContainer =
+    !externalConversation && (!isMobile || showPlanDrawer || hasQueuedMessages);
 
   return (
     <div
@@ -2666,7 +2670,7 @@ export function Composer({
       </div>
       )}
 
-      {isMobile && (
+      {isMobile && !externalConversation && (
         <div className="anix-mobile-composer-meta">
           <button
             type="button"
@@ -3110,7 +3114,7 @@ export function Composer({
               );
             })}
 
-            {snapshot && (
+            {snapshot && !externalConversation && (
                 <div className="anix-popover-anchor">
                   <button
                     type="button"
@@ -3212,7 +3216,7 @@ export function Composer({
           </div>
 
           <div className="anix-toolbar-right">
-            {effortOptions.length > 0 && (
+            {!externalConversation && effortOptions.length > 0 && (
               <div className="anix-popover-anchor">
                 <button
                   type="button"
@@ -3260,6 +3264,7 @@ export function Composer({
               </div>
             )}
 
+            {!externalConversation && (
             <div className="anix-popover-anchor">
               <button
                 type="button"
@@ -3479,6 +3484,7 @@ export function Composer({
                 );
               })()}
             </div>
+            )}
 
             {rightSlotActions.map((entry) => {
               const isOpen =
@@ -3782,6 +3788,7 @@ export function Composer({
 
       {/* Bottom Dock: ActivityPill · UsagePill · ContextMeter (desktop only — mobile moves into Options Sheet) */}
       {!isMobile &&
+        !externalConversation &&
         variant === 'docked' &&
         (!compactMetrics || (ctxPct !== null && ctxPct >= 75)) && (
           <div className="anix-composer-dock">
