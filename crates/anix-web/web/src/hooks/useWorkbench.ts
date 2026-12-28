@@ -23,6 +23,10 @@ import {
   getTabDraftClientId,
   normalizeDraftText,
 } from '../lib/draftSync';
+import {
+  deliverPromptWithHotWsFallback,
+  PendingWsSendTracker,
+} from '../lib/promptTransport';
 import type {
   ClientCommand,
   CreateSessionRequest,
@@ -486,7 +490,10 @@ export function useWorkbench(
   const sessionsRefreshInflightEpochRef = useRef<number | null>(null);
   const sessionsRefreshPendingRef = useRef<{ includeHost: boolean } | null>(null);
   const lastSessionsRefreshAtRef = useRef<number>(0);
-  const sendingPromptRef = useRef(false);
+  const wsNodeRef = useRef<string | null | undefined>(undefined);
+  const wsSendTrackerRef = useRef<PendingWsSendTracker>(new PendingWsSendTracker());
+  const inFlightSendsRef = useRef<number>(0);
+  const sendChainsRef = useRef<Map<string, Promise<unknown>>>(new Map());
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
   const putSnapshotCache = useCallback(
@@ -985,9 +992,13 @@ export function useWorkbench(
   );
 
   /**
-   * Reliable, server-acknowledged prompt delivery over HTTP (`POST /api/sessions/{id}/send`)
-   * with 1 automatic retry on transient network timeout/drop. Never discards user input until
-   * the server confirms receipt (`200 OK`).
+   * Hot-WS first, idempotent-HTTP-fallback prompt delivery:
+   * - When the persistent WS is open on `targetNode` and subscribed to `sessionId`, sends
+   *   `ClientCommand::SendPrompt` immediately with `client_message_id` (zero extra cross-node HTTP/APQT RTT).
+   * - If no confirming server event arrives within `WS_SEND_ACK_TIMEOUT_MS` (half-open mobile WS)
+   *   or the WS closes/isn't open, seamlessly falls back to `POST /api/sessions/{id}/send` with the
+   *   EXACT SAME `client_message_id` (100% deduplicated on the backend) and triggers WS reconnect.
+   * - Chains sends FIFO per session without locking out follow-up input in the composer.
    */
   const sendPrompt = useCallback(
     async (
@@ -999,11 +1010,9 @@ export function useWorkbench(
       visualUi?: boolean,
       clientMessageId?: string,
     ): Promise<boolean> => {
-      if (sendingPromptRef.current) return false;
-      sendingPromptRef.current = true;
-      setSendingPrompt(true);
       const targetNode = activeNodeIdRef.current;
       const effectiveClientMessageId = clientMessageId?.trim() || createClientMessageId();
+      const chainKey = `${targetNode ?? '__local__'}:${sessionId}`;
 
       const clearLocalSessionDraft = () => {
         clearSessionDraftInCache(snapshotCacheRef.current, targetNode, sessionId);
@@ -1054,59 +1063,74 @@ export function useWorkbench(
           targetNode,
         );
 
-      try {
+      const runSend = async (): Promise<boolean> => {
+        inFlightSendsRef.current += 1;
+        setSendingPrompt(true);
         try {
-          await attemptHttp();
-        } catch (firstErr) {
-          if (firstErr instanceof ApiError && firstErr.status === 401 && targetNode === null) {
+          const ws = wsRef.current;
+          const canUseHotWs = Boolean(
+            ws &&
+              ws.readyState === WebSocket.OPEN &&
+              wsNodeRef.current === targetNode &&
+              activeSessionIdRef.current === sessionId,
+          );
+          const result = await deliverPromptWithHotWsFallback({
+            sessionId,
+            workerId,
+            text,
+            mediaIds,
+            delivery,
+            visualUi,
+            clientMessageId: effectiveClientMessageId,
+            canUseHotWs,
+            sendWsJson: (json) => {
+              const liveWs = wsRef.current;
+              if (!liveWs || liveWs.readyState !== WebSocket.OPEN) {
+                throw new Error('WebSocket closed');
+              }
+              liveWs.send(json);
+            },
+            tracker: wsSendTrackerRef.current,
+            forceReconnectWs: () => forceReconnectRef.current?.(),
+            sendHttp: async () => {
+              await attemptHttp();
+            },
+            isTransientHttpErr: isTransientErr,
+            isAuthErr: (err) =>
+              err instanceof ApiError && err.status === 401 && targetNode === null,
+            isLegacyMediaFallbackErr: (err) =>
+              err instanceof ApiError &&
+              (err.status === 400 || err.status === 404) &&
+              mediaIds.length > 0,
+          });
+
+          if (result.authRequired) {
             setAuthRequired(true);
             return false;
           }
-          // Legacy pre-media HTTP fallback when sending image-only prompt to an older node.
-          if (
-            firstErr instanceof ApiError &&
-            (firstErr.status === 400 || firstErr.status === 404) &&
-            mediaIds.length > 0 &&
-            wsRef.current?.readyState === WebSocket.OPEN
-          ) {
-            wsRef.current.send(
-              JSON.stringify({
-                type: 'send_prompt',
-                session_id: sessionId,
-                worker_id: workerId,
-                text,
-                media_ids: mediaIds,
-                delivery,
-                ...(visualUi !== undefined ? { visual_ui: visualUi } : {}),
-              }),
-            );
-            clearLocalSessionDraft();
-            return true;
+          if (!result.ok) {
+            const msg = result.error || 'Network error';
+            pushToast(`Send failed (${msg})`, 'error');
+            return false;
           }
-          if (isTransientErr(firstErr)) {
-            await new Promise((r) => window.setTimeout(r, 650));
-            await attemptHttp();
-          } else {
-            throw firstErr;
-          }
-        }
 
-        clearLocalSessionDraft();
-
-        // If WS was momentarily disconnected during a mobile wake, nudge reconnect so live
-        // streaming patches resume right away.
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-          forceReconnectRef.current?.();
+          clearLocalSessionDraft();
+          return true;
+        } finally {
+          inFlightSendsRef.current = Math.max(0, inFlightSendsRef.current - 1);
+          setSendingPrompt(inFlightSendsRef.current > 0);
         }
-        return true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Network error';
-        pushToast(`Send failed (${msg}) — draft kept, tap Send to retry`, 'error');
-        return false;
-      } finally {
-        sendingPromptRef.current = false;
-        setSendingPrompt(false);
-      }
+      };
+
+      const prevChain = sendChainsRef.current.get(chainKey) ?? Promise.resolve();
+      const nextPromise = prevChain.catch(() => {}).then(runSend);
+      sendChainsRef.current.set(chainKey, nextPromise);
+      nextPromise.finally(() => {
+        if (sendChainsRef.current.get(chainKey) === nextPromise) {
+          sendChainsRef.current.delete(chainKey);
+        }
+      });
+      return nextPromise;
     },
     [pushToast],
   );
@@ -1456,6 +1480,7 @@ export function useWorkbench(
         }),
       );
       wsRef.current = ws;
+      wsNodeRef.current = activeNodeId;
 
       let pendingQueuedFrames = 0;
       let msgQueue: Promise<void> = Promise.resolve();
@@ -1552,14 +1577,17 @@ export function useWorkbench(
               setSnapshot(snap);
               setSnapshotNodeId(activeNodeId);
               putSnapshotCache(activeNodeId, snap, lastSeqRef.current, resolvedView);
+              wsSendTrackerRef.current.ackFromWorkers(snap.session_id, snap.workers);
             }
             break;
           }
           case 'timeline_patches': {
+            wsSendTrackerRef.current.ackFromTimelinePatches(msg.session_id, msg.patches);
             queuePatches(msg.session_id, msg.patches);
             break;
           }
           case 'workers_updated': {
+            wsSendTrackerRef.current.ackFromWorkers(msg.session_id, msg.workers);
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
               const nextSnap: SessionSnapshot = {
@@ -1670,6 +1698,7 @@ export function useWorkbench(
           }
           case 'error': {
             const errSid = msg.session_id ?? null;
+            wsSendTrackerRef.current.failSession(errSid, msg.message);
             const targetsCurrent =
               errSid === null ||
               activeSessionIdRef.current === null ||
@@ -1729,6 +1758,8 @@ export function useWorkbench(
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
         wsRef.current = null;
+        wsNodeRef.current = undefined;
+        wsSendTrackerRef.current.abortAllToFallback();
         if (closed || stopWsReconnectRef.current) return;
         attempt += 1;
         setWsStatus('reconnecting');
@@ -1811,6 +1842,8 @@ export function useWorkbench(
         cur.close();
         wsRef.current = null;
       }
+      wsNodeRef.current = undefined;
+      wsSendTrackerRef.current.abortAllToFallback();
     };
   }, [
     activeNodeId,

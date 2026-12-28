@@ -444,12 +444,18 @@ pub(super) async fn handle_ws_client(
                                 local_media,
                                 delivery,
                                 visual_ui,
+                                client_message_id,
                             }) => {
                                 let bot_refs =
                                     resolve_bot_mention_refs(&state, &principal, &text).await;
                                 let eng_cmd = engine.clone();
                                 let ws_origin = prompt_origin.clone();
                                 let ws_principal = principal.clone();
+                                let message_id = client_message_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
                                 let res = tokio::task::spawn_blocking(move || {
                                     if !ws_principal.is_local_owner() && !ws_principal.is_admin() {
                                         let bot_store =
@@ -476,7 +482,7 @@ pub(super) async fn handle_ws_client(
                                                 media_ids,
                                                 local_media,
                                                 delivery,
-                                                message_id: None,
+                                                message_id,
                                                 visual_ui,
                                             },
                                             ws_origin,

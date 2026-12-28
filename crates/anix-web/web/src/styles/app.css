@@ -18501,3 +18501,21 @@ button.anix-psb-item.is-open {
 .anix-party-body > :last-child {
   margin-bottom: 0;
 }
+
+/* Degraded Bot metadata notice (chat stays live on weak networks; never hijacks back to full roster) */
+.anix-bots-detail-degraded {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: var(--anix-alias-label-secondary);
+  background: color-mix(in srgb, var(--anix-alias-state-warn-primary, #f59e0b) 9%, var(--anix-alias-bg-layer-1));
+  border-bottom: 0.5px solid var(--anix-alias-border-l1);
+  flex: none;
+}
+
+.anix-bots-detail-error-card {
+  gap: 12px;
+}

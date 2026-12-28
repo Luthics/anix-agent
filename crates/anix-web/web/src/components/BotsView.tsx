@@ -88,6 +88,9 @@ import {
   updateCachedBotDetail,
 } from '../lib/botDetailCache';
 import {
+  BOT_DETAIL_RETRY_DELAYS_MS,
+  isRetryableBotDetailError,
+  normalizeBotHostNodeId,
   resolveBotChatStage,
   resolveBotComposerMode,
   shouldShowMobileFullBotRoster,
@@ -281,6 +284,7 @@ export function BotsView({
   const [rawDetailKey, setRawDetailKey] = useState<string | null>(null);
   const rawDetailKeyRef = useRef<string | null>(null);
   const [detailFailedKey, setDetailFailedKey] = useState<string | null>(null);
+  const [localDetailRetryTick, setLocalDetailRetryTick] = useState<number>(0);
   const detailReqSeqRef = useRef(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [mobileRosterOpen, setMobileRosterOpen] = useState(false);
@@ -484,42 +488,62 @@ export function BotsView({
       }
       const targetNode = hostOverride !== undefined ? hostOverride : effectiveNodeId;
       const selectionKey = botEntryKey(targetNode, botId);
-      try {
-        const d = await fetchBotDetail(botId, targetNode);
+
+      for (let attempt = 0; attempt <= BOT_DETAIL_RETRY_DELAYS_MS.length; attempt += 1) {
         if (reqSeq !== detailReqSeqRef.current) return;
-        setCachedBotDetail(targetNode, botId, d);
-        setRawDetail(d);
-        setRawDetailKey(selectionKey);
-        rawDetailKeyRef.current = selectionKey;
-        setDetailFailedKey((prev) => (prev === selectionKey ? null : prev));
-        setEditName(d.bot.name);
-        setEditDesc(d.bot.description);
-        setEditInstr(d.bot.instructions);
-        setEditExport(d.bot.export);
-        setEditApprovers((d.bot.approvers ?? []).join(', '));
-        setEditAllowedMembers((d.bot.allowed_members ?? []).join(', '));
-        setEditPolicy(d.bot.binding.policy);
-        setEditAcpProfile(d.bot.binding.acp_profile ?? '');
-        setEditIdleSleep(String(d.bot.binding.idle_sleep_secs ?? 300));
-        setMemoryDraft(d.memory ?? '');
-      } catch {
-        if (reqSeq !== detailReqSeqRef.current) return;
-        // Keep already-loaded or cached chat visible on transient background refresh failures;
-        // only record load failure when this selection has no cached or loaded detail yet.
-        if (rawDetailKeyRef.current !== selectionKey && !getCachedBotDetail(targetNode, botId)) {
-          setRawDetail(null);
-          setRawDetailKey(null);
-          rawDetailKeyRef.current = null;
-          setDetailFailedKey(selectionKey);
+        try {
+          const d = await fetchBotDetail(botId, targetNode);
+          if (reqSeq !== detailReqSeqRef.current) return;
+          setCachedBotDetail(targetNode, botId, d);
+          setRawDetail(d);
+          setRawDetailKey(selectionKey);
+          rawDetailKeyRef.current = selectionKey;
+          setDetailFailedKey((prev) => (prev === selectionKey ? null : prev));
+          setEditName(d.bot.name);
+          setEditDesc(d.bot.description);
+          setEditInstr(d.bot.instructions);
+          setEditExport(d.bot.export);
+          setEditApprovers((d.bot.approvers ?? []).join(', '));
+          setEditAllowedMembers((d.bot.allowed_members ?? []).join(', '));
+          setEditPolicy(d.bot.binding.policy);
+          setEditAcpProfile(d.bot.binding.acp_profile ?? '');
+          setEditIdleSleep(String(d.bot.binding.idle_sleep_secs ?? 300));
+          setMemoryDraft(d.memory ?? '');
+          return;
+        } catch (err) {
+          if (reqSeq !== detailReqSeqRef.current) return;
+          const canRetry =
+            attempt < BOT_DETAIL_RETRY_DELAYS_MS.length && isRetryableBotDetailError(err);
+          if (canRetry) {
+            await new Promise((resolve) =>
+              window.setTimeout(resolve, BOT_DETAIL_RETRY_DELAYS_MS[attempt]),
+            );
+            continue;
+          }
+          // Keep already-loaded or cached chat visible on transient background refresh failures;
+          // only record load failure when this selection has no cached or loaded detail yet.
+          if (rawDetailKeyRef.current !== selectionKey && !getCachedBotDetail(targetNode, botId)) {
+            setRawDetail(null);
+            setRawDetailKey(null);
+            rawDetailKeyRef.current = null;
+            setDetailFailedKey(selectionKey);
+          }
+          return;
         }
       }
     },
     [effectiveNodeId],
   );
 
+  const handleRetryDetail = useCallback(() => {
+    setDetailFailedKey(null);
+    setLocalDetailRetryTick((n) => n + 1);
+  }, []);
+
   useEffect(() => {
+    setDetailFailedKey((prev) => (prev === currentBotSelectionKey ? null : prev));
     void refreshDetail(selectedBotId, effectiveNodeId);
-  }, [refreshDetail, selectedBotId, effectiveNodeId, refreshTick]);
+  }, [refreshDetail, selectedBotId, effectiveNodeId, currentBotSelectionKey, refreshTick, localDetailRetryTick]);
 
   // Gently refresh Bot goals/metadata when underlying session finishes a turn.
   // Live `bot say` replies arrive instantaneously via WS `TimelinePatches` on `view=bot_pure`.
@@ -1163,19 +1187,19 @@ export function BotsView({
     selectedEntry && !selectedEntry.isLocal
       ? selectedEntry.nodeId
       : effectiveNodeId;
-  // On mobile, Tier-1 (`mobileMode === 'list'`) shows the full-screen Bot list with bottom 4-Tab bar;
-  // Tier-2 (`mobileMode === 'detail'`) shows the immersive full-screen Bot chat with `←` back + quick-switch sheet.
-  const showMobileFullRoster =
-    isMobile &&
-    (mobileMode === 'list' ||
-      shouldShowMobileFullBotRoster({
-        isMobile,
-        hasMatchingDetail: Boolean(detail),
-        selectedBotId,
-        detailFailedForCurrent,
-        botsLoading,
-        visibleBotsCount: visibleBots.length,
-      }));
+  // On mobile, Tier-1 (`mobileMode === 'list'`) shows the full-screen Bot list (when not hidden by
+  // App's unified IM list); Tier-2 (`mobileMode === 'detail'`) NEVER hijacks back to `mobile-full`
+  // even if `fetchBotDetail` fails on weak networks — it stays in the chat shell with `←` back + retry.
+  const showMobileFullRoster = shouldShowMobileFullBotRoster({
+    isMobile,
+    mobileMode,
+    hideRoster,
+    hasMatchingDetail: Boolean(detail),
+    selectedBotId,
+    detailFailedForCurrent,
+    botsLoading,
+    visibleBotsCount: visibleBots.length,
+  });
   const showMobileRosterSheet = isMobile && !showMobileFullRoster;
   const mobileBackBadge = formatMobileBackBadge(otherBotsUnreadCount);
 
@@ -1535,6 +1559,13 @@ export function BotsView({
                     }}
                     onClick={() => {
                       if (suppressRowClickRef.current) return;
+                      if (
+                        detailFailedForCurrent &&
+                        item.bot.id === selectedBotId &&
+                        normalizeBotHostNodeId(entry.hostNodeId, localGatewayId) === effectiveNodeId
+                      ) {
+                        handleRetryDetail();
+                      }
                       onSelectBot(item.bot.id, entry.hostNodeId);
                       if (isMobile) setMobileRosterOpen(false);
                     }}
@@ -1640,7 +1671,7 @@ export function BotsView({
       {!showMobileFullRoster && (
       <section className="anix-bots-chat-pane">
         {!canRenderChatStage ? (
-          isMobile || Boolean(selectedBotId && !detailFailedForCurrent) ? (
+          isMobile || Boolean(selectedBotId) ? (
             <>
               <header className="anix-bots-chat-hdr">
                 <div className="anix-bots-chat-hdr-left">
@@ -1709,9 +1740,27 @@ export function BotsView({
                 </div>
               </header>
               <div className="anix-bots-chat-stage">
-                <div className="anix-bots-chat-empty">
-                  <span>{t('common.loading')}</span>
-                </div>
+                {detailFailedForCurrent ? (
+                  <div
+                    className="anix-bots-chat-empty anix-bots-detail-error-card"
+                    data-testid="bot-detail-error-card"
+                  >
+                    <span>{t('bots.detail_load_failed')}</span>
+                    <button
+                      type="button"
+                      className="anix-btn primary sm"
+                      data-testid="bot-detail-retry-btn"
+                      onClick={handleRetryDetail}
+                    >
+                      <RefreshCw size={13} />
+                      <span>{t('common.retry')}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="anix-bots-chat-empty">
+                    <span>{t('common.loading')}</span>
+                  </div>
+                )}
                 {composerMode !== 'cold_starter' && liveComposerSlot}
               </div>
             </>
@@ -1952,6 +2001,25 @@ export function BotsView({
                 </button>
               </div>
             </header>
+
+            {detailFailedForCurrent && !detail && (
+              <div
+                className="anix-bots-detail-degraded"
+                data-testid="bot-detail-retry-banner"
+                role="status"
+              >
+                <span>{t('bots.detail_load_failed_inline')}</span>
+                <button
+                  type="button"
+                  className="anix-btn subtle xs"
+                  data-testid="bot-detail-retry-btn"
+                  onClick={handleRetryDetail}
+                >
+                  <RefreshCw size={11.5} />
+                  <span>{t('common.retry')}</span>
+                </button>
+              </div>
+            )}
 
             {activeChildThread && onCloseChildThread && (
               <div

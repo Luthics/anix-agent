@@ -56,6 +56,7 @@ import {
   normalizeDraftText,
   readLegacyDraft,
   reconcileRemoteDraft,
+  shouldRestoreFailedSendDraft,
   writeLegacyDraft,
   type JustSentDraftGuard,
 } from '../lib/draftSync';
@@ -376,8 +377,8 @@ export function Composer({
   });
   const lastAppliedDraftRevRef = useRef(isBindingDraft ? -1 : serverDraftRev);
   const draftDebounceRef = useRef<number | null>(null);
-  const sendingLocalRef = useRef(false);
-  const userTypedDuringSendRef = useRef(false);
+  const activeSendOpsRef = useRef(0);
+  const inFlightSendStatesRef = useRef<Set<{ userTyped: boolean }>>(new Set());
   const recentSyncedDraftsRef = useRef<{ key: string | null; texts: string[] }>({
     key: draftKey,
     texts: [],
@@ -531,7 +532,7 @@ export function Composer({
       lastAppliedRev: lastAppliedDraftRevRef.current,
       incomingText: serverDraftText,
       incomingRev: serverDraftRev,
-      sending: sendingLocalRef.current,
+      sending: activeSendOpsRef.current > 0,
       localClientId: tabDraftClientId,
       incomingSourceClientId: serverDraftSourceClientId,
       draftKey,
@@ -567,7 +568,7 @@ export function Composer({
   // but NEVER re-flush while an active send is in flight!
   useEffect(() => {
     return () => {
-      if (!sendingLocalRef.current && (draftDirtyRef.current || draftDebounceRef.current !== null)) {
+      if (activeSendOpsRef.current === 0 && (draftDirtyRef.current || draftDebounceRef.current !== null)) {
         flushDraftFor(lastDraftMetaRef.current, textRef.current);
       } else {
         clearDraftDebounce();
@@ -1515,7 +1516,7 @@ export function Composer({
   };
 
   const handleSend = async (delivery?: PromptDelivery) => {
-    if (!snapshot || sending || sendingLocalRef.current || uploading) return;
+    if (!snapshot || uploading) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0 && pluginAttachments.length === 0) return;
 
@@ -1593,48 +1594,30 @@ export function Composer({
         : attachmentRefs
       : trimmed;
 
-    sendingLocalRef.current = true;
-    userTypedDuringSendRef.current = false;
     const clientMessageId = createClientMessageId();
     const sentKey = lastDraftKeyRef.current;
     const sentMeta = { ...lastDraftMetaRef.current };
     const sentText = textRef.current;
     const sentNorm = normalizeDraftText(sentText);
+    const sentAttachments = [...attachments];
+    const sentPluginAttachments = [...pluginAttachments];
     const recentSyncedForKey =
       recentSyncedDraftsRef.current.key === sentKey
         ? [...recentSyncedDraftsRef.current.texts]
         : [];
-    clearDraftDebounce();
-    // Arm the post-send bounce guard BEFORE awaiting `onSend` (without clearing `draftDirtyRef`),
-    // so neither an in-flight earlier debounced `DraftUpdated("A")` nor a racing `onBlur` echo
-    // can revert the composer during or after `await onSend()`.
-    if (sentKey && sentNorm) {
-      justSentRef.current = {
-        key: sentKey,
-        normalizedText: sentNorm,
-        recentSyncedTexts: recentSyncedForKey,
-        at: Date.now(),
-      };
-    }
-
-    const mediaIds = attachments.map((a) => a.id);
+    const mediaIds = sentAttachments.map((a) => a.id);
     const effectiveDelivery = resolveComposerDelivery(delivery, defaultBusyDelivery, {
       isBusy,
       isBootingAcp,
       supportsNativeSteer,
     });
-    let sent = false;
-    try {
-      sent = Boolean(await onSend(outgoingText, mediaIds, effectiveDelivery, clientMessageId));
-    } finally {
-      sendingLocalRef.current = false;
-    }
-    if (!sent) {
-      justSentRef.current = null;
-      // Preserve draft both locally and on daemon if delivery failed.
-      flushDraftFor(sentMeta, sentText);
-      return;
-    }
+
+    // Synchronous 0ms optimistic clear: immediately free the composer on tap/Enter while
+    // keeping a lossless rollback snapshot + `justSentRef` bounce barrier in case delivery fails.
+    const sendState = { userTyped: false };
+    activeSendOpsRef.current += 1;
+    inFlightSendStatesRef.current.add(sendState);
+    clearDraftDebounce();
     if (sentKey && sentNorm) {
       justSentRef.current = {
         key: sentKey,
@@ -1648,21 +1631,67 @@ export function Composer({
     }
     if (!sentMeta.supportsServer) {
       writeLegacyDraft(sentKey, '');
-    } else if (sentMeta.sessionId) {
-      // Explicitly send an empty draft sync to supersede any in-flight older WS `set_draft`.
-      onSyncDraftRef.current?.(sentMeta.sessionId, '', sentMeta.nodeId);
     }
-    if (lastDraftKeyRef.current === sentKey) {
-      if (!userTypedDuringSendRef.current) {
-        textRef.current = '';
-        setText('');
-        setCursor(0);
-        draftDirtyRef.current = false;
+    textRef.current = '';
+    setText('');
+    setCursor(0);
+    draftDirtyRef.current = false;
+    setAttachments([]);
+    setPluginAttachments([]);
+    setPaletteDismissed(false);
+    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+
+    let sent = false;
+    try {
+      sent = Boolean(await onSend(outgoingText, mediaIds, effectiveDelivery, clientMessageId));
+    } finally {
+      activeSendOpsRef.current = Math.max(0, activeSendOpsRef.current - 1);
+      inFlightSendStatesRef.current.delete(sendState);
+    }
+
+    if (!sent) {
+      if (justSentRef.current?.key === sentKey && justSentRef.current.normalizedText === sentNorm) {
+        justSentRef.current = null;
       }
-      setAttachments([]);
-      setPluginAttachments([]);
-      setPaletteDismissed(false);
-      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      if (
+        shouldRestoreFailedSendDraft({
+          sameSession: lastDraftKeyRef.current === sentKey,
+          userTypedDuringSend: sendState.userTyped,
+          currentText: textRef.current,
+        })
+      ) {
+        textRef.current = sentText;
+        setText(sentText);
+        setCursor(sentText.length);
+        draftDirtyRef.current = true;
+        if (sentAttachments.length > 0) setAttachments(sentAttachments);
+        if (sentPluginAttachments.length > 0) setPluginAttachments(sentPluginAttachments);
+        flushDraftFor(sentMeta, sentText);
+      } else {
+        // User already started typing another message or switched sessions — never clobber their text!
+        const snippet = sentText.trim().slice(0, 32) || '…';
+        onToast?.(t('composer.send_failed_kept_new', { error: snippet }), 'error');
+      }
+      return;
+    }
+
+    if (sentKey && sentNorm && !sendState.userTyped) {
+      justSentRef.current = {
+        key: sentKey,
+        normalizedText: sentNorm,
+        recentSyncedTexts: recentSyncedForKey,
+        at: Date.now(),
+      };
+    }
+    if (
+      sentMeta.supportsServer &&
+      sentMeta.sessionId &&
+      !sendState.userTyped &&
+      lastDraftKeyRef.current === sentKey &&
+      textRef.current === ''
+    ) {
+      // Explicitly send an empty draft sync to supersede any in-flight earlier WS `set_draft`.
+      onSyncDraftRef.current?.(sentMeta.sessionId, '', sentMeta.nodeId);
     }
   };
 
@@ -1765,7 +1794,6 @@ export function Composer({
         !isBootingAcp &&
         supportsNativeSteer &&
         snapshot &&
-        !sending &&
         !uploading &&
         (text.trim().length > 0 || attachments.length > 0),
     ),
@@ -1835,7 +1863,6 @@ export function Composer({
 
   const canSend = Boolean(
     snapshot &&
-      !sending &&
       !uploading &&
       (text.trim().length > 0 || attachments.length > 0 || pluginAttachments.length > 0),
   );
@@ -1980,8 +2007,10 @@ export function Composer({
       }
       onChange={(e) => {
         historyIdxRef.current = -1;
-        if (sendingLocalRef.current) {
-          userTypedDuringSendRef.current = true;
+        if (inFlightSendStatesRef.current.size > 0) {
+          for (const st of inFlightSendStatesRef.current) {
+            st.userTyped = true;
+          }
         }
         justSentRef.current = null;
         updateComposerText(e.target.value);
@@ -1989,7 +2018,7 @@ export function Composer({
         setPaletteDismissed(false);
       }}
       onBlur={() => {
-        if (sendingLocalRef.current) return;
+        if (activeSendOpsRef.current > 0) return;
         if (draftDirtyRef.current || draftDebounceRef.current !== null) {
           flushDraftFor(lastDraftMetaRef.current, textRef.current);
         }
@@ -2179,7 +2208,7 @@ export function Composer({
                   : 'Send message (Ctrl/⌘+Enter)'
         }
       >
-        {sending ? (
+        {sending && !canSend ? (
           <Loader2 size={15} className="anix-spin" />
         ) : (
           <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">

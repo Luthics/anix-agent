@@ -616,6 +616,7 @@ export type ClientCommand =
       media_ids?: string[];
       delivery?: PromptDelivery;
       visual_ui?: boolean;
+      client_message_id?: string;
     }
   | { type: 'steer_queued'; session_id: string; worker_id?: string; message_id?: string }
   | { type: 'cancel_queued'; session_id: string; worker_id?: string; message_id: string }

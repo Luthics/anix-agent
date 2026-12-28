@@ -11,6 +11,7 @@ import {
   normalizeDraftText,
   readLegacyDraft,
   reconcileRemoteDraft,
+  shouldRestoreFailedSendDraft,
   writeLegacyDraft,
 } from '../src/lib/draftSync';
 
@@ -332,5 +333,39 @@ describe('draftSync pure helpers', () => {
       nextDirty: false,
       nextRev: 6,
     });
+  });
+
+  test('shouldRestoreFailedSendDraft restores losslessly only when user has not typed new text or switched sessions', () => {
+    expect(
+      shouldRestoreFailedSendDraft({
+        sameSession: true,
+        userTypedDuringSend: false,
+        currentText: '',
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldRestoreFailedSendDraft({
+        sameSession: true,
+        userTypedDuringSend: true,
+        currentText: 'next question',
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldRestoreFailedSendDraft({
+        sameSession: false,
+        userTypedDuringSend: false,
+        currentText: '',
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldRestoreFailedSendDraft({
+        sameSession: true,
+        userTypedDuringSend: false,
+        currentText: 'already there',
+      }),
+    ).toBe(false);
   });
 });

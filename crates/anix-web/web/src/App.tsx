@@ -1942,6 +1942,7 @@ export function App() {
     (botId: string, hostNodeId?: string | null) => {
       const resolvedNode =
         hostNodeId && hostNodeId !== localGatewayId ? hostNodeId : null;
+      const sameBot = botId === selectedBotId && resolvedNode === botNodeId;
       setBotNodeId(resolvedNode);
       setSelectedBotId(botId);
       setBotTimelineView('bot_pure');
@@ -1949,6 +1950,9 @@ export function App() {
       setMobileTab('conversations');
       setMobileSurface('detail');
       handleChangeView('bots');
+      if (sameBot) {
+        setBotRefreshTick((n) => n + 1);
+      }
       const matched = botsList.find((e) => botEntryMatches(e, botId, resolvedNode));
       // Bind synchronously in the click event so cached snapshots hydrate in the exact same
       // React render frame (`liveChatBound === true` on frame 1 -> zero welcome flash!).
@@ -1961,16 +1965,28 @@ export function App() {
         subtitle: resolvedNode ? `@${botId} · ${resolvedNode}` : `@${botId}`,
       });
     },
-    [botsList, handleBindBotSession, handleChangeView, localGatewayId, recordRecent],
+    [
+      botsList,
+      botNodeId,
+      selectedBotId,
+      handleBindBotSession,
+      handleChangeView,
+      localGatewayId,
+      recordRecent,
+    ],
   );
 
   const handleBotsViewSelectBot = useCallback(
     (bid: string | null, nid: string | null) => {
       const resolved = nid && nid !== localGatewayId ? nid : null;
+      const sameBot = Boolean(bid) && bid === selectedBotId && resolved === botNodeId;
       setBotNodeId(resolved);
       setSelectedBotId(bid);
       setBotTimelineView('bot_pure');
       setBotChildThread(null);
+      if (sameBot) {
+        setBotRefreshTick((n) => n + 1);
+      }
       if (bid) {
         const matched = botsList.find((e) => botEntryMatches(e, bid, resolved));
         handleBindBotSession(bid, resolved, matched?.item.bot.session_id ?? null, 'bot_pure');
@@ -1985,7 +2001,7 @@ export function App() {
         }
       }
     },
-    [botsList, handleBindBotSession, isMobile, localGatewayId],
+    [botsList, botNodeId, selectedBotId, handleBindBotSession, isMobile, localGatewayId],
   );
 
   const handleChangeBotTimelineView = useCallback(

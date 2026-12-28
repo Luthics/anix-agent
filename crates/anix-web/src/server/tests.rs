@@ -2895,4 +2895,128 @@ mod light_node_tests {
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn ws_send_prompt_and_http_fallback_deduplicate_by_client_message_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix_ws_send_dedup_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_anix = tmp.join("fake-anix.sh");
+        std::fs::write(&fake_anix, "#!/bin/sh\nsleep 0.05\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_anix).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_anix, perms).unwrap();
+        }
+        let engine = WorkbenchEngine::start(workbench_host::EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(workbench_proto::ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+        let snap = engine
+            .create_session(workbench_proto::CreateSessionRequest {
+                title: Some("ws-dedup-test".into()),
+                cwd: Some(tmp.display().to_string()),
+                ..Default::default()
+            })
+            .expect("create session");
+        let sid = snap.session_id.clone();
+
+        // 1. Hot-WS `ClientCommand::SendPrompt` carrying `client_message_id`
+        let ws_cmd: workbench_proto::ClientCommand = serde_json::from_value(serde_json::json!({
+            "type": "send_prompt",
+            "session_id": sid,
+            "text": "hello weak network",
+            "delivery": "steer",
+            "client_message_id": "cm_hotws_fallback_01"
+        }))
+        .expect("parse ws send_prompt");
+        let (session_id, worker_id, text, media_ids, local_media, delivery, visual_ui, cid) =
+            match ws_cmd {
+                workbench_proto::ClientCommand::SendPrompt {
+                    session_id,
+                    worker_id,
+                    text,
+                    media_ids,
+                    local_media,
+                    delivery,
+                    visual_ui,
+                    client_message_id,
+                } => (
+                    session_id,
+                    worker_id,
+                    text,
+                    media_ids,
+                    local_media,
+                    delivery,
+                    visual_ui,
+                    client_message_id,
+                ),
+                other => panic!("unexpected cmd: {other:?}"),
+            };
+        let first = engine
+            .submit_prompt_tracked_with_refs(
+                workbench_host::PromptSubmission {
+                    session_id: session_id.clone(),
+                    worker_id: worker_id.clone(),
+                    text: text.clone(),
+                    media_ids: media_ids.clone(),
+                    local_media: local_media.clone(),
+                    delivery,
+                    message_id: cid.clone(),
+                    visual_ui,
+                },
+                workbench_proto::PromptOrigin::Human,
+                Vec::new(),
+                true,
+            )
+            .expect("first hot-ws submit");
+        assert!(!first.deduplicated);
+        assert_eq!(first.message_id, "cm_hotws_fallback_01");
+
+        // 2. Timed-out WS falls back to HTTP `/send` reusing the exact same `client_message_id`
+        let fallback = engine
+            .submit_prompt_tracked_with_refs(
+                workbench_host::PromptSubmission {
+                    session_id: session_id.clone(),
+                    worker_id,
+                    text,
+                    media_ids,
+                    local_media,
+                    delivery,
+                    message_id: cid,
+                    visual_ui,
+                },
+                workbench_proto::PromptOrigin::Human,
+                Vec::new(),
+                true,
+            )
+            .expect("idempotent http fallback");
+        assert!(fallback.deduplicated, "HTTP fallback must deduplicate against prior WS send");
+        assert_eq!(fallback.message_id, "cm_hotws_fallback_01");
+
+        let final_snap = engine
+            .get_session_snapshot_no_focus(&sid, workbench_proto::SnapshotOptions::default())
+            .expect("session snapshot");
+        let user_msgs = final_snap
+            .timeline
+            .items
+            .iter()
+            .filter(|it| matches!(it.kind, workbench_proto::TimelineItemKind::UserMessage { .. }))
+            .count();
+        assert_eq!(user_msgs, 1, "Must record exactly 1 UserMessage despite WS + HTTP fallback");
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

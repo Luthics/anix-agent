@@ -4805,7 +4805,13 @@ impl WorkbenchEngine {
                 local_media,
                 delivery,
                 visual_ui,
+                client_message_id,
             } => {
+                let message_id = client_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 self.submit_prompt(
                     PromptSubmission {
                         session_id,
@@ -4814,7 +4820,7 @@ impl WorkbenchEngine {
                         media_ids,
                         local_media,
                         delivery,
-                        message_id: None,
+                        message_id,
                         visual_ui,
                     },
                     prompt_origin,

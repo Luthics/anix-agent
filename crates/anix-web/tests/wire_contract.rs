@@ -367,3 +367,28 @@ fn rust_wire_contract_matches_ts_golden_fixture() {
          Run `UPDATE_WIRE_CONTRACT=1 cargo test -p anix-web --test wire_contract` and update TypeScript DTOs."
     );
 }
+
+#[test]
+fn send_prompt_wire_contract_supports_optional_client_message_id() {
+    let cmd_json = json!({
+        "type": "send_prompt",
+        "session_id": "s-root-01",
+        "text": "hello via hot ws",
+        "delivery": "steer",
+        "client_message_id": "cm_0123456789abcdef"
+    });
+    let cmd: workbench_proto::ClientCommand =
+        serde_json::from_value(cmd_json).expect("deserialize SendPrompt with client_message_id");
+    let re = serde_json::to_value(&cmd).expect("serialize SendPrompt");
+    assert_eq!(re["type"], "send_prompt");
+    assert_eq!(re["client_message_id"], "cm_0123456789abcdef");
+
+    let legacy_cmd: workbench_proto::ClientCommand = serde_json::from_value(json!({
+        "type": "send_prompt",
+        "session_id": "s-root-01",
+        "text": "legacy client"
+    }))
+    .expect("deserialize legacy SendPrompt without client_message_id");
+    let re_legacy = serde_json::to_value(&legacy_cmd).expect("serialize legacy SendPrompt");
+    assert!(re_legacy.get("client_message_id").is_none());
+}

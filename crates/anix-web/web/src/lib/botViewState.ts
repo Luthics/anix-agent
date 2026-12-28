@@ -79,28 +79,44 @@ export function isBotSessionBound(params: {
   return expectedHost === currentHost;
 }
 
+export const BOT_DETAIL_RETRY_DELAYS_MS = [600, 1200] as const;
+
+/**
+ * Determine whether a `fetchBotDetail` failure is transient and worth silent automatic retry
+ * (network drops, timeouts, 429 rate limits, or 5xx proxy/gateway hiccups).
+ */
+export function isRetryableBotDetailError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return true;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status !== 'number') return true;
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
+
 /**
  * Decide whether mobile Bots view should display the full-screen Bot roster landing page.
  *
- * Eliminates the mobile Roster -> Chat flash:
- * - When a Bot is already selected (e.g. direct URL `/bots/<id>` or switched from bottom sheet),
- *   keep the chat shell mounted immediately on render #1 (even before `useEffect` sets loading)
- *   and only fall back to the full roster if loading that Bot explicitly failed.
- * - When no Bot is selected yet, stay in the chat shell while the roster is still loading or
- *   when `visibleBotsCount > 0` (auto-select effect is about to pick the first Bot immediately);
- *   show the full roster landing view only for a genuine empty state (0 bots).
+ * Guarantees zero deadlock on mobile Tier-2 (`mobileMode === 'detail'`):
+ * - When `hideRoster` is true OR `mobileMode === 'detail'`, NEVER hijack the screen back to
+ *   the legacy full-screen `mobile-full` Bot list (even if `fetchBotDetail` fails on weak
+ *   networks — the chat header with `←` back + inline retry banner stays mounted!).
+ * - When `mobileMode === 'list'` on mobile (and roster not hidden), render full-screen list.
+ * - Legacy fallback when `mobileMode` is omitted: stay in chat shell whenever a Bot is selected
+ *   (never deadlock-hijack on `detailFailedForCurrent`); only show full roster on a genuine
+ *   empty state (0 bots and not loading).
  */
 export function shouldShowMobileFullBotRoster(params: {
   isMobile: boolean;
+  mobileMode?: 'list' | 'detail';
+  hideRoster?: boolean;
   hasMatchingDetail: boolean;
   selectedBotId: string | null;
   detailFailedForCurrent: boolean;
   botsLoading: boolean;
   visibleBotsCount: number;
 }): boolean {
-  if (!params.isMobile || params.hasMatchingDetail) return false;
-  if (params.selectedBotId) {
-    return params.detailFailedForCurrent;
-  }
+  if (!params.isMobile || params.hideRoster) return false;
+  if (params.mobileMode === 'detail') return false;
+  if (params.mobileMode === 'list') return true;
+  if (params.hasMatchingDetail || params.selectedBotId) return false;
   return !params.botsLoading && params.visibleBotsCount === 0;
 }

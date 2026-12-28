@@ -1,7 +1,24 @@
 export const MAX_DRAFT_TEXT_CHARS = 64 * 1024;
 export const MAX_DRAFT_PREVIEW_CHARS = 96;
 /** Window during which a late remote `DraftUpdated` matching the just-sent prompt (or an earlier pre-send draft) is suppressed. */
-export const JUST_SENT_DRAFT_GUARD_MS = 4_000;
+export const JUST_SENT_DRAFT_GUARD_MS = 8_000;
+
+/**
+ * Decide whether an optimistically cleared composer should restore the failed message text &
+ * attachments back into the input box. Never clobbers new text if the user already started
+ * typing another message or switched sessions while the failed send was in flight.
+ */
+export function shouldRestoreFailedSendDraft(params: {
+  sameSession: boolean;
+  userTypedDuringSend: boolean;
+  currentText: string;
+}): boolean {
+  return (
+    params.sameSession &&
+    !params.userTypedDuringSend &&
+    params.currentText.trim().length === 0
+  );
+}
 
 export interface JustSentDraftGuard {
   key: string;

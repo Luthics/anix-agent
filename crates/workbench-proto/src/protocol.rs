@@ -1237,6 +1237,10 @@ pub enum ClientCommand {
         /// Optional client preference for Anix Live UI (`:::ui`) auto-injection on human root sessions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visual_ui: Option<bool>,
+        /// Optional client-generated idempotency key (`cm_<hex>`) shared across hot-WS send and
+        /// HTTP `/send` fallback retries so weak-network failovers never submit a prompt twice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_message_id: Option<String>,
     },
     /// Promote queued inbox message(s) on a busy worker to immediate native steering (`Steer` / `Alt+M`).
     /// When `message_id` is `Some`, steers only that specific queued message; when `None`, steers all queued messages in FIFO order.
@@ -2065,5 +2069,55 @@ mod tests {
             format_bot_send_id(Some("debian-dev"), "ops"),
             "debian-dev/bot:ops"
         );
+    }
+
+    #[test]
+    fn send_prompt_client_message_id_serde_roundtrip_and_backwards_compat() {
+        // Legacy client payload without `client_message_id` deserializes cleanly.
+        let legacy: ClientCommand = serde_json::from_str(
+            r#"{"type":"send_prompt","session_id":"s-1","text":"hello"}"#,
+        )
+        .expect("legacy send_prompt");
+        match &legacy {
+            ClientCommand::SendPrompt {
+                session_id,
+                text,
+                client_message_id,
+                ..
+            } => {
+                assert_eq!(session_id, "s-1");
+                assert_eq!(text, "hello");
+                assert!(client_message_id.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let legacy_val = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_val.get("client_message_id").is_none());
+
+        // New client payload with `client_message_id` roundtrips intact.
+        let with_cid = ClientCommand::SendPrompt {
+            session_id: "s-1".into(),
+            worker_id: None,
+            text: "ping".into(),
+            media_ids: Vec::new(),
+            local_media: Vec::new(),
+            delivery: PromptDelivery::Steer,
+            visual_ui: Some(true),
+            client_message_id: Some("cm_abcdef1234567890".into()),
+        };
+        let encoded = serde_json::to_value(&with_cid).unwrap();
+        assert_eq!(encoded["client_message_id"], "cm_abcdef1234567890");
+        let decoded: ClientCommand = serde_json::from_value(encoded).unwrap();
+        match decoded {
+            ClientCommand::SendPrompt {
+                client_message_id,
+                delivery,
+                ..
+            } => {
+                assert_eq!(client_message_id.as_deref(), Some("cm_abcdef1234567890"));
+                assert_eq!(delivery, PromptDelivery::Steer);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

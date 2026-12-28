@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   isBotSessionBound,
+  isRetryableBotDetailError,
   normalizeBotHostNodeId,
   resolveBotChatStage,
   resolveBotComposerMode,
@@ -176,7 +177,21 @@ describe('botViewState: mobile roster -> chat flash elimination', () => {
     ).toBe(false);
   });
 
-  test('falls back to full roster on mobile if the selected Bot explicitly failed to load', () => {
+  test('NEVER hijacks mobile Tier-2 chat back to legacy full roster when fetchBotDetail fails', () => {
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        mobileMode: 'detail',
+        hideRoster: false,
+        hasMatchingDetail: false,
+        selectedBotId: 'ai-music',
+        detailFailedForCurrent: true,
+        botsLoading: false,
+        visibleBotsCount: 3,
+      }),
+    ).toBe(false);
+
+    // Even without explicit mobileMode, a selected Bot whose detail failed must NEVER lock into full roster.
     expect(
       shouldShowMobileFullBotRoster({
         isMobile: true,
@@ -186,7 +201,44 @@ describe('botViewState: mobile roster -> chat flash elimination', () => {
         botsLoading: false,
         visibleBotsCount: 3,
       }),
+    ).toBe(false);
+
+    // Explicit `mobileMode: 'list'` shows full roster ONLY when `hideRoster` is false.
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        mobileMode: 'list',
+        hideRoster: false,
+        hasMatchingDetail: false,
+        selectedBotId: null,
+        detailFailedForCurrent: false,
+        botsLoading: false,
+        visibleBotsCount: 3,
+      }),
     ).toBe(true);
+    expect(
+      shouldShowMobileFullBotRoster({
+        isMobile: true,
+        mobileMode: 'list',
+        hideRoster: true,
+        hasMatchingDetail: false,
+        selectedBotId: null,
+        detailFailedForCurrent: false,
+        botsLoading: false,
+        visibleBotsCount: 3,
+      }),
+    ).toBe(false);
+  });
+
+  test('isRetryableBotDetailError classifies network/5xx/408/429 as retryable and 400/404 as non-retryable', () => {
+    expect(isRetryableBotDetailError(new Error('Failed to fetch'))).toBe(true);
+    expect(isRetryableBotDetailError({ status: 0 })).toBe(true);
+    expect(isRetryableBotDetailError({ status: 408 })).toBe(true);
+    expect(isRetryableBotDetailError({ status: 429 })).toBe(true);
+    expect(isRetryableBotDetailError({ status: 502 })).toBe(true);
+    expect(isRetryableBotDetailError({ status: 504 })).toBe(true);
+    expect(isRetryableBotDetailError({ status: 404 })).toBe(false);
+    expect(isRetryableBotDetailError({ status: 403 })).toBe(false);
   });
 
   test('never flashes full roster on /bots while bots are loading or about to auto-select Bot #1', () => {

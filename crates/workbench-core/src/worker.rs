@@ -1092,6 +1092,7 @@ impl WorkerHandle {
                     local_media: media.to_vec(),
                     delivery,
                     visual_ui: None,
+                    client_message_id: Some(msg_id.clone()),
                 })
                 .map_err(|e| io::Error::other(format!("host daemon send failed: {e}")))?;
             self.busy = true;
