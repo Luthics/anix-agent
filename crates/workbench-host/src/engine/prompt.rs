@@ -75,7 +75,14 @@ impl WorkbenchEngine {
         submission: PromptSubmission,
         origin: PromptOrigin,
     ) -> Result<PromptSubmitOutcome, String> {
-        self.submit_prompt_tracked_with_refs_and_carry(submission, origin, Vec::new(), true, None)
+        self.submit_prompt_tracked_with_refs_and_carry(
+            submission,
+            origin,
+            Vec::new(),
+            true,
+            None,
+            false,
+        )
     }
 
     /// Submit a prompt carrying over the logical `turn_id` and `resume_attempts` from an
@@ -92,6 +99,24 @@ impl WorkbenchEngine {
             Vec::new(),
             true,
             resume_carry,
+            false,
+        )
+    }
+
+    /// Internal recovery replay: re-deliver an unanswered human prompt to a freshly restarted
+    /// Bot worker without appending a duplicate human `UserMessage` bubble into the timeline.
+    pub(crate) fn submit_prompt_internal_recovery(
+        &self,
+        submission: PromptSubmission,
+        origin: PromptOrigin,
+    ) -> Result<PromptSubmitOutcome, String> {
+        self.submit_prompt_tracked_with_refs_and_carry(
+            submission,
+            origin,
+            Vec::new(),
+            true,
+            None,
+            true,
         )
     }
 
@@ -111,6 +136,7 @@ impl WorkbenchEngine {
             extra_context_refs,
             allow_private_bot_refs,
             None,
+            false,
         )
     }
 
@@ -121,6 +147,7 @@ impl WorkbenchEngine {
         extra_context_refs: Vec<(String, String)>,
         allow_private_bot_refs: bool,
         resume_carry: Option<InflightResumeCarry>,
+        suppress_timeline_user_message: bool,
     ) -> Result<PromptSubmitOutcome, String> {
         let PromptSubmission {
             session_id,
@@ -641,17 +668,21 @@ impl WorkbenchEngine {
                             notice,
                         ));
                     }
-                    send_patches.push(sess.timeline.push_user_message_with_origin(
-                        &wid,
-                        display,
-                        Some(origin),
-                        immediate_steer,
-                        timeline_media,
-                    ));
-                    to_emit.push(ServerEvent::TimelinePatches {
-                        session_id: canonical_id.clone(),
-                        patches: send_patches,
-                    });
+                    if !suppress_timeline_user_message {
+                        send_patches.push(sess.timeline.push_user_message_with_origin(
+                            &wid,
+                            display,
+                            Some(origin),
+                            immediate_steer,
+                            timeline_media,
+                        ));
+                    }
+                    if !send_patches.is_empty() {
+                        to_emit.push(ServerEvent::TimelinePatches {
+                            session_id: canonical_id.clone(),
+                            patches: send_patches,
+                        });
+                    }
                 }
                 // Atomically checkpoint the active turn on disk whenever a turn starts (or when
                 // no checkpoint exists yet), preserving carried-over `turn_id` / `resume_attempts`.
@@ -680,7 +711,7 @@ impl WorkbenchEngine {
                 sess.record_client_message_id(cid);
             }
             let mut draft_preview_cleared = false;
-            if is_human {
+            if is_human && !suppress_timeline_user_message {
                 let (prev_preview, rev) = sess.clear_draft_on_submit(&raw_submitted_text);
                 draft_preview_cleared = prev_preview.is_some();
                 to_emit.insert(

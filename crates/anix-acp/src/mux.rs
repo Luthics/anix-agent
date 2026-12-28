@@ -58,6 +58,50 @@ pub(crate) fn connect_mux_stream(ipc_path: &Path) -> io::Result<MuxStream> {
     workbench_proto::connect_authenticated_local_stream(ipc_path)
 }
 
+/// Protocol-level control method sent over a mux IPC socket to force-kill and evict a
+/// poisoned shared upstream ACP process so the next connection starts fresh.
+pub const MUX_RECYCLE_UPSTREAM_METHOD: &str = "_anix/recycle_upstream";
+
+/// Send a one-shot `_anix/recycle_upstream` control request to a running [`AcpMuxPool`]
+/// endpoint, returning `Ok(true)` if an active upstream process was killed & evicted.
+pub fn request_mux_recycle(ipc_path: &Path, timeout: Duration) -> Result<bool, String> {
+    let mut stream = connect_mux_stream(ipc_path)
+        .map_err(|e| format!("failed connecting to ACP mux `{}`: {e}", ipc_path.display()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": MUX_RECYCLE_UPSTREAM_METHOD,
+        "params": {},
+    });
+    let line = format!("{req}\n");
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending {MUX_RECYCLE_UPSTREAM_METHOD}: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    let n = reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("failed reading {MUX_RECYCLE_UPSTREAM_METHOD} response: {e}"))?;
+    if n == 0 {
+        return Err(format!(
+            "ACP mux closed connection before answering {MUX_RECYCLE_UPSTREAM_METHOD}"
+        ));
+    }
+    let val: Value = serde_json::from_str(resp_line.trim())
+        .map_err(|e| format!("invalid {MUX_RECYCLE_UPSTREAM_METHOD} JSON response: {e}"))?;
+    if let Some(err) = val.get("error") {
+        return Err(format!("{MUX_RECYCLE_UPSTREAM_METHOD} error: {err}"));
+    }
+    Ok(val
+        .get("result")
+        .and_then(|r| r.get("recycled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
+}
+
 fn bind_mux_listener(endpoint: &Path) -> io::Result<MuxListener> {
     if let Some(parent) = endpoint.parent() {
         fs::create_dir_all(parent)?;
@@ -133,7 +177,7 @@ fn default_idle_sleep() -> Option<Duration> {
     let secs = std::env::var("ANIX_ACP_IDLE_SLEEP_SECS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(900);
+        .unwrap_or(600);
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
@@ -543,6 +587,22 @@ impl MuxServer {
             return client_tx.send(format!("{reply}\n")).is_ok();
         }
 
+        // 1b. Intercept `_anix/recycle_upstream` — immediately terminate & evict a poisoned
+        //     shared upstream ACP process so the next `initialize` spawns a fresh clean one.
+        if method.as_deref() == Some(MUX_RECYCLE_UPSTREAM_METHOD) {
+            let orig_id = id.unwrap_or(Value::Null);
+            let (recycled, prev_pid) = self.recycle_upstream_except(Some(client_id));
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": orig_id,
+                "result": {
+                    "recycled": recycled,
+                    "previous_pid": prev_pid,
+                },
+            });
+            return client_tx.send(format!("{reply}\n")).is_ok();
+        }
+
         // 2. Client -> Upstream JSON-RPC request (has `method` and `id`).
         if let (Some(method_name), Some(orig_id)) = (method.clone(), id.clone()) {
             let req_sid = extract_session_id(msg);
@@ -854,6 +914,31 @@ impl MuxServer {
         // Release the newly created handle if supported so the forked session's bridge attaches cleanly.
         self.close_session_sync(&new_sid, SESSION_CLOSE_TIMEOUT);
         Ok(new_sid)
+    }
+
+    /// Kill and evict the shared upstream process, clearing `init_result`, `loaded_sessions`,
+    /// and `session_owner`, and disconnecting sibling clients (keeping `keep_client_id` alive
+    /// if provided so it receives its JSON-RPC reply cleanly).
+    fn recycle_upstream_except(&self, keep_client_id: Option<u64>) -> (bool, Option<u32>) {
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_pid = st.upstream.as_ref().map(|u| u.child.id());
+        let had_upstream = prev_pid.is_some();
+        st.kill_upstream();
+        let mut drop_txs = Vec::new();
+        st.clients.retain(|&cid, tx| {
+            if Some(cid) == keep_client_id {
+                true
+            } else {
+                drop_txs.push(tx.clone());
+                false
+            }
+        });
+        drop(st);
+        for tx in drop_txs {
+            let _ = tx.send(String::new());
+        }
+        (had_upstream, prev_pid)
     }
 
     fn shutdown(&self) {
@@ -1243,6 +1328,76 @@ impl AcpMuxPool {
         for srv in servers {
             srv.close_session_sync(sid, SESSION_CLOSE_TIMEOUT);
         }
+    }
+
+    /// Force-kill and evict the shared upstream ACP process bound to `endpoint`, keeping the
+    /// mux listener alive so the next bridge connection lazily spawns a fresh clean process.
+    pub fn recycle_endpoint(&self, endpoint: &Path) -> bool {
+        let srv = {
+            let guard = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .find(|s| s.endpoint == endpoint)
+                .cloned()
+        };
+        let Some(srv) = srv else {
+            return false;
+        };
+        let (recycled, _) = srv.recycle_upstream_except(None);
+        recycled
+    }
+
+    /// Force-kill and evict the shared upstream ACP process for a session's mux pool (matching
+    /// both its resolved profile/mode/cwd pool key and any mux server currently tracking
+    /// `resume_session`). Returns `true` if at least one upstream process was terminated.
+    pub fn recycle_for_session(
+        &self,
+        profile: &str,
+        resume_session: Option<&str>,
+        mode: Option<&str>,
+        session_cwd: Option<&Path>,
+    ) -> bool {
+        let mut target_keys: HashSet<String> = HashSet::new();
+        let effective_cwd = session_cwd
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&self.default_cwd);
+        if let Ok(Some((mux_key, _, _))) =
+            Self::resolve_mux_launch(profile, resume_session, mode, Some(effective_cwd))
+        {
+            let safe_key: String = mux_key
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            target_keys.insert(safe_key);
+        }
+
+        let clean_sid = resume_session.map(str::trim).filter(|s| !s.is_empty());
+        let servers: Vec<(String, Arc<MuxServer>)> = {
+            let guard = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+
+        let mut recycled_any = false;
+        for (key, srv) in servers {
+            let owns_sid = clean_sid.is_some_and(|sid| {
+                let st = srv.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.loaded_sessions.contains(sid) || st.session_owner.contains_key(sid)
+            });
+            if target_keys.contains(&key) || owns_sid {
+                let (recycled, _) = srv.recycle_upstream_except(None);
+                recycled_any |= recycled;
+            }
+        }
+        recycled_any
     }
 
     /// Fork an existing ACP session via `session/fork` (ACP `sessionCapabilities.fork`), using

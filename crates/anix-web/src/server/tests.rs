@@ -2208,4 +2208,202 @@ mod light_node_tests {
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn bot_recover_replays_unanswered_prompt_without_duplicate_human_bubble_and_bot_pure_surfaces_error()
+    {
+        use workbench_core::bots::{BotMessage, BotMessageKind};
+        use workbench_host::EngineConfig;
+        use workbench_proto::{
+            ApprovalPolicy, CreateSessionRequest, NoticeSeverity, TimelineItem, TimelineItemKind,
+            TimelinePatch, TimelineView,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ax-bot-recover-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_anix = tmp.join("fake-anix.sh");
+        std::fs::write(&fake_anix, "#!/bin/sh\nsleep 0.05\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("engine");
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+
+        // 1. Verify `filter_server_event_for_view(..., BotPure)` forwards Error notices while
+        //    still filtering routine Warning / Info / Muted notices.
+        let err_ev = ServerEvent::TimelinePatches {
+            session_id: "s-err".into(),
+            patches: vec![
+                TimelinePatch::Append {
+                    item: TimelineItem {
+                        seq: 1,
+                        id: "n-err".into(),
+                        ts: "2026-12-28T15:03:00Z".into(),
+                        kind: TimelineItemKind::Notice {
+                            worker_id: Some("main".into()),
+                            severity: NoticeSeverity::Error,
+                            text: "✗ [main] provider error: failed to construct executor".into(),
+                        },
+                    },
+                },
+                TimelinePatch::Append {
+                    item: TimelineItem {
+                        seq: 2,
+                        id: "n-warn".into(),
+                        ts: "2026-12-28T15:03:01Z".into(),
+                        kind: TimelineItemKind::Notice {
+                            worker_id: Some("main".into()),
+                            severity: NoticeSeverity::Warning,
+                            text: "⚠ routine warning".into(),
+                        },
+                    },
+                },
+            ],
+        };
+        match workbench_proto::filter_server_event_for_view(err_ev, TimelineView::BotPure) {
+            Some(ServerEvent::TimelinePatches { patches, .. }) => {
+                assert_eq!(patches.len(), 1, "only Error notice should pass BotPure filter");
+            }
+            other => panic!("expected filtered TimelinePatches, got {other:?}"),
+        }
+
+        // 2. Create a Bot + bound session + 1 human prompt (unanswered by BotSay).
+        let bot_store = workbench_core::bots::BotStore::open(tmp.join("isolated-bots"));
+        let sess_snap = engine
+            .create_session(CreateSessionRequest {
+                title: Some("509".into()),
+                cwd: Some(tmp.display().to_string()),
+                source: Some("bot:bot-509".into()),
+                muted_in_sidebar: true,
+                ..Default::default()
+            })
+            .expect("create bot session");
+        let sid = sess_snap.session_id.clone();
+
+        let mut bot_spec = workbench_core::bots::BotSpec::new("bot-509", "509").expect("spec");
+        bot_spec.session_id = Some(sid.clone());
+        bot_store.save(&bot_spec).expect("save bot");
+
+        engine
+            .submit_prompt(
+                workbench_host::PromptSubmission {
+                    session_id: sid.clone(),
+                    worker_id: Some("main".into()),
+                    text: "请帮我查一下今天的日志".into(),
+                    media_ids: Vec::new(),
+                    local_media: Vec::new(),
+                    delivery: workbench_proto::PromptDelivery::Queue,
+                    message_id: None,
+                    visual_ui: None,
+                },
+                workbench_proto::PromptOrigin::Human,
+            )
+            .expect("submit human prompt");
+
+        // 3. Trigger recover with `retry_last_prompt = true` -> MUST replay unanswered prompt
+        //    WITHOUT duplicating the human bubble in `timeline`!
+        let resp = super::bots::recover_bot_in_store(
+            state.clone(),
+            bot_store.clone(),
+            hive_auth::Principal::LocalOwner,
+            "bot-509".into(),
+            true,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["bot_id"], "bot-509");
+        assert_eq!(body["session_id"], sid);
+        assert_eq!(body["retried"], true);
+
+        let pure_snap = engine
+            .get_session_snapshot_no_focus(
+                &sid,
+                workbench_proto::SnapshotOptions {
+                    view: TimelineView::BotPure,
+                    ..Default::default()
+                },
+            )
+            .expect("pure snapshot");
+        let human_count = pure_snap
+            .timeline
+            .items
+            .iter()
+            .filter(|it| {
+                matches!(
+                    &it.kind,
+                    TimelineItemKind::UserMessage { text, .. }
+                        if text.contains("请帮我查一下今天的日志")
+                )
+            })
+            .count();
+        assert_eq!(
+            human_count, 1,
+            "recover retry MUST NOT create a duplicate human bubble in timeline"
+        );
+
+        // 4. Once a BotSay reply is recorded after the human prompt, recover must NOT re-trigger retry.
+        let mut reply_msg = BotMessage::new("bot-509", BotMessageKind::Proactive, "已查完日志，服务健康。");
+        reply_msg.id = "bm_answered_1".into();
+        engine.push_bot_say(&sid, &reply_msg).expect("push bot say");
+        let resp2 = super::bots::recover_bot_in_store(
+            state.clone(),
+            bot_store,
+            hive_auth::Principal::LocalOwner,
+            "bot-509".into(),
+            true,
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(body2["ok"], true);
+        assert_eq!(body2["retried"], false);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

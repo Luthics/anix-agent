@@ -268,6 +268,35 @@ impl CachedJournalHandle {
     }
 }
 
+/// Outcome returned by [`WorkbenchEngine::recover_bot_session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverSessionOutcome {
+    pub session_id: String,
+    pub recycled_mux: bool,
+    pub retried: bool,
+}
+
+/// Walk backwards from the tail of a Bot session's timeline to find an unanswered human
+/// `UserMessage` (returns `None` if a `BotSay` or `BotRollover` already appeared more recently).
+fn find_unanswered_trailing_human_prompt(
+    items: &[workbench_proto::TimelineItem],
+) -> Option<String> {
+    for item in items.iter().rev() {
+        match &item.kind {
+            workbench_proto::TimelineItemKind::BotSay { .. }
+            | workbench_proto::TimelineItemKind::BotRollover { .. } => return None,
+            workbench_proto::TimelineItemKind::UserMessage { origin, text, .. } => {
+                let is_human = origin.as_ref().is_none_or(|o| o.is_human());
+                if is_human && !text.trim().is_empty() {
+                    return Some(text.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn run_journal_writer_loop(rx: mpsc::Receiver<JournalWriteOp>) {
     let mut handles: HashMap<PathBuf, CachedJournalHandle> = HashMap::new();
     while let Ok(op) = rx.recv() {
@@ -491,6 +520,10 @@ impl WorkbenchEngine {
                 ),
                 Err(_) => (Vec::new(), None, None),
             };
+
+        // Clean up orphan `ap-<dead_pid>-*.sock` / `mux-<dead_pid>-*.sock` files left behind
+        // by crashed daemons without ever touching sockets owned by live processes.
+        let _ = workbench_core::platform::cleanup_orphan_runtime_sockets(&store.runtime_dir);
 
         let (pump_tx, pump_rx) = mpsc::channel::<PumpEvent>();
         let pump_tx_apr = pump_tx.clone();
@@ -3976,6 +4009,119 @@ impl WorkbenchEngine {
             return true;
         }
         false
+    }
+
+    /// Force-restart a Bot's underlying worker + recycle its shared `AcpMuxPool` upstream process
+    /// (if multiplexed), and optionally replay the trailing unanswered human `UserMessage`
+    /// internally without duplicating the human bubble in `timeline`.
+    pub fn recover_bot_session(
+        &self,
+        session_id: &str,
+        retry_last_prompt: bool,
+    ) -> Result<RecoverSessionOutcome, String> {
+        let canonical_id = self.ensure_session_loaded(session_id)?;
+        let now = Instant::now();
+        let (
+            acp_mux_pool,
+            acp_profile,
+            acp_session_id,
+            acp_mode,
+            cwd,
+            live_mux_sock,
+            pending_human_prompt,
+            workers_ev,
+        ) = {
+            let mut guard = self.lock_inner();
+            let acp_mux_pool = Arc::clone(&guard.acp_mux_pool);
+            let Some(sess) = guard.host.session_mut(&canonical_id) else {
+                return Err(format!("session `{session_id}` not found"));
+            };
+
+            let acp_profile = sess.meta.acp_profile.clone();
+            let acp_session_id = sess.meta.acp_session_id.clone();
+            let acp_mode = sess.meta.acp_mode.clone();
+            let cwd = sess.meta.cwd.clone();
+
+            let mut live_mux_sock: Option<PathBuf> = None;
+            if let Some(mut worker) = sess.workers.remove("main") {
+                live_mux_sock = worker.handle.spec.acp_mux_sock.clone();
+                worker
+                    .handle
+                    .stop(workbench_core::platform::StopSignal::Terminate);
+            }
+            sess.approvals.abort_all("bot recovered");
+            sess.elicitations.cancel_all();
+            sess.acp_replay_pending = false;
+            sess.active_inflight = None;
+            let _ = clear_inflight_turn(&sess.session_dir);
+
+            let pending_human_prompt = if retry_last_prompt {
+                find_unanswered_trailing_human_prompt(&sess.timeline.snapshot().items)
+            } else {
+                None
+            };
+
+            let workers_ev = ServerEvent::WorkersUpdated {
+                session_id: canonical_id.clone(),
+                focused_worker: sess.focused_worker.clone(),
+                policy: sess.approvals.policy,
+                capabilities: sess.capabilities.clone(),
+                acp_replay_pending: sess.acp_replay_pending,
+                workers: sess.workers_snapshot(now),
+            };
+            (
+                acp_mux_pool,
+                acp_profile,
+                acp_session_id,
+                acp_mode,
+                cwd,
+                live_mux_sock,
+                pending_human_prompt,
+                workers_ev,
+            )
+        };
+
+        self.emit(workers_ev);
+
+        // Recycle any bound ACP mux upstream process so a poisoned `agy` / `codex` server
+        // cannot survive into the recovered turn.
+        let mut recycled_mux = false;
+        if let Some(ref sock) = live_mux_sock {
+            recycled_mux |= acp_mux_pool.recycle_endpoint(sock);
+        }
+        if !recycled_mux
+            && let Some(ref prof) = acp_profile
+        {
+            recycled_mux |= acp_mux_pool.recycle_for_session(
+                prof,
+                acp_session_id.as_deref(),
+                acp_mode.as_deref(),
+                Some(&cwd),
+            );
+        }
+
+        let mut retried = false;
+        if let Some(prompt_text) = pending_human_prompt {
+            let sub = PromptSubmission {
+                session_id: canonical_id.clone(),
+                worker_id: Some("main".to_owned()),
+                text: prompt_text,
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: workbench_proto::PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: None,
+            };
+            self.submit_prompt_internal_recovery(sub, workbench_proto::PromptOrigin::Human)?;
+            retried = true;
+        }
+
+        self.emit(ServerEvent::SessionsChanged);
+        Ok(RecoverSessionOutcome {
+            session_id: canonical_id,
+            recycled_mux,
+            retried,
+        })
     }
 
     /// Extract the pure human↔bot final conversation turns from a session's timeline (dropping

@@ -3351,6 +3351,91 @@ pub(super) async fn api_rollover_bot_session(
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub(super) struct RecoverBotRequest {
+    #[serde(default)]
+    retry_last_prompt: Option<bool>,
+}
+
+/// Core testable implementation of `POST /api/bots/{id}/recover` operating against an explicit
+/// `BotStore` so HTTP unit tests stay isolated from the user's real Bot directory.
+pub(super) async fn recover_bot_in_store(
+    state: AppState,
+    store: BotStore,
+    principal: hive_auth::Principal,
+    raw_id: String,
+    retry_last_prompt: bool,
+) -> Response {
+    let bot = match store.load(&raw_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
+    };
+    let Some(sid) = bot.session_id.clone() else {
+        return Json(serde_json::json!({
+            "ok": true,
+            "bot_id": bot.id,
+            "session_id": serde_json::Value::Null,
+            "recycled_mux": false,
+            "retried": false,
+        }))
+        .into_response();
+    };
+
+    let engine = state.engine.clone();
+    let bot_id = bot.id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        engine.recover_bot_session(&sid, retry_last_prompt)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(outcome)) => {
+            broadcast_bot_sse(
+                &state,
+                "bot_recovered",
+                serde_json::json!({
+                    "bot_id": bot_id,
+                    "session_id": outcome.session_id,
+                    "recycled_mux": outcome.recycled_mux,
+                    "retried": outcome.retried,
+                }),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "bot_id": bot_id,
+                "session_id": outcome.session_id,
+                "recycled_mux": outcome.recycled_mux,
+                "retried": outcome.retried,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+/// One-click Bot recovery (`POST /api/bots/{id}/recover`):
+/// 1. Stops the Bot's active worker and recycles any bound shared `AcpMuxPool` upstream process;
+/// 2. When `retry_last_prompt` (default `true`) and the timeline ends with an unanswered human
+///    `UserMessage`, starts a fresh clean worker and replays that user prompt internally without
+///    duplicating the human bubble in the timeline.
+pub(super) async fn api_recover_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    body: Option<Json<RecoverBotRequest>>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let retry_last_prompt = body
+        .and_then(|Json(r)| r.retry_last_prompt)
+        .unwrap_or(true);
+    recover_bot_in_store(state, BotStore::open_default(), principal, raw_id, retry_last_prompt).await
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct PromoteSessionToBotRequest {
     #[serde(default)]
     id: Option<String>,

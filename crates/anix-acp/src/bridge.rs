@@ -336,29 +336,29 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         .then(ElicitationCapabilities::form_and_url),
     };
 
-    let init = proc.initialize(caps, boot_timeout)?;
-    let supports_load = init
+    let mut init = proc.initialize(caps.clone(), boot_timeout)?;
+    let mut supports_load = init
         .agent_capabilities
         .get("loadSession")
         .or_else(|| init.agent_capabilities.get("load_session"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let supports_resume = init
+    let mut supports_resume = init
         .agent_capabilities
         .get("sessionCapabilities")
         .or_else(|| init.agent_capabilities.get("session_capabilities"))
         .and_then(|sc| sc.get("resume"))
         .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
-    let supports_fork = init
+    let mut supports_fork = init
         .agent_capabilities
         .get("sessionCapabilities")
         .or_else(|| init.agent_capabilities.get("session_capabilities"))
         .and_then(|sc| sc.get("fork"))
         .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
-    let supports_restore = supports_load || supports_resume;
-    let steering_mode = NativeSteeringMode::detect(&init, &opts.name);
-    let supports_native_steer = steering_mode.supports_native_steer();
-    let supports_image = init
+    let mut supports_restore = supports_load || supports_resume;
+    let mut steering_mode = NativeSteeringMode::detect(&init, &opts.name);
+    let mut supports_native_steer = steering_mode.supports_native_steer();
+    let mut supports_image = init
         .agent_capabilities
         .get("promptCapabilities")
         .or_else(|| init.agent_capabilities.get("prompt_capabilities"))
@@ -368,7 +368,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
     let mut replayed_msgs: Vec<(String, String)> = Vec::new();
     let mut latest_context: Option<ContextWatermark> = None;
-    let session = if let Some(ref resume_id) = opts.resume_session {
+    let mut session = if let Some(ref resume_id) = opts.resume_session {
         if !supports_restore {
             let msg = format!(
                 "ACP server `{}` supports neither `session/load` nor `session/resume`; refusing to replace bound session `{resume_id}` with a fresh empty session",
@@ -541,19 +541,84 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         &mut session_opts,
     );
 
-    apply_session_config(
+    let mut desired_model = opts.model.clone();
+    let mut desired_effort = opts.effort.clone();
+    let mut desired_mode = opts.mode.clone();
+
+    let explicit_boot_model = desired_model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+    let suppress_boot_poison_warn = explicit_boot_model && session_opts.available_models.is_empty();
+
+    let boot_cfg = apply_session_config(
         &mut proc,
         &session.session_id,
         &opts.name,
         effective_agy_skip_permissions,
         &mut session_opts,
-        opts.model.as_deref(),
-        opts.effort.as_deref(),
-        opts.mode.as_deref(),
+        desired_model.as_deref(),
+        desired_effort.as_deref(),
+        desired_mode.as_deref(),
         boot_timeout,
         &trace,
         false,
+        suppress_boot_poison_warn,
     );
+
+    // Scenario A (Boot/Config stage self-heal, max 1 attempt):
+    // Explicit model requested, ACP process loaded an empty model catalog, and `set_model`
+    // failed with a poisoned model error. Recycle the upstream process and re-boot once.
+    if explicit_boot_model
+        && session_opts.available_models.is_empty()
+        && let Some(ref poison_err) = boot_cfg.poisoned_model_error
+        && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+    {
+        append_log(
+            opts.log_path.as_deref(),
+            &json!({
+                "ts": now_rfc3339(),
+                "event": "bridge_boot_self_heal",
+                "peer": opts.name,
+                "session_id": session.session_id,
+                "error": poison_err,
+            }),
+        );
+        let prev_sid = session.session_id.clone();
+        match recycle_and_reconnect_session(
+            opts,
+            &mut proc,
+            &caps,
+            &effective_mcp_servers,
+            Some(&prev_sid),
+            opts.resume_session.is_some(),
+            desired_model.as_deref(),
+            desired_effort.as_deref(),
+            desired_mode.as_deref(),
+            boot_timeout,
+            &trace,
+        ) {
+            Ok(reconnected) => {
+                proc = reconnected.proc;
+                init = reconnected.init;
+                session = reconnected.session;
+                session_opts = reconnected.session_opts;
+                supports_load = reconnected.supports_load;
+                supports_resume = reconnected.supports_resume;
+                supports_restore = supports_load || supports_resume;
+                supports_fork = reconnected.supports_fork;
+                steering_mode = reconnected.steering_mode;
+                supports_native_steer = steering_mode.supports_native_steer();
+                supports_image = reconnected.supports_image;
+            }
+            Err(heal_err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP boot self-heal reconnect failed: {heal_err}") }),
+                );
+            }
+        }
+    }
 
     let provider_label = format!("acp:{}", opts.name);
     let mut last_announced_commands = proc.metrics.available_commands.clone();
@@ -706,7 +771,16 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         let req_model = cfg.get("model").and_then(Value::as_str);
                         let req_effort = cfg.get("effort").and_then(Value::as_str);
                         let req_mode = cfg.get("mode").and_then(Value::as_str);
-                        let _changed = apply_session_config(
+                        if let Some(m) = req_model {
+                            desired_model = Some(m.to_owned());
+                        }
+                        if let Some(e) = req_effort {
+                            desired_effort = Some(e.to_owned());
+                        }
+                        if let Some(md) = req_mode {
+                            desired_mode = Some(md.to_owned());
+                        }
+                        let _outcome = apply_session_config(
                             &mut proc,
                             &session.session_id,
                             &opts.name,
@@ -718,6 +792,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             boot_timeout,
                             &trace,
                             true,
+                            false,
                         );
                         // Always emit reconciled `run_start` after handling `set_config` (even on
                         // rejection) so Host/UI immediately syncs back to the backend's actual model
@@ -928,11 +1003,19 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
         let log_path = opts.log_path.as_deref();
         let peer_name = &opts.name;
-        let mut turn_started_tools: HashSet<String> = HashSet::new();
         let inbox_for_steer = opts.inbox.clone();
         let inbox_for_cancel_tasks = opts.inbox.clone();
         let trace_attached = trace.is_attached();
         type ReplyTarget = (PathBuf, Option<String>);
+
+        // Scenario B (Turn execution stage self-heal, hard cap: 1 automatic retry per message).
+        const MAX_TURN_SELF_HEAL_ATTEMPTS: usize = 1;
+        let mut self_heal_attempts = 0usize;
+
+        loop {
+        let mut turn_started_tools: HashSet<String> = HashSet::new();
+        let mut pending_first_text = String::new();
+        let mut text_flushed = false;
         let steered_reply_targets: Arc<Mutex<Vec<ReplyTarget>>> = Arc::new(Mutex::new(Vec::new()));
         let steered_reply_targets_ref = Arc::clone(&steered_reply_targets);
 
@@ -948,7 +1031,16 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     match update {
                         SessionUpdate::AgentMessageChunk { text } => {
                             if !text.is_empty() {
-                                trace.emit("text_delta", json!({ "text": text }));
+                                if !text_flushed && turn_started_tools.is_empty() {
+                                    pending_first_text.push_str(text);
+                                    if !looks_like_poisoned_error_prefix(&pending_first_text) {
+                                        let to_emit = std::mem::take(&mut pending_first_text);
+                                        text_flushed = true;
+                                        trace.emit("text_delta", json!({ "text": to_emit }));
+                                    }
+                                } else {
+                                    trace.emit("text_delta", json!({ "text": text }));
+                                }
                             }
                         }
                         SessionUpdate::AgentThoughtChunk { text } => {
@@ -964,6 +1056,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             raw_input,
                             raw,
                         } => {
+                            if !text_flushed && !pending_first_text.is_empty() {
+                                let to_emit = std::mem::take(&mut pending_first_text);
+                                text_flushed = true;
+                                trace.emit("text_delta", json!({ "text": to_emit }));
+                            }
                             let cmd = extract_tool_cmd(
                                 title,
                                 raw_input.as_ref(),
@@ -1118,6 +1215,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             raw_output,
                             raw,
                         } => {
+                            if !text_flushed && !pending_first_text.is_empty() {
+                                let to_emit = std::mem::take(&mut pending_first_text);
+                                text_flushed = true;
+                                trace.emit("text_delta", json!({ "text": to_emit }));
+                            }
                             let raw_input = raw.get("rawInput");
                             let args = raw.get("args");
                             let locations = raw.get("locations");
@@ -1508,6 +1610,138 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             }
         }
 
+        // Detect poisoned ACP model/executor failure before flushing buffered text to Timeline.
+        let poisoned_turn_err: Option<String> = if turn_started_tools.is_empty() && !text_flushed {
+            match &turn_res {
+                Err(err) if is_poisoned_acp_model_error(err) => Some(err.clone()),
+                Ok(turn) if is_poisoned_acp_model_error(&pending_first_text) => {
+                    Some(pending_first_text.trim().to_owned())
+                }
+                Ok(turn) if is_poisoned_acp_model_error(&turn.text) => {
+                    Some(turn.text.trim().to_owned())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(poison_err) = poisoned_turn_err {
+            if self_heal_attempts < MAX_TURN_SELF_HEAL_ATTEMPTS
+                && !CANCEL_REQUESTED.load(Ordering::Acquire)
+                && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+            {
+                self_heal_attempts += 1;
+                append_log(
+                    opts.log_path.as_deref(),
+                    &json!({
+                        "ts": now_rfc3339(),
+                        "event": "turn_self_heal_attempt",
+                        "peer": opts.name,
+                        "session_id": session.session_id,
+                        "attempt": self_heal_attempts,
+                        "error": poison_err,
+                    }),
+                );
+                let prev_sid = session.session_id.clone();
+                match recycle_and_reconnect_session(
+                    opts,
+                    &mut proc,
+                    &caps,
+                    &effective_mcp_servers,
+                    Some(&prev_sid),
+                    opts.resume_session.is_some(),
+                    desired_model.as_deref(),
+                    desired_effort.as_deref(),
+                    desired_mode.as_deref(),
+                    boot_timeout,
+                    &trace,
+                ) {
+                    Ok(reconnected) => {
+                        proc = reconnected.proc;
+                        let _ = reconnected.init;
+                        session = reconnected.session;
+                        session_opts = reconnected.session_opts;
+                        supports_load = reconnected.supports_load;
+                        supports_resume = reconnected.supports_resume;
+                        supports_restore = supports_load || supports_resume;
+                        supports_fork = reconnected.supports_fork;
+                        steering_mode = reconnected.steering_mode;
+                        supports_native_steer = steering_mode.supports_native_steer();
+                        supports_image = reconnected.supports_image;
+                        last_announced_commands = proc.metrics.available_commands.clone();
+                        trace.emit(
+                            "run_start",
+                            json!({
+                                "model": session_opts.active_model,
+                                "provider": provider_label,
+                                "shell": "acp",
+                                "acp_session_id": session.session_id,
+                                "acp_pid": proc.child_pid(),
+                                "available_models": session_opts.available_models,
+                                "model_options": session_opts.model_options,
+                                "thought_level": session_opts.active_thought_level,
+                                "thought_config_id": session_opts.thought_config_id,
+                                "available_thought_levels": session_opts.available_thought_levels,
+                                "mode_config_id": session_opts.mode_config_id,
+                                "active_mode": session_opts.active_mode,
+                                "mode_options": session_opts.mode_options,
+                                "supports_load_session": supports_restore,
+                                "supports_native_steer": supports_native_steer,
+                                "supports_fork": supports_fork,
+                                "available_commands": last_announced_commands,
+                                "context": latest_context,
+                            }),
+                        );
+                        // Transparently replay the exact same prompt once inside the same cycle!
+                        continue;
+                    }
+                    Err(reconnect_err) => {
+                        let final_msg = format!(
+                            "ACP model session failed and automatic reconnect recovery failed ({reconnect_err}; original error: {})",
+                            compact_poisoned_error_summary(&poison_err)
+                        );
+                        emit_turn_fatal_error(
+                            &trace,
+                            opts,
+                            &session.session_id,
+                            cycle_id,
+                            &session_usage,
+                            latest_context,
+                            &reply_targets,
+                            "acp_poisoned_model_unrecoverable",
+                            &final_msg,
+                        );
+                        break;
+                    }
+                }
+            }
+
+            // Hard circuit breaker: already self-healed once for this message and still failed.
+            let final_msg = format!(
+                "ACP model session still failed after automatic reconnect recovery: {}",
+                compact_poisoned_error_summary(&poison_err)
+            );
+            emit_turn_fatal_error(
+                &trace,
+                opts,
+                &session.session_id,
+                cycle_id,
+                &session_usage,
+                latest_context,
+                &reply_targets,
+                "acp_poisoned_model_unrecoverable",
+                &final_msg,
+            );
+            break;
+        }
+
+        // Flush any short leading text that was held while checking for poisoned error prefixes.
+        if !text_flushed && !pending_first_text.is_empty() {
+            let to_emit = std::mem::take(&mut pending_first_text);
+            trace.emit("text_delta", json!({ "text": to_emit }));
+        }
+
         match turn_res {
             Ok(turn) => {
                 let cycle_usage = merge_turn_cycle_usage(
@@ -1661,6 +1895,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 );
             }
         }
+        break;
+        }
 
         cycles_completed += 1;
     }
@@ -1668,6 +1904,313 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     trace.emit("run_end", json!({ "exit_code": 0 }));
     proc.shutdown();
     Ok(())
+}
+
+/// Detect poisoned ACP subprocess states where model catalog / executor failed to initialize
+/// (e.g. `agy` cold-start returning empty models, `Unknown model ID: gemini-4-neon`, or
+/// `failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535`).
+pub fn is_poisoned_acp_model_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("unknown model id")
+        || low.contains("unknown model key")
+        || low.contains("failed to construct executor")
+        || low.contains("without an active model")
+        || low.contains("not available without an active model")
+}
+
+fn looks_like_poisoned_error_prefix(buf: &str) -> bool {
+    if is_poisoned_acp_model_error(buf) {
+        return true;
+    }
+    if buf.len() > 384 {
+        return false;
+    }
+    let trimmed = buf.trim_start();
+    if trimmed.len() < 28 {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with('⚠')
+        || low.starts_with('✗')
+        || low.starts_with("❌")
+        || low.starts_with("error")
+        || low.starts_with("failed")
+        || low.starts_with("unknown")
+        || low.starts_with("model")
+        || low.starts_with("not available")
+        || low.starts_with("without")
+        || low.starts_with("rpc")
+        || low.starts_with("invalid")
+}
+
+fn compact_poisoned_error_summary(raw: &str) -> String {
+    let single_line = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean = single_line
+        .trim_start_matches('⚠')
+        .trim_start_matches('✗')
+        .trim();
+    if clean.chars().count() <= 240 {
+        clean.to_owned()
+    } else {
+        let truncated: String = clean.chars().take(240).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn self_heal_backoff() -> Duration {
+    let ms = std::env::var("ANIX_ACP_SELF_HEAL_BACKOFF_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1000)
+        .min(10_000);
+    Duration::from_millis(ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_turn_fatal_error(
+    trace: &TraceSink,
+    opts: &BridgeOptions,
+    session_id: &str,
+    cycle_id: u64,
+    session_usage: &TokenUsage,
+    latest_context: Option<ContextWatermark>,
+    reply_targets: &[(PathBuf, Option<String>)],
+    code: &str,
+    message: &str,
+) {
+    if !trace.is_attached() {
+        eprintln!("anix-acp bridge [{}]: fatal error ({code}): {message}", opts.name);
+    }
+    trace.emit(
+        "provider_error",
+        json!({
+            "code": code,
+            "message": message,
+        }),
+    );
+    trace.emit(
+        "cycle_end",
+        json!({
+            "cycle_id": cycle_id,
+            "source": "inbox",
+            "reason": "error",
+            "exit_code": 1,
+            "turns": 1,
+            "session_usage": session_usage,
+            "context": latest_context,
+        }),
+    );
+    trace.emit("idle", json!({ "active_holds": 0 }));
+    append_log(
+        opts.log_path.as_deref(),
+        &json!({
+            "ts": now_rfc3339(),
+            "event": "prompt_error",
+            "peer": opts.name,
+            "session_id": session_id,
+            "code": code,
+            "error": message,
+        }),
+    );
+    deliver_replies(
+        &opts.name,
+        reply_targets,
+        opts.notify.as_deref(),
+        &format!("ACP turn failed: {message}"),
+        1,
+    );
+}
+
+struct ReconnectedAcpSession {
+    proc: AcpProcess,
+    init: crate::client::InitializeReport,
+    session: crate::client::SessionInitReport,
+    session_opts: SessionModelOptions,
+    supports_load: bool,
+    supports_resume: bool,
+    supports_fork: bool,
+    steering_mode: NativeSteeringMode,
+    supports_image: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recycle_and_reconnect_session(
+    opts: &BridgeOptions,
+    current_proc: &mut AcpProcess,
+    caps: &ClientCapabilities,
+    effective_mcp_servers: &[McpServerSpec],
+    previous_session_id: Option<&str>,
+    strict_resume_existing: bool,
+    desired_model: Option<&str>,
+    desired_effort: Option<&str>,
+    desired_mode: Option<&str>,
+    boot_timeout: Duration,
+    trace: &TraceSink,
+) -> Result<ReconnectedAcpSession, String> {
+    // 1. Detach/kill current ACP connection first, then recycle shared mux upstream if multiplexed.
+    current_proc.shutdown();
+    if let Some(ref mux_sock) = opts.mux_sock {
+        let _ = crate::mux::request_mux_recycle(mux_sock, Duration::from_secs(5));
+    }
+
+    // 2. Bounded backoff before respawning fresh upstream process.
+    let backoff = self_heal_backoff();
+    if !backoff.is_zero() && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        thread::sleep(backoff);
+    }
+
+    // 3. Reconnect to mux (triggers clean lazy respawn) or spawn fresh dedicated subprocess.
+    let (mut proc, effective_agy_skip_permissions) = if let Some(ref mux_sock) = opts.mux_sock {
+        match AcpProcess::connect_mux(mux_sock, &opts.cwd, opts.permission, false, opts.raw_trace) {
+            Ok(p) => (
+                p,
+                opts.name.eq_ignore_ascii_case("agy") && opts.agy_skip_permissions,
+            ),
+            Err(_) => {
+                let spawn_args = build_dedicated_spawn_args(opts);
+                let skip_perms = opts.name.eq_ignore_ascii_case("agy")
+                    && spawn_args
+                        .iter()
+                        .any(|a| a == "--dangerously-skip-permissions");
+                let p = AcpProcess::spawn(
+                    &opts.command,
+                    &spawn_args,
+                    &opts.cwd,
+                    opts.permission,
+                    false,
+                    opts.show_stderr,
+                    opts.raw_trace,
+                )?;
+                (p, skip_perms)
+            }
+        }
+    } else {
+        let spawn_args = build_dedicated_spawn_args(opts);
+        let skip_perms = opts.name.eq_ignore_ascii_case("agy")
+            && spawn_args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions");
+        let p = AcpProcess::spawn(
+            &opts.command,
+            &spawn_args,
+            &opts.cwd,
+            opts.permission,
+            false,
+            opts.show_stderr,
+            opts.raw_trace,
+        )?;
+        (p, skip_perms)
+    };
+
+    if let Some(ref ipc_path) = opts.approve_ipc {
+        proc.set_approval_broker(Some(ApprovalBroker {
+            ipc_path: ipc_path.clone(),
+            worker_id: opts.worker_id.clone(),
+        }));
+    }
+    proc.set_disable_elicitation(opts.disable_elicitation);
+
+    // 4. Re-run initialize + session restore (falling back to new_session for brand-new sessions).
+    let init = proc.initialize(caps.clone(), boot_timeout)?;
+    let supports_load = init
+        .agent_capabilities
+        .get("loadSession")
+        .or_else(|| init.agent_capabilities.get("load_session"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_resume = init
+        .agent_capabilities
+        .get("sessionCapabilities")
+        .or_else(|| init.agent_capabilities.get("session_capabilities"))
+        .and_then(|sc| sc.get("resume"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    let supports_fork = init
+        .agent_capabilities
+        .get("sessionCapabilities")
+        .or_else(|| init.agent_capabilities.get("session_capabilities"))
+        .and_then(|sc| sc.get("fork"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    let steering_mode = NativeSteeringMode::detect(&init, &opts.name);
+    let supports_image = init
+        .agent_capabilities
+        .get("promptCapabilities")
+        .or_else(|| init.agent_capabilities.get("prompt_capabilities"))
+        .and_then(|pc| pc.get("image"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let restore_target = opts.resume_session.as_deref().or(previous_session_id);
+    let session = if let Some(sid) = restore_target.filter(|s| !s.trim().is_empty()) {
+        if supports_load {
+            match proc.load_session(sid, effective_mcp_servers, boot_timeout) {
+                Ok(s) => s,
+                Err(err) if !strict_resume_existing => {
+                    let _ = err;
+                    proc.new_session(effective_mcp_servers, boot_timeout)?
+                }
+                Err(err) => return Err(err),
+            }
+        } else if supports_resume {
+            match proc.resume_session(sid, effective_mcp_servers, boot_timeout) {
+                Ok(s) => s,
+                Err(err) if !strict_resume_existing => {
+                    let _ = err;
+                    proc.new_session(effective_mcp_servers, boot_timeout)?
+                }
+                Err(err) => return Err(err),
+            }
+        } else if !strict_resume_existing {
+            proc.new_session(effective_mcp_servers, boot_timeout)?
+        } else {
+            return Err(format!(
+                "ACP server `{}` supports neither session/load nor session/resume during self-heal",
+                opts.name
+            ));
+        }
+    } else {
+        proc.new_session(effective_mcp_servers, boot_timeout)?
+    };
+
+    let mut session_opts = extract_session_options(&session.raw, &opts.name);
+    reconcile_agy_bypass_mode(&opts.name, effective_agy_skip_permissions, &mut session_opts);
+
+    let _ = apply_session_config(
+        &mut proc,
+        &session.session_id,
+        &opts.name,
+        effective_agy_skip_permissions,
+        &mut session_opts,
+        desired_model,
+        desired_effort,
+        desired_mode,
+        boot_timeout,
+        trace,
+        false,
+        false,
+    );
+
+    Ok(ReconnectedAcpSession {
+        proc,
+        init,
+        session,
+        session_opts,
+        supports_load,
+        supports_resume,
+        supports_fork,
+        steering_mode,
+        supports_image,
+    })
+}
+
+struct ApplyConfigOutcome {
+    #[allow(dead_code)]
+    changed: bool,
+    poisoned_model_error: Option<String>,
 }
 
 pub(crate) struct SessionModelOptions {
@@ -1685,7 +2228,7 @@ pub(crate) struct SessionModelOptions {
 }
 
 /// Apply live or startup model / reasoning-effort / mode updates over ACP JSON-RPC without
-/// respawning the underlying ACP process. Returns `true` if any setting changed.
+/// respawning the underlying ACP process.
 #[allow(clippy::too_many_arguments)]
 fn apply_session_config(
     proc: &mut AcpProcess,
@@ -1699,8 +2242,10 @@ fn apply_session_config(
     timeout: Duration,
     trace: &TraceSink,
     is_live_update: bool,
-) -> bool {
+    suppress_poisoned_warning: bool,
+) -> ApplyConfigOutcome {
     let mut changed = false;
+    let mut poisoned_model_error: Option<String> = None;
 
     if let Some(raw_model) = requested_model
         && !raw_model.trim().is_empty()
@@ -1759,10 +2304,16 @@ fn apply_session_config(
                     }
                 }
                 Err(err) => {
-                    trace.emit(
-                        "warning",
-                        json!({ "message": format!("ACP model `{target}` rejected ({err}); keeping `{}`", session_opts.active_model) }),
-                    );
+                    let is_poisoned = is_poisoned_acp_model_error(&err);
+                    if is_poisoned {
+                        poisoned_model_error = Some(err.clone());
+                    }
+                    if !(is_poisoned && suppress_poisoned_warning) {
+                        trace.emit(
+                            "warning",
+                            json!({ "message": format!("ACP model `{target}` rejected ({err}); keeping `{}`", session_opts.active_model) }),
+                        );
+                    }
                 }
             }
         }
@@ -1889,7 +2440,10 @@ fn apply_session_config(
 
     reconcile_agy_bypass_mode(peer_name, agy_skip_permissions, session_opts);
 
-    changed
+    ApplyConfigOutcome {
+        changed,
+        poisoned_model_error,
+    }
 }
 
 /// Inject Antigravity's synthetic process-level `bypassPermissions` ("Turbo") choice
@@ -3821,5 +4375,403 @@ mod tests {
         assert_eq!(merged.output_tokens, 630);
         assert_eq!(merged.reasoning_tokens, Some(150));
         assert_eq!(merged.cost, Some(0.012));
+    }
+
+    #[test]
+    fn poisoned_acp_model_error_classifier_matches_and_avoids_false_positives() {
+        assert!(is_poisoned_acp_model_error("Unknown model ID: gemini-4-neon"));
+        assert!(is_poisoned_acp_model_error(
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535"
+        ));
+        assert!(is_poisoned_acp_model_error(
+            "RPC error: command not available without an active model"
+        ));
+        assert!(is_poisoned_acp_model_error(
+            "Cannot process turn without an active model configured"
+        ));
+
+        // Must NOT false-positive on normal prose, rate limits, or transient network errors.
+        assert!(!is_poisoned_acp_model_error("HTTP 429 Too Many Requests"));
+        assert!(!is_poisoned_acp_model_error("connection timed out after 30s"));
+        assert!(!is_poisoned_acp_model_error(
+            "I updated the model selector UI in React."
+        ));
+        assert!(!is_poisoned_acp_model_error(""));
+    }
+
+    #[cfg(unix)]
+    fn write_mock_poisonable_acp_script(dir: &Path, fail_generations: usize) -> (PathBuf, PathBuf) {
+        let counter_file = dir.join("gen_count.txt");
+        let pids_file = dir.join("pids.txt");
+        let script = dir.join("mock_acp.py");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+counter_path = {counter_path:?}
+pids_path = {pids_path:?}
+fail_gens = {fail_gens}
+
+try:
+    with open(counter_path, "r") as f:
+        gen = int(f.read().strip() or "0") + 1
+except FileNotFoundError:
+    gen = 1
+with open(counter_path, "w") as f:
+    f.write(str(gen))
+with open(pids_path, "a") as f:
+    f.write(f"{{gen}}:{{os.getpid()}}\n")
+
+poisoned = gen <= fail_gens
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "sessionCapabilities": {{"load": {{}}}}
+                }}
+            }}
+        }})
+    elif method in ("session/new", "session/load"):
+        sid = params.get("sessionId") or "acp-sess-1"
+        if poisoned:
+            send({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "sessionId": sid,
+                    "configOptions": []
+                }}
+            }})
+        else:
+            send({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "sessionId": sid,
+                    "configOptions": [{{
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}]
+                    }}]
+                }}
+            }})
+    elif method in ("session/set_model", "session/set_config_option"):
+        if poisoned:
+            send({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {{"code": -32000, "message": "Unknown model ID: gemini-4-neon"}}
+            }})
+        else:
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId") or "acp-sess-1"
+        if poisoned:
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": sid,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535"}}
+                    }}
+                }}
+            }})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": sid,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": "Healthy reply after automatic mux self-heal!"}}
+                    }}
+                }}
+            }})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            counter_path = counter_file.display().to_string(),
+            pids_path = pids_file.display().to_string(),
+            fail_gens = fail_generations,
+        );
+        fs::write(&script, body).expect("write mock_acp.py");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&script, fs::Permissions::from_mode(0o755));
+        }
+        (script, pids_file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_auto_heals_poisoned_mux_upstream_once_and_replays_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-heal-ok-{}-{}",
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..6]
+        ));
+        let inbox = tmp.join("inbox");
+        let reply_dir = tmp.join("reply");
+        let run_dir = tmp.join("run");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&reply_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        maildir::ensure_maildir(&reply_dir).unwrap();
+
+        let (script, pids_file) = write_mock_poisonable_acp_script(&tmp, 1);
+        let pool = crate::mux::AcpMuxPool::new(run_dir, tmp.clone());
+        let mux_sock = pool
+            .ensure_mux_for_command(
+                "mock-heal-ok",
+                "python3",
+                vec![script.display().to_string()],
+                &tmp,
+                None,
+            )
+            .expect("start mux");
+
+        // Enqueue 1 user prompt before starting bridge (no explicit boot model so Scenario B triggers!).
+        maildir::ensure_maildir(&inbox).unwrap();
+        maildir::deliver(
+            &inbox,
+            &MaildirEnvelope {
+                headers: MaildirHeaders {
+                    message_id: Some("m-heal-1".into()),
+                    reply_to: Some(reply_dir.display().to_string()),
+                    from: Some("human".into()),
+                    ..Default::default()
+                },
+                body: "Check cluster health".into(),
+            },
+        )
+        .unwrap();
+
+        let trace_log = tmp.join("trace.jsonl");
+        let trace_file = File::create(&trace_log).unwrap();
+        use std::os::unix::io::IntoRawFd;
+        let trace_fd = trace_file.into_raw_fd();
+
+        let opts = BridgeOptions {
+            name: "agy".into(),
+            command: "python3".into(),
+            args: vec![script.display().to_string()],
+            inbox: inbox.clone(),
+            cwd: tmp.clone(),
+            notify: None,
+            log_path: None,
+            trace_fd: Some(trace_fd),
+            approve_ipc: None,
+            worker_id: "main".into(),
+            model: None,
+            effort: None,
+            mode: None,
+            agy_skip_permissions: false,
+            resume_session: None,
+            permission: PermissionPolicy::AllowAll,
+            advertise_fs: false,
+            advertise_terminal: false,
+            mcp_servers: Vec::new(),
+            enable_orchestrator_mcp: false,
+            disable_elicitation: true,
+            turn_timeout_sec: 30,
+            poll_interval_ms: 25,
+            max_cycles: Some(1),
+            show_stderr: false,
+            raw_trace: false,
+            install_hint: None,
+            mux_sock: Some(mux_sock),
+        };
+
+        run_bridge(&opts).expect("bridge self-heal run");
+        pool.shutdown();
+
+        let trace_raw = fs::read_to_string(&trace_log).unwrap();
+        let events: Vec<Value> = trace_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        // Zero provider_error and zero poisoned error text leaked to Timeline!
+        assert!(
+            !events.iter().any(|e| e["type"] == "provider_error"),
+            "self-healed turn must emit 0 provider_error events: {trace_raw}"
+        );
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "text_delta")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        let joined = deltas.join("");
+        assert!(
+            !joined.contains("failed to construct executor"),
+            "poisoned text must be intercepted before Timeline: {joined:?}"
+        );
+        assert!(
+            joined.contains("Healthy reply after automatic mux self-heal!"),
+            "expected healthy replayed reply, got {joined:?}"
+        );
+
+        // Verify two distinct upstream generations/PIDs ran (gen 1 recycled -> gen 2 healthy).
+        let pid_lines: Vec<String> = fs::read_to_string(&pids_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pid_lines.len(), 2, "expected 2 upstream generations: {pid_lines:?}");
+        assert_ne!(pid_lines[0], pid_lines[1]);
+
+        let replies = maildir::drain_new(&reply_dir).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].headers.exit_code, Some(0));
+        assert!(replies[0].body.contains("Healthy reply after automatic mux self-heal!"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_circuit_breaker_stops_after_single_heal_and_emits_provider_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-heal-cap-{}-{}",
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..6]
+        ));
+        let inbox = tmp.join("inbox");
+        let reply_dir = tmp.join("reply");
+        let run_dir = tmp.join("run");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&reply_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        maildir::ensure_maildir(&reply_dir).unwrap();
+
+        // Fail EVERY generation (99) so the single-attempt circuit breaker MUST trip.
+        let (script, pids_file) = write_mock_poisonable_acp_script(&tmp, 99);
+        let pool = crate::mux::AcpMuxPool::new(run_dir, tmp.clone());
+        let mux_sock = pool
+            .ensure_mux_for_command(
+                "mock-heal-cap",
+                "python3",
+                vec![script.display().to_string()],
+                &tmp,
+                None,
+            )
+            .expect("start mux");
+
+        maildir::ensure_maildir(&inbox).unwrap();
+        maildir::deliver(
+            &inbox,
+            &MaildirEnvelope {
+                headers: MaildirHeaders {
+                    message_id: Some("m-heal-fail".into()),
+                    reply_to: Some(reply_dir.display().to_string()),
+                    from: Some("human".into()),
+                    ..Default::default()
+                },
+                body: "Trigger persistent poison".into(),
+            },
+        )
+        .unwrap();
+
+        let trace_log = tmp.join("trace.jsonl");
+        let trace_file = File::create(&trace_log).unwrap();
+        use std::os::unix::io::IntoRawFd;
+        let trace_fd = trace_file.into_raw_fd();
+
+        let opts = BridgeOptions {
+            name: "agy".into(),
+            command: "python3".into(),
+            args: vec![script.display().to_string()],
+            inbox: inbox.clone(),
+            cwd: tmp.clone(),
+            notify: None,
+            log_path: None,
+            trace_fd: Some(trace_fd),
+            approve_ipc: None,
+            worker_id: "main".into(),
+            model: None,
+            effort: None,
+            mode: None,
+            agy_skip_permissions: false,
+            resume_session: None,
+            permission: PermissionPolicy::AllowAll,
+            advertise_fs: false,
+            advertise_terminal: false,
+            mcp_servers: Vec::new(),
+            enable_orchestrator_mcp: false,
+            disable_elicitation: true,
+            turn_timeout_sec: 30,
+            poll_interval_ms: 25,
+            max_cycles: Some(1),
+            show_stderr: false,
+            raw_trace: false,
+            install_hint: None,
+            mux_sock: Some(mux_sock),
+        };
+
+        run_bridge(&opts).expect("bridge circuit-breaker run");
+        pool.shutdown();
+
+        let trace_raw = fs::read_to_string(&trace_log).unwrap();
+        let events: Vec<Value> = trace_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        // Exactly 2 upstream generations (initial + 1 heal), NEVER an infinite loop!
+        let pid_lines: Vec<String> = fs::read_to_string(&pids_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pid_lines.len(), 2, "must cap at 1 self-heal retry: {pid_lines:?}");
+
+        // Must emit explicit `provider_error` (which becomes NoticeSeverity::Error visible in bot_pure)
+        // and zero leaked poisoned `text_delta`.
+        let err_ev = events
+            .iter()
+            .find(|e| e["type"] == "provider_error")
+            .expect("must emit provider_error after circuit breaker trips");
+        assert_eq!(err_ev["code"], "acp_poisoned_model_unrecoverable");
+        assert!(
+            err_ev["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("automatic reconnect recovery"),
+            "error should explain automatic recovery was attempted: {err_ev}"
+        );
+        assert!(
+            !events.iter().any(|e| e["type"] == "text_delta"),
+            "poisoned output must never leak as assistant text_delta: {trace_raw}"
+        );
+
+        let replies = maildir::drain_new(&reply_dir).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].headers.exit_code, Some(1));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

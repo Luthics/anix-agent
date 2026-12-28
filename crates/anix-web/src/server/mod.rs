@@ -549,6 +549,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}/memory", put(api_put_bot_memory))
         .route("/api/bots/{id}/session", post(api_ensure_bot_session))
         .route("/api/bots/{id}/rollover", post(api_rollover_bot_session))
+        .route("/api/bots/{id}/recover", post(api_recover_bot))
         .route("/api/bots/{id}/read", post(api_mark_bot_read))
         .route(
             "/api/bots/{id}/goals",

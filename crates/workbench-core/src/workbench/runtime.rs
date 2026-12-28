@@ -2760,7 +2760,9 @@ impl SessionRuntime {
                     self.acp_replay_pending = false;
                 }
                 let mut iso = WorkerIsolation::Shared;
+                let mut was_busy = false;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
+                    was_busy = st.handle.busy || st.active_cycle_running || st.awaiting_user_cycle;
                     st.handle.alive = false;
                     st.handle.busy = false;
                     st.active_cycle_running = false;
@@ -2804,12 +2806,26 @@ impl SessionRuntime {
                         out.effects.push(RuntimeEffect::PersistMeta);
                     }
                 }
-                let severity = if exit_code == 0 {
-                    NoticeSeverity::Muted
+                let unexpected_busy_crash =
+                    was_busy && exit_code != 0 && !matches!(exit_code, 130 | -2);
+                let (severity, text) = if exit_code == 0 {
+                    (
+                        NoticeSeverity::Muted,
+                        format!("● [{worker_id}] finished (exit={exit_code})"),
+                    )
+                } else if unexpected_busy_crash {
+                    (
+                        NoticeSeverity::Error,
+                        format!(
+                            "✗ [{worker_id}] worker exited unexpectedly while busy (exit={exit_code})"
+                        ),
+                    )
                 } else {
-                    NoticeSeverity::Warning
+                    (
+                        NoticeSeverity::Warning,
+                        format!("● [{worker_id}] finished (exit={exit_code})"),
+                    )
                 };
-                let text = format!("● [{worker_id}] finished (exit={exit_code})");
                 out.patches.push(self.timeline.push_notice(
                     severity,
                     Some(&worker_id),

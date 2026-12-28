@@ -318,7 +318,8 @@ impl TimelineView {
 
 /// Returns `true` when `item` belongs in the pure human ↔ Bot conversation view.
 /// Matches ALL direct human `UserMessage`s (whether `steering` is `true` or `false`),
-/// explicit `BotSay` replies, and `BotRollover` shift dividers.
+/// explicit `BotSay` replies, `BotRollover` shift dividers, and fatal `Error` notices
+/// (routine `Info`/`Muted`/`Warning` notices stay hidden to keep Bot chat noise-free).
 pub fn is_bot_pure_item(item: &TimelineItem) -> bool {
     match &item.kind {
         TimelineItemKind::UserMessage {
@@ -331,6 +332,10 @@ pub fn is_bot_pure_item(item: &TimelineItem) -> bool {
             is_human && (!text.trim().is_empty() || !media.is_empty())
         }
         TimelineItemKind::BotSay { .. } | TimelineItemKind::BotRollover { .. } => true,
+        TimelineItemKind::Notice {
+            severity: NoticeSeverity::Error,
+            ..
+        } => true,
         _ => false,
     }
 }
@@ -522,11 +527,48 @@ mod tests {
             },
         );
 
+        let err_notice = mk_item(
+            "n_err",
+            TimelineItemKind::Notice {
+                worker_id: Some("main".into()),
+                severity: NoticeSeverity::Error,
+                text: "✗ [main] provider error: failed to construct executor".into(),
+            },
+        );
+        let warn_notice = mk_item(
+            "n_warn",
+            TimelineItemKind::Notice {
+                worker_id: Some("main".into()),
+                severity: NoticeSeverity::Warning,
+                text: "⚠ [main] minor warning".into(),
+            },
+        );
+        let info_notice = mk_item(
+            "n_info",
+            TimelineItemKind::Notice {
+                worker_id: Some("main".into()),
+                severity: NoticeSeverity::Info,
+                text: "info".into(),
+            },
+        );
+        let muted_notice = mk_item(
+            "n_muted",
+            TimelineItemKind::Notice {
+                worker_id: Some("main".into()),
+                severity: NoticeSeverity::Muted,
+                text: "finished (exit=0)".into(),
+            },
+        );
+
         assert!(is_bot_pure_item(&human));
         assert!(is_bot_pure_item(&human_steer));
         assert!(is_bot_pure_item(&legacy_human));
         assert!(is_bot_pure_item(&bot_say));
         assert!(is_bot_pure_item(&rollover));
+        assert!(is_bot_pure_item(&err_notice));
+        assert!(!is_bot_pure_item(&warn_notice));
+        assert!(!is_bot_pure_item(&info_notice));
+        assert!(!is_bot_pure_item(&muted_notice));
         assert!(!is_bot_pure_item(&workflow_wake));
         assert!(!is_bot_pure_item(&peer_msg));
         assert!(!is_bot_pure_item(&tool));
