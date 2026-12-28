@@ -2048,3 +2048,302 @@ fn bot_pure_merges_legacy_messages_streams_bot_say_and_chains_rollover_history()
     engine.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn direct_steer_commits_to_timeline_immediately_and_handles_race_and_mixed_queue() {
+    use workbench_core::worker::{WorkerEvent, WorkerMessage};
+    use workbench_proto::{CreateSessionRequest, PromptDelivery, PromptOrigin, TimelineItemKind};
+
+    let tmp = std::env::temp_dir().join(format!("anix-engine-steer-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fake_anix = tmp.join("fake-anix.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &fake_anix,
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 30\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_anix).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_anix, perms).unwrap();
+    }
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Auto),
+    })
+    .expect("start engine");
+    let created = engine
+        .create_session(CreateSessionRequest {
+            title: Some("Steer Direct Test".into()),
+            cwd: Some(tmp.to_string_lossy().into_owned()),
+            policy: Some(ApprovalPolicy::Auto),
+            ..Default::default()
+        })
+        .expect("create session");
+    let sid = created.session_id;
+
+    // Submit initial idle turn so `main` worker spawns cleanly, then mark native steer supported
+    // and simulate an active running turn.
+    let first = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "initial busy turn".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("first turn");
+    assert!(!first.queued);
+
+    let inst_id = {
+        let mut g = engine.lock_inner();
+        let sess = g.host.session_mut(&sid).unwrap();
+        sess.capabilities.supports_native_steer = true;
+        let w = sess.workers.get_mut("main").unwrap();
+        w.handle.busy = true;
+        w.active_cycle_running = true;
+        w.awaiting_user_cycle = false;
+        w.handle.instance_id
+    };
+
+    // Case 1: Busy `PromptDelivery::Steer` commits immediately into Timeline, bypasses `queued_prompts`,
+    // records `msg_id` in `in_flight_steers`, and returns `queued == false`.
+    let steer1 = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "steer right now".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Steer,
+                message_id: Some("cm_steer_1".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("submit direct steer");
+    assert!(!steer1.queued, "direct Steer must return queued=false");
+
+    {
+        let g = engine.lock_inner();
+        let sess = g.host.session(&sid).unwrap();
+        let w = sess.workers.get("main").unwrap();
+        assert!(
+            w.queued_prompts.is_empty(),
+            "direct Steer must never enter queued_prompts"
+        );
+        assert_eq!(w.in_flight_steers, vec![steer1.message_id.clone()]);
+        assert!(w.has_pending_inbox_prompts());
+        let steered_msgs: Vec<_> = sess
+            .timeline
+            .items()
+            .iter()
+            .filter_map(|it| match &it.kind {
+                TimelineItemKind::UserMessage { text, steering, .. }
+                    if text == "steer right now" =>
+                {
+                    Some(*steering)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steered_msgs, vec![true]);
+    }
+    // Snapshot exposes 0 queued prompts to UI.
+    let snap_before_ack = engine
+        .get_session_snapshot_no_focus(&sid, Default::default())
+        .unwrap();
+    assert!(snap_before_ack.workers[0].queued_prompts.is_empty());
+
+    // Worker confirms `InboxSteered` -> clears `in_flight_steers`, zero duplicate UserMessage!
+    engine.handle_worker_message_inner(
+        &sid,
+        WorkerMessage {
+            instance_id: inst_id,
+            event: WorkerEvent::InboxSteered {
+                worker_id: "main".into(),
+                count: 1,
+                message_ids: vec![steer1.message_id.clone()],
+            },
+        },
+        None,
+    );
+    {
+        let g = engine.lock_inner();
+        let sess = g.host.session(&sid).unwrap();
+        let w = sess.workers.get("main").unwrap();
+        assert!(w.in_flight_steers.is_empty());
+        assert!(!w.awaiting_user_cycle);
+        let count = sess
+            .timeline
+            .items()
+            .iter()
+            .filter(|it| {
+                matches!(&it.kind, TimelineItemKind::UserMessage { text, .. } if text == "steer right now")
+            })
+            .count();
+        assert_eq!(count, 1, "InboxSteered must not duplicate steer UserMessage");
+    }
+
+    // Case 2: Fallback race — busy `Steer` submitted, previous cycle ends BEFORE `poll_steer`
+    // consumes it, and next `CycleStart` picks it up -> clears `in_flight_steers`, no duplicate!
+    let steer_race = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "steer right at cycle end".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Steer,
+                message_id: Some("cm_steer_race".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("submit race steer");
+    assert!(!steer_race.queued);
+    engine.handle_worker_message_inner(
+        &sid,
+        WorkerMessage {
+            instance_id: inst_id,
+            event: WorkerEvent::CycleEnd {
+                worker_id: "main".into(),
+                cycle_id: 1,
+                source: "inbox".into(),
+                reason: "done".into(),
+                exit_code: 0,
+                turns: 1,
+                cycle_usage: None,
+                session_usage: None,
+                session_cost_usd: None,
+                context: None,
+                leaf_id: None,
+            },
+        },
+        None,
+    );
+    // CycleEnd must NOT prematurely clear `in_flight_steers` — session still stays busy!
+    assert!(engine.session_live_state(&sid).1);
+    {
+        let g = engine.lock_inner();
+        let w = g.host.session(&sid).unwrap().workers.get("main").unwrap();
+        assert_eq!(w.in_flight_steers, vec![steer_race.message_id.clone()]);
+    }
+    engine.handle_worker_message_inner(
+        &sid,
+        WorkerMessage {
+            instance_id: inst_id,
+            event: WorkerEvent::CycleStart {
+                worker_id: "main".into(),
+                cycle_id: 2,
+                source: "inbox".into(),
+            },
+        },
+        None,
+    );
+    {
+        let g = engine.lock_inner();
+        let sess = g.host.session(&sid).unwrap();
+        let w = sess.workers.get("main").unwrap();
+        assert!(w.in_flight_steers.is_empty());
+        let count = sess
+            .timeline
+            .items()
+            .iter()
+            .filter(|it| {
+                matches!(&it.kind, TimelineItemKind::UserMessage { text, .. } if text == "steer right at cycle end")
+            })
+            .count();
+        assert_eq!(count, 1, "fallback CycleStart must not duplicate steer UserMessage");
+    }
+
+    // Case 3: Mixed Queue + Direct Steer — Queue stays in `queued_prompts`, Direct Steer goes
+    // straight to Timeline; `InboxSteered` for steer_id leaves Queue untouched in `queued_prompts`!
+    let queued_msg = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "queued follow-up message".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: Some("cm_queue_mix".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("submit queued");
+    assert!(queued_msg.queued);
+
+    let steer_mix = engine
+        .submit_prompt_tracked(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "urgent mid-turn steer".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Steer,
+                message_id: Some("cm_steer_mix".into()),
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("submit mixed steer");
+    assert!(!steer_mix.queued);
+
+    engine.handle_worker_message_inner(
+        &sid,
+        WorkerMessage {
+            instance_id: inst_id,
+            event: WorkerEvent::InboxSteered {
+                worker_id: "main".into(),
+                count: 1,
+                message_ids: vec![steer_mix.message_id.clone()],
+            },
+        },
+        None,
+    );
+    {
+        let g = engine.lock_inner();
+        let sess = g.host.session(&sid).unwrap();
+        let w = sess.workers.get("main").unwrap();
+        assert!(w.in_flight_steers.is_empty());
+        assert_eq!(w.queued_prompts.len(), 1);
+        assert_eq!(w.queued_prompts[0].id, queued_msg.message_id);
+        assert_eq!(w.queued_prompts[0].display, "queued follow-up message");
+        let urgent_count = sess
+            .timeline
+            .items()
+            .iter()
+            .filter(|it| {
+                matches!(&it.kind, TimelineItemKind::UserMessage { text, steering: true, .. } if text == "urgent mid-turn steer")
+            })
+            .count();
+        assert_eq!(urgent_count, 1);
+        let queued_in_timeline = sess.timeline.items().iter().any(|it| {
+            matches!(&it.kind, TimelineItemKind::UserMessage { text, .. } if text == "queued follow-up message")
+        });
+        assert!(!queued_in_timeline, "queued item must remain in queued_prompts until next cycle");
+    }
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

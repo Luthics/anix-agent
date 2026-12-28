@@ -256,7 +256,11 @@ impl WorkbenchEngine {
                 .unwrap_or("main");
             let st = sess.workers.get(wid);
             let is_busy = st.is_some_and(|w| {
-                w.active_cycle_running || w.awaiting_user_cycle || w.compacting || w.handle.busy
+                w.active_cycle_running
+                    || w.awaiting_user_cycle
+                    || w.compacting
+                    || w.handle.busy
+                    || w.has_pending_inbox_prompts()
             });
             let queued_message_ids: Vec<String> = st
                 .map(|w| w.queued_prompts.iter().map(|q| q.id.clone()).collect())

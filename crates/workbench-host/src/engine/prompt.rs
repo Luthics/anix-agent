@@ -600,6 +600,8 @@ impl WorkbenchEngine {
             } else {
                 let defer_into_queue =
                     st.active_cycle_running || st.awaiting_user_cycle || st.compacting;
+                let immediate_steer =
+                    defer_into_queue && effective_delivery == PromptDelivery::Steer;
                 st.awaiting_user_cycle = true;
                 if st.busy_since.is_none() {
                     st.busy_since = Some(Instant::now());
@@ -617,7 +619,7 @@ impl WorkbenchEngine {
                 let origin_source = inflight_source_label(&origin);
                 let origin_bot_id = inflight_bot_id(&origin, sess.meta.workflow_run_id.as_deref());
                 let inflight_display = display.clone();
-                if defer_into_queue {
+                if defer_into_queue && !immediate_steer {
                     st.queued_prompts
                         .push(workbench_core::workbench::QueuedPrompt {
                             id: msg_id.clone(),
@@ -628,6 +630,9 @@ impl WorkbenchEngine {
                             custom_notice,
                         });
                 } else {
+                    if immediate_steer {
+                        st.in_flight_steers.push(msg_id.clone());
+                    }
                     let mut send_patches = sess.timeline.finalize_streams(&wid);
                     if let Some(notice) = custom_notice {
                         send_patches.push(sess.timeline.push_notice(
@@ -640,7 +645,7 @@ impl WorkbenchEngine {
                         &wid,
                         display,
                         Some(origin),
-                        false,
+                        immediate_steer,
                         timeline_media,
                     ));
                     to_emit.push(ServerEvent::TimelinePatches {
@@ -667,7 +672,7 @@ impl WorkbenchEngine {
                 outcome = PromptSubmitOutcome {
                     message_id: msg_id,
                     worker_id: wid.clone(),
-                    queued: defer_into_queue,
+                    queued: defer_into_queue && !immediate_steer,
                     deduplicated: false,
                 };
             }

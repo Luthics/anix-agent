@@ -610,6 +610,10 @@ pub struct WorkerRuntime {
     pub total_tools: u64,
     pub last_exit_code: Option<i32>,
     pub queued_prompts: Vec<QueuedPrompt>,
+    /// Message IDs of `PromptDelivery::Steer` prompts already committed directly into `timeline`
+    /// on submit (bypassing `queued_prompts`) and awaiting worker confirmation via `InboxSteered`
+    /// or fallback `CycleStart`. Never serialized into `WorkersUpdated.queued_prompts`.
+    pub in_flight_steers: Vec<String>,
     /// Raw Maildir prompt envelopes `(message_id, raw_content)` held in memory while an ACP
     /// permission-pool switch (e.g. exiting `agy-yolo` Turbo) is waiting for the active turn to
     /// finish, so queued work never runs on the outgoing pool and is re-delivered after respawn.
@@ -673,10 +677,17 @@ impl WorkerRuntime {
             total_tools: 0,
             last_exit_code: None,
             queued_prompts: Vec::new(),
+            in_flight_steers: Vec::new(),
             held_maildir_envelopes: Vec::new(),
             detail_log: Vec::new(),
             turn_usage_log,
         }
+    }
+
+    /// Whether this worker still has unconsumed inbox prompts (`queued_prompts` or
+    /// already-rendered `in_flight_steers`) so idle/sleep/drain checks never treat it as idle.
+    pub fn has_pending_inbox_prompts(&self) -> bool {
+        !self.queued_prompts.is_empty() || !self.in_flight_steers.is_empty()
     }
 
     pub fn push_detail(&mut self, entry: DetailEntry) {
@@ -1792,12 +1803,17 @@ impl SessionRuntime {
                     }
                     st.active_cycle_running = true;
                 }
-                let committed_queued: Vec<QueuedPrompt> = if is_compact_cycle {
-                    Vec::new()
+                let (committed_queued, had_in_flight_steers) = if is_compact_cycle {
+                    (Vec::new(), false)
                 } else {
                     self.workers
                         .get_mut(&worker_id)
-                        .map(|st| std::mem::take(&mut st.queued_prompts))
+                        .map(|st| {
+                            let queued = std::mem::take(&mut st.queued_prompts);
+                            let had_steers = !st.in_flight_steers.is_empty();
+                            st.in_flight_steers.clear();
+                            (queued, had_steers)
+                        })
                         .unwrap_or_default()
                 };
                 if !committed_queued.is_empty() {
@@ -1821,6 +1837,8 @@ impl SessionRuntime {
                                 q.media,
                             ));
                     }
+                } else if had_in_flight_steers {
+                    woke_async = false;
                 }
                 out.effects.push(RuntimeEffect::ResetTextStream {
                     worker_id: worker_id.clone(),
@@ -1848,25 +1866,56 @@ impl SessionRuntime {
                     .workers
                     .get_mut(&worker_id)
                     .map(|st| {
-                        if !message_ids.is_empty() {
+                        let taken = if !message_ids.is_empty() {
                             let id_set: std::collections::BTreeSet<&str> =
                                 message_ids.iter().map(String::as_str).collect();
-                            let mut taken = Vec::new();
+                            // 1. Match direct `Steer` prompts already committed into `timeline`
+                            //    on submit — clear them without re-emitting duplicate UserMessage.
+                            let before_in_flight = st.in_flight_steers.len();
+                            st.in_flight_steers
+                                .retain(|id| !id_set.contains(id.as_str()));
+                            let consumed_in_flight =
+                                before_in_flight.saturating_sub(st.in_flight_steers.len());
+                            // 2. Match any manually promoted `queued_prompts` items (need to enter
+                            //    `timeline` now).
+                            let mut promoted = Vec::new();
                             let mut kept = Vec::with_capacity(st.queued_prompts.len());
                             for item in std::mem::take(&mut st.queued_prompts) {
                                 if id_set.contains(item.id.as_str()) {
-                                    taken.push(item);
+                                    promoted.push(item);
                                 } else {
                                     kept.push(item);
                                 }
                             }
                             st.queued_prompts = kept;
-                            if !taken.is_empty() {
-                                return taken;
+                            if consumed_in_flight > 0 || !promoted.is_empty() {
+                                promoted
+                            } else {
+                                let mut remaining = count as usize;
+                                let drop_in_flight = remaining.min(st.in_flight_steers.len());
+                                if drop_in_flight > 0 {
+                                    st.in_flight_steers.drain(0..drop_in_flight);
+                                    remaining -= drop_in_flight;
+                                }
+                                let drop_q = remaining.min(st.queued_prompts.len());
+                                st.queued_prompts.drain(0..drop_q).collect()
                             }
+                        } else {
+                            // Legacy worker without `message_ids`: consume FIFO from
+                            // `in_flight_steers` first, then any remainder from `queued_prompts`.
+                            let mut remaining = count as usize;
+                            let drop_in_flight = remaining.min(st.in_flight_steers.len());
+                            if drop_in_flight > 0 {
+                                st.in_flight_steers.drain(0..drop_in_flight);
+                                remaining -= drop_in_flight;
+                            }
+                            let drop_q = remaining.min(st.queued_prompts.len());
+                            st.queued_prompts.drain(0..drop_q).collect()
+                        };
+                        if st.active_cycle_running && !st.has_pending_inbox_prompts() {
+                            st.awaiting_user_cycle = false;
                         }
-                        let drop_n = (count as usize).min(st.queued_prompts.len());
-                        st.queued_prompts.drain(0..drop_n).collect()
+                        taken
                     })
                     .unwrap_or_default();
                 // Finalize any open reasoning/assistant stream before the steered user message and
@@ -2269,7 +2318,7 @@ impl SessionRuntime {
                     st.awaiting_compact = false;
                     if reason.eq_ignore_ascii_case("Anix-Control: compact")
                         && !st.awaiting_user_cycle
-                        && st.queued_prompts.is_empty()
+                        && !st.has_pending_inbox_prompts()
                     {
                         st.handle.busy = false;
                         st.busy_since = None;
@@ -2590,7 +2639,7 @@ impl SessionRuntime {
                     if compact_rejected {
                         st.awaiting_compact = false;
                         st.compacting = false;
-                        if !st.awaiting_user_cycle && st.queued_prompts.is_empty() {
+                        if !st.awaiting_user_cycle && !st.has_pending_inbox_prompts() {
                             st.handle.busy = false;
                             st.active_cycle_running = false;
                             st.busy_since = None;
@@ -2728,6 +2777,7 @@ impl SessionRuntime {
                     st.acp_child_pid = None;
                     st.tps.on_abort_or_idle();
                     st.queued_prompts.clear();
+                    st.in_flight_steers.clear();
                     iso = std::mem::take(&mut st.isolation);
                 }
                 out.patches
@@ -3068,6 +3118,111 @@ mod tests {
             &sess.timeline.items()[3].kind,
             TimelineItemKind::AssistantMessage { text, .. } if text == "steered reply"
         ));
+    }
+
+    #[test]
+    fn in_flight_steer_deduplicates_on_inbox_steered_and_preserves_queued_prompts() {
+        let mut sess = make_test_session(Some("orig-uuid-1234"));
+        sess.timeline.push_text_delta("main", "working on step 1");
+        // Direct Steer already landed in `timeline` + `in_flight_steers`, while an earlier Queue
+        // prompt sits in `queued_prompts`.
+        sess.timeline.push_user_message("main", "direct steer now", true);
+        let w = sess.workers.get_mut("main").unwrap();
+        w.active_cycle_running = true;
+        w.awaiting_user_cycle = true;
+        w.queued_prompts.push(QueuedPrompt {
+            id: "q_1".into(),
+            origin: workbench_proto::PromptOrigin::Human,
+            preview: "queued follow-up".into(),
+            display: "queued follow-up".into(),
+            media: Vec::new(),
+            custom_notice: None,
+        });
+        w.in_flight_steers.push("steer_1".into());
+        assert!(w.has_pending_inbox_prompts());
+        // `in_flight_steers` must NEVER leak into `WorkerSnapshot.queued_prompts`.
+        assert_eq!(
+            sess.workers_snapshot(Instant::now())[0].queued_prompts.len(),
+            1
+        );
+
+        // Worker confirms `InboxSteered` for `steer_1` only -> no duplicate UserMessage, `q_1` stays!
+        let out = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::InboxSteered {
+                    worker_id: "main".into(),
+                    count: 1,
+                    message_ids: vec!["steer_1".into()],
+                },
+            },
+            Instant::now(),
+        );
+        assert!(out.accepted);
+        let w = sess.workers.get("main").unwrap();
+        assert!(w.in_flight_steers.is_empty());
+        assert_eq!(w.queued_prompts.len(), 1);
+        assert_eq!(w.queued_prompts[0].id, "q_1");
+        assert!(w.awaiting_user_cycle, "queued prompt still awaiting next cycle");
+
+        let user_msgs: Vec<_> = sess
+            .timeline
+            .items()
+            .iter()
+            .filter_map(|it| match &it.kind {
+                TimelineItemKind::UserMessage { text, steering, .. } => {
+                    Some((text.as_str(), *steering))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_msgs, vec![("direct steer now", true)]);
+    }
+
+    #[test]
+    fn in_flight_steer_fallback_cycle_start_clears_without_duplicate_or_async_wake_notice() {
+        let mut sess = make_test_session(Some("orig-uuid-1234"));
+        sess.timeline.push_user_message("main", "late steer", true);
+        {
+            let w = sess.workers.get_mut("main").unwrap();
+            w.active_cycle_running = false;
+            w.awaiting_user_cycle = false;
+            w.in_flight_steers.push("steer_late".into());
+            assert!(w.has_pending_inbox_prompts());
+        }
+
+        // Previous turn ended before `poll_steer` grabbed `steer_late`, so worker picks it up
+        // as the next turn's `CycleStart { source: "inbox" }`.
+        let out = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleStart {
+                    worker_id: "main".into(),
+                    cycle_id: 2,
+                    source: "inbox".into(),
+                },
+            },
+            Instant::now(),
+        );
+        assert!(out.accepted);
+        let w = sess.workers.get("main").unwrap();
+        assert!(w.in_flight_steers.is_empty());
+        assert!(!w.has_pending_inbox_prompts());
+
+        let user_count = sess
+            .timeline
+            .items()
+            .iter()
+            .filter(|it| matches!(it.kind, TimelineItemKind::UserMessage { .. }))
+            .count();
+        assert_eq!(user_count, 1, "must not duplicate already-rendered steer UserMessage");
+        let has_async_notice = sess.timeline.items().iter().any(|it| {
+            matches!(&it.kind, TimelineItemKind::Notice { text, .. } if text.contains("woke from Maildir inbox"))
+        });
+        assert!(
+            !has_async_notice,
+            "fallback CycleStart for in_flight_steers must not emit spurious async-wake notice"
+        );
     }
 
     #[test]

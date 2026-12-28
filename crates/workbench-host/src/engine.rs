@@ -1083,6 +1083,7 @@ impl WorkbenchEngine {
                         || st.active_cycle_running
                         || st.awaiting_user_cycle
                         || st.compacting
+                        || st.has_pending_inbox_prompts()
                 });
                 if let Some(st) = busy_worker {
                     let busy_secs = st
@@ -1759,7 +1760,7 @@ impl WorkbenchEngine {
                             && !w.active_cycle_running
                             && !w.awaiting_user_cycle
                             && !w.compacting
-                            && w.queued_prompts.is_empty()
+                            && !w.has_pending_inbox_prompts()
                     });
                     if worker_idle && sess.active_inflight.is_some() {
                         // Only clear when no other worker on this session is still busy.
@@ -1768,7 +1769,8 @@ impl WorkbenchEngine {
                                 && (w.handle.busy
                                     || w.active_cycle_running
                                     || w.awaiting_user_cycle
-                                    || w.compacting)
+                                    || w.compacting
+                                    || w.has_pending_inbox_prompts())
                         });
                         if !any_other_busy {
                             sess.active_inflight = None;
@@ -2026,7 +2028,7 @@ impl WorkbenchEngine {
                         && !st.handle.busy
                         && st.active_tools.is_empty()
                         && st.background_tasks.is_empty()
-                        && st.queued_prompts.is_empty()
+                        && !st.has_pending_inbox_prompts()
                         && now.duration_since(st.last_activity_at) >= max_idle
                     {
                         if let Some(mut idle_worker) = sess.workers.remove("main") {
@@ -2040,7 +2042,9 @@ impl WorkbenchEngine {
                     if sess.any_worker_busy()
                         || sess.workers.values().any(|w| {
                             w.handle.alive
-                                && (!w.active_tools.is_empty() || !w.background_tasks.is_empty())
+                                && (!w.active_tools.is_empty()
+                                    || !w.background_tasks.is_empty()
+                                    || w.has_pending_inbox_prompts())
                         })
                     {
                         any_busy_worker = true;
@@ -3921,7 +3925,7 @@ impl WorkbenchEngine {
                 w.handle.alive
                     && (!w.active_tools.is_empty()
                         || !w.background_tasks.is_empty()
-                        || !w.queued_prompts.is_empty())
+                        || w.has_pending_inbox_prompts())
             });
         (alive, busy)
     }
@@ -3946,7 +3950,7 @@ impl WorkbenchEngine {
                     && !st.handle.busy
                     && st.active_tools.is_empty()
                     && st.background_tasks.is_empty()
-                    && st.queued_prompts.is_empty()
+                    && !st.has_pending_inbox_prompts()
                     && now.saturating_duration_since(st.last_activity_at) >= max_idle
             });
             if !can_sleep {
@@ -4771,6 +4775,7 @@ impl WorkbenchEngine {
                         && (st.handle.busy
                             || st.awaiting_user_cycle
                             || st.active_cycle_running
+                            || st.has_pending_inbox_prompts()
                             || had_pending
                             || had_inflight)
                     {
@@ -4791,6 +4796,7 @@ impl WorkbenchEngine {
                             .saturating_add(held_count);
                         st.held_maildir_envelopes.clear();
                         st.queued_prompts.clear();
+                        st.in_flight_steers.clear();
                         st.awaiting_user_cycle = false;
                         st.awaiting_compact = false;
                         let msg = if returned_count > 0 {
@@ -5057,7 +5063,8 @@ impl WorkbenchEngine {
                                     if !is_busy && !awaiting_cycle {
                                         respawn_now = true;
                                     } else if awaiting_cycle
-                                        && stashed_count > w.queued_prompts.len()
+                                        && stashed_count
+                                            > w.queued_prompts.len() + w.in_flight_steers.len()
                                     {
                                         // We intercepted even the unstarted initial prompt before
                                         // the outgoing worker read it; respawn immediately.
@@ -6253,12 +6260,16 @@ fn respawn_worker_locked(
         None
     };
     let prev_turns = if keep_plan { old.total_turns } else { 0 };
-    let (mut held_envelopes, held_queued) = if keep_plan {
+    let (mut held_envelopes, held_queued, held_in_flight_steers) = if keep_plan {
         let mut envs = std::mem::take(&mut old.held_maildir_envelopes);
         envs.extend(old.handle.stash_queued_inbox_prompts());
-        (envs, std::mem::take(&mut old.queued_prompts))
+        (
+            envs,
+            std::mem::take(&mut old.queued_prompts),
+            std::mem::take(&mut old.in_flight_steers),
+        )
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     old.handle
         .stop(workbench_core::platform::StopSignal::Terminate);
@@ -6391,6 +6402,7 @@ fn respawn_worker_locked(
     }
     if !held_envelopes.is_empty() {
         runtime.queued_prompts = held_queued;
+        runtime.in_flight_steers = held_in_flight_steers;
         runtime.awaiting_user_cycle = true;
         if runtime.busy_since.is_none() {
             runtime.busy_since = Some(Instant::now());
