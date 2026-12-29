@@ -5,7 +5,8 @@
 //! supervisor wakes immediately and WebUI SSE receives Outbox notifications in real time).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anix_hive::notifications::normalize_outbox_level;
@@ -145,10 +146,16 @@ pub enum BotAction {
         /// Output raw JSON response.
         #[arg(long)]
         json: bool,
+        /// Read message text from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Read message text from a UTF-8 file.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
         /// Target bot ID (`<id>`, `bot:<id>`, `<node>/bot:<id>`, or `bot:<node>/<id>`).
         bot_id: String,
-        /// Message text to deliver.
-        #[arg(required = true, num_args = 1..)]
+        /// Message text to deliver (pass `-` to read stdin, or omit when piping / using `--file`).
+        #[arg(num_args = 0..)]
         message: Vec<String>,
     },
     /// Schedule a one-shot future wakeup timer in `inbox/scheduled/` (`--in 15m` or `--at <unix>`).
@@ -160,8 +167,14 @@ pub enum BotAction {
         /// Explicit UTC unix timestamp in seconds.
         #[arg(long = "at", value_name = "UNIX")]
         at: Option<i64>,
-        /// Wakeup prompt delivered when the timer fires.
-        prompt: String,
+        /// Read prompt text from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Read prompt text from a UTF-8 file.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Wakeup prompt delivered when the timer fires (or `-` / piped stdin / `--file`).
+        prompt: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -187,7 +200,14 @@ pub enum BotAction {
         title: String,
         #[arg(long)]
         severity: Option<String>,
-        message: String,
+        /// Read notification message from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Read notification message from a UTF-8 file.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Notification message (pass `-` to read stdin, or omit when piping / using `--file`).
+        message: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -203,7 +223,14 @@ pub enum BotAction {
         /// Record in the bot chat stream without pushing a host notification.
         #[arg(long)]
         silent: bool,
-        message: String,
+        /// Read message text from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Read message text from a UTF-8 file.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Message text (pass `-` to read stdin, or omit when piping / using `--file`).
+        message: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -435,6 +462,109 @@ fn try_local_ipc_post(path: &str, body: &serde_json::Value) -> Option<serde_json
         serde_json::from_str(&resp_str).ok()
     } else {
         None
+    }
+}
+
+/// Default upper bound (512 KiB) for CLI piped/file message inputs (`bot say/send/notify/schedule`).
+pub const MAX_CLI_MESSAGE_BYTES: usize = 512 * 1024;
+
+fn read_bounded_utf8<R: Read>(reader: R, max_bytes: usize, label: &str) -> Result<String, String> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed reading {label}: {err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| format!("{label} must be valid UTF-8"))
+}
+
+fn resolve_cli_message_input_from_reader<R: Read>(
+    inline: Option<String>,
+    use_stdin: bool,
+    file: Option<&Path>,
+    max_bytes: usize,
+    stdin_is_tty: bool,
+    stdin_reader: R,
+) -> Result<String, String> {
+    let inline_is_dash = inline.as_deref() == Some("-");
+    let has_non_dash_inline = inline.is_some() && !inline_is_dash;
+
+    if file.is_some() && (use_stdin || inline.is_some()) {
+        return Err(
+            "`--file` cannot be combined with `--stdin` or inline message arguments".to_owned(),
+        );
+    }
+    if use_stdin && has_non_dash_inline {
+        return Err(
+            "`--stdin` cannot be combined with inline message arguments (pass `--stdin` or `-` alone)"
+                .to_owned(),
+        );
+    }
+
+    let raw = if let Some(path) = file {
+        let meta = std::fs::metadata(path)
+            .map_err(|err| format!("failed reading file `{}`: {err}", path.display()))?;
+        if meta.len() > max_bytes as u64 {
+            return Err(format!(
+                "file `{}` exceeds maximum allowed size of {max_bytes} bytes ({} bytes)",
+                path.display(),
+                meta.len()
+            ));
+        }
+        let f = std::fs::File::open(path)
+            .map_err(|err| format!("failed opening file `{}`: {err}", path.display()))?;
+        read_bounded_utf8(f, max_bytes, &format!("file `{}`", path.display()))?
+    } else if use_stdin || inline_is_dash {
+        read_bounded_utf8(stdin_reader, max_bytes, "stdin")?
+    } else if let Some(text) = inline {
+        if text.len() > max_bytes {
+            return Err(format!(
+                "inline message exceeds maximum allowed size of {max_bytes} bytes"
+            ));
+        }
+        text
+    } else if !stdin_is_tty {
+        read_bounded_utf8(stdin_reader, max_bytes, "stdin")?
+    } else {
+        return Err(
+            "missing message input: pass an inline argument, `--file <path>`, `--stdin` / `-`, or pipe content via stdin"
+                .to_owned(),
+        );
+    };
+
+    // Strip only trailing line endings so leading Markdown indentation (nested lists / code blocks)
+    // is preserved verbatim.
+    let cleaned = raw.trim_end_matches(['\r', '\n']);
+    if cleaned.trim().is_empty() {
+        return Err("message must not be empty".to_owned());
+    }
+    Ok(cleaned.to_owned())
+}
+
+/// Resolve CLI message text from inline argument, `-`, `--stdin`, piped/heredoc stdin, or `--file`.
+pub fn resolve_cli_message_input(
+    inline: Option<String>,
+    use_stdin: bool,
+    file: Option<&Path>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    resolve_cli_message_input_from_reader(inline, use_stdin, file, max_bytes, is_tty, stdin.lock())
+}
+
+fn join_send_inline_args(parts: Vec<String>) -> Option<String> {
+    if parts.is_empty() {
+        None
+    } else if parts.len() == 1 && parts[0] == "-" {
+        Some("-".to_owned())
+    } else {
+        Some(parts.join(" "))
     }
 }
 
@@ -772,15 +902,24 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             queue,
             wait,
             json,
+            stdin,
+            file,
             bot_id,
             message,
         } => {
-            let text = message.join(" ");
-            let text_trimmed = text.trim();
-            if text_trimmed.is_empty() {
-                eprintln!("anix-agent bot send: message must not be empty");
-                return ExitCode::from(2);
-            }
+            let text_resolved = match resolve_cli_message_input(
+                join_send_inline_args(message),
+                stdin,
+                file.as_deref(),
+                MAX_CLI_MESSAGE_BYTES,
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("anix-agent bot send: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let text_trimmed = text_resolved.as_str();
             let clean_in_reply_to = in_reply_to
                 .as_deref()
                 .map(str::trim)
@@ -929,11 +1068,25 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             id,
             after,
             at,
+            stdin,
+            file,
             prompt,
             json,
         } => {
             let clean_id = match validate_bot_id(&id) {
                 Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot schedule: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let resolved_prompt = match resolve_cli_message_input(
+                prompt,
+                stdin,
+                file.as_deref(),
+                MAX_CLI_MESSAGE_BYTES,
+            ) {
+                Ok(p) => p,
                 Err(err) => {
                     eprintln!("anix-agent bot schedule: {err}");
                     return ExitCode::FAILURE;
@@ -954,7 +1107,12 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match store.schedule_timer(&clean_id, fire_at, prompt, "bot:schedule".to_owned()) {
+            match store.schedule_timer(
+                &clean_id,
+                fire_at,
+                resolved_prompt,
+                "bot:schedule".to_owned(),
+            ) {
                 Ok(env) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&env).unwrap_or_default());
@@ -1022,6 +1180,8 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             level,
             title,
             severity,
+            stdin,
+            file,
             message,
             json,
         } => {
@@ -1032,10 +1192,22 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let resolved_message = match resolve_cli_message_input(
+                message,
+                stdin,
+                file.as_deref(),
+                MAX_CLI_MESSAGE_BYTES,
+            ) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("anix-agent bot notify: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let norm_level = normalize_outbox_level(&level);
             let body = serde_json::json!({
                 "title": title,
-                "body": message,
+                "body": resolved_message,
                 "level": norm_level,
                 "severity": severity,
             });
@@ -1060,6 +1232,8 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             title,
             goal,
             silent,
+            stdin,
+            file,
             message,
             json,
         } => {
@@ -1070,9 +1244,21 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let resolved_message = match resolve_cli_message_input(
+                message,
+                stdin,
+                file.as_deref(),
+                MAX_CLI_MESSAGE_BYTES,
+            ) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("anix-agent bot say: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let norm_level = normalize_outbox_level(&level);
             let body = serde_json::json!({
-                "text": message,
+                "text": resolved_message,
                 "title": title,
                 "level": norm_level,
                 "goal_id": goal,
@@ -1090,7 +1276,8 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            let mut msg = BotMessage::new(clean_id.clone(), BotMessageKind::Proactive, message);
+            let mut msg =
+                BotMessage::new(clean_id.clone(), BotMessageKind::Proactive, resolved_message);
             msg.title = title;
             msg.level = Some(norm_level.to_owned());
             msg.goal_id = goal;
@@ -2063,5 +2250,281 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_cli_message_input_covers_inline_pipe_stdin_file_guards_and_markdown_indent() {
+        // 1. Positional inline text (preserves leading Markdown indentation, strips trailing CRLF)
+        let inline = resolve_cli_message_input_from_reader(
+            Some("  - nested item\n    code line\r\n\n".to_owned()),
+            false,
+            None,
+            1024,
+            true,
+            std::io::empty(),
+        )
+        .expect("inline markdown");
+        assert_eq!(inline, "  - nested item\n    code line");
+
+        // 2. Explicit `-` positional sentinel reads from stdin even when TTY is true
+        let dash = resolve_cli_message_input_from_reader(
+            Some("-".to_owned()),
+            false,
+            None,
+            1024,
+            true,
+            "    indented block\nline 2\r\n".as_bytes(),
+        )
+        .expect("dash stdin");
+        assert_eq!(dash, "    indented block\nline 2");
+
+        // 3. Explicit `--stdin` reads from stdin (and `--stdin` + `-` is allowed cleanly)
+        let flag_stdin = resolve_cli_message_input_from_reader(
+            None,
+            true,
+            None,
+            1024,
+            true,
+            "hello via --stdin\n".as_bytes(),
+        )
+        .expect("--stdin");
+        assert_eq!(flag_stdin, "hello via --stdin");
+
+        let flag_and_dash = resolve_cli_message_input_from_reader(
+            Some("-".to_owned()),
+            true,
+            None,
+            1024,
+            true,
+            "both --stdin and -\n".as_bytes(),
+        )
+        .expect("--stdin + -");
+        assert_eq!(flag_and_dash, "both --stdin and -");
+
+        // 4. Non-TTY piped stdin automatically reads when inline argument is omitted
+        let piped = resolve_cli_message_input_from_reader(
+            None,
+            false,
+            None,
+            1024,
+            false,
+            "  Summary:\n  - A\n  - B\n".as_bytes(),
+        )
+        .expect("piped stdin");
+        assert_eq!(piped, "  Summary:\n  - A\n  - B");
+
+        // 5. Interactive TTY with no input fails with helpful usage guidance
+        let tty_missing = resolve_cli_message_input_from_reader(
+            None,
+            false,
+            None,
+            1024,
+            true,
+            std::io::empty(),
+        )
+        .expect_err("tty missing input");
+        assert!(tty_missing.contains("--file") && tty_missing.contains("--stdin"));
+
+        // 6. `--file` reads UTF-8 file, preserves leading indentation, enforces max_bytes
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "anix-cli-pipe-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let ok_file = tmp_dir.join("card.md");
+        std::fs::write(&ok_file, "  # Header\n\n    indented()\r\n").unwrap();
+        let from_file = resolve_cli_message_input_from_reader(
+            None,
+            false,
+            Some(&ok_file),
+            1024,
+            true,
+            std::io::empty(),
+        )
+        .expect("--file read");
+        assert_eq!(from_file, "  # Header\n\n    indented()");
+
+        let huge_file = tmp_dir.join("huge.txt");
+        std::fs::write(&huge_file, "x".repeat(200)).unwrap();
+        let too_big_file = resolve_cli_message_input_from_reader(
+            None,
+            false,
+            Some(&huge_file),
+            128,
+            true,
+            std::io::empty(),
+        )
+        .expect_err("oversized file");
+        assert!(too_big_file.contains("exceeds maximum"));
+
+        let too_big_pipe = resolve_cli_message_input_from_reader(
+            None,
+            false,
+            None,
+            64,
+            false,
+            "a".repeat(65).as_bytes(),
+        )
+        .expect_err("oversized pipe");
+        assert!(too_big_pipe.contains("exceeds maximum"));
+
+        // 7. Mutual exclusion guards
+        assert!(
+            resolve_cli_message_input_from_reader(
+                Some("inline".to_owned()),
+                false,
+                Some(&ok_file),
+                1024,
+                true,
+                std::io::empty(),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_cli_message_input_from_reader(
+                None,
+                true,
+                Some(&ok_file),
+                1024,
+                true,
+                std::io::empty(),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_cli_message_input_from_reader(
+                Some("-".to_owned()),
+                false,
+                Some(&ok_file),
+                1024,
+                true,
+                std::io::empty(),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_cli_message_input_from_reader(
+                Some("inline".to_owned()),
+                true,
+                None,
+                1024,
+                true,
+                std::io::empty(),
+            )
+            .is_err()
+        );
+
+        // 8. Empty / whitespace-only input is rejected
+        assert!(
+            resolve_cli_message_input_from_reader(
+                None,
+                false,
+                None,
+                1024,
+                false,
+                "   \r\n\t\n".as_bytes(),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_cli_message_input_from_reader(
+                Some("   \n".to_owned()),
+                false,
+                None,
+                1024,
+                true,
+                std::io::empty(),
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn bot_cli_pipe_flags_parse_across_say_send_notify_and_schedule() {
+        // `bot say`: pipe (no positional), `-`, `--stdin`, `-f`
+        let say_pipe = TestBotCli::try_parse_from(["bot", "say", "biz"]).expect("say pipe");
+        assert!(matches!(
+            say_pipe.bot.action,
+            BotAction::Say {
+                ref id,
+                stdin: false,
+                file: None,
+                message: None,
+                ..
+            } if id == "biz"
+        ));
+        let say_dash = TestBotCli::try_parse_from(["bot", "say", "biz", "-"]).expect("say dash");
+        assert!(matches!(
+            say_dash.bot.action,
+            BotAction::Say { ref message, .. } if message.as_deref() == Some("-")
+        ));
+        let say_file = TestBotCli::try_parse_from(["bot", "say", "biz", "-f", "/tmp/report.md"])
+            .expect("say -f");
+        assert!(matches!(
+            say_file.bot.action,
+            BotAction::Say { ref file, .. } if file.as_deref() == Some(Path::new("/tmp/report.md"))
+        ));
+
+        // `bot send`: pipe (0 positional), `-`, `--file`, `--stdin`
+        let send_pipe = TestBotCli::try_parse_from(["bot", "send", "biz"]).expect("send pipe");
+        assert!(matches!(
+            send_pipe.bot.action,
+            BotAction::Send { ref bot_id, ref message, .. } if bot_id == "biz" && message.is_empty()
+        ));
+        let send_dash =
+            TestBotCli::try_parse_from(["bot", "send", "biz", "-"]).expect("send dash");
+        assert!(matches!(
+            send_dash.bot.action,
+            BotAction::Send { ref message, .. } if join_send_inline_args(message.clone()).as_deref() == Some("-")
+        ));
+        let send_file = TestBotCli::try_parse_from([
+            "bot",
+            "send",
+            "biz",
+            "--file",
+            "/tmp/msg.md",
+            "--wait",
+        ])
+        .expect("send --file");
+        assert!(matches!(
+            send_file.bot.action,
+            BotAction::Send { ref file, wait: Some(120), ref bot_id, .. }
+                if file.as_deref() == Some(Path::new("/tmp/msg.md")) && bot_id == "biz"
+        ));
+
+        // `bot notify`: pipe & `--stdin`
+        let notify_stdin =
+            TestBotCli::try_parse_from(["bot", "notify", "biz", "--stdin", "--title", "Alert"])
+                .expect("notify --stdin");
+        assert!(matches!(
+            notify_stdin.bot.action,
+            BotAction::Notify { stdin: true, message: None, .. }
+        ));
+
+        // `bot schedule`: pipe & `--file`
+        let sched_pipe =
+            TestBotCli::try_parse_from(["bot", "schedule", "biz", "--in", "15m"])
+                .expect("schedule pipe");
+        assert!(matches!(
+            sched_pipe.bot.action,
+            BotAction::Schedule { prompt: None, file: None, stdin: false, .. }
+        ));
+        let sched_file = TestBotCli::try_parse_from([
+            "bot",
+            "schedule",
+            "biz",
+            "--at",
+            "1800000000",
+            "-f",
+            "/tmp/p.md",
+        ])
+        .expect("schedule -f");
+        assert!(matches!(
+            sched_file.bot.action,
+            BotAction::Schedule { ref file, at: Some(1800000000), .. }
+                if file.as_deref() == Some(Path::new("/tmp/p.md"))
+        ));
     }
 }
