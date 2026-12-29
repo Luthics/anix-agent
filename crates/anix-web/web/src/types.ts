@@ -1815,6 +1815,29 @@ export interface BotSpecDto {
   wake_count: number;
 }
 
+export type BotTimerActionDto =
+  | { kind: 'wake' }
+  | {
+      kind: 'say';
+      text: string;
+      title?: string | null;
+      level?: string | null;
+      goal_id?: string | null;
+      silent?: boolean;
+      if_goal_open?: string | null;
+      also_wake_prompt?: string | null;
+    }
+  | {
+      kind: 'say_file';
+      path: string;
+      title?: string | null;
+      level?: string | null;
+      goal_id?: string | null;
+      silent?: boolean;
+      if_goal_open?: string | null;
+      also_wake_prompt?: string | null;
+    };
+
 export interface BotEnvelopeDto {
   id: string;
   bot_id: string;
@@ -1824,15 +1847,27 @@ export interface BotEnvelopeDto {
   created_at_unix: number;
   fire_at_unix?: number | null;
   prompt: string;
+  action?: BotTimerActionDto;
   payload?: unknown;
   dedup_key?: string | null;
 }
 
 export interface UnifiedTriggerDto {
   name: string;
-  target_kind: 'bot' | 'workflow';
+  target_kind: 'bot' | 'bot_say' | 'workflow';
   target:
     | { kind: 'bot'; bot_id: string; prompt: string }
+    | {
+        kind: 'bot_say';
+        bot_id: string;
+        text: string;
+        file?: string | null;
+        title?: string | null;
+        level?: string | null;
+        goal_id?: string | null;
+        silent?: boolean;
+        if_goal_open?: string | null;
+      }
     | { kind: 'workflow'; path: string; cwd?: string | null };
   path?: string | null;
   cwd?: string | null;
@@ -2026,6 +2061,7 @@ export interface BotScheduledTimerItemDto {
   created_at_unix: number;
   source: string;
   prompt: string;
+  action?: BotTimerActionDto;
 }
 
 export interface TriggersListResponseDto {
@@ -2035,9 +2071,16 @@ export interface TriggersListResponseDto {
 }
 
 export interface UpsertTriggerRequestDto {
-  target_kind: 'bot' | 'workflow';
+  target_kind: 'bot' | 'bot_say' | 'workflow';
   bot_id?: string;
   prompt?: string;
+  text?: string;
+  file?: string | null;
+  title?: string | null;
+  level?: string | null;
+  goal_id?: string | null;
+  silent?: boolean;
+  if_goal_open?: string | null;
   path?: string;
   cwd?: string;
   enabled?: boolean;

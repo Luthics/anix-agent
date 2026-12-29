@@ -111,7 +111,7 @@ export function SchedulesView({
   const [modalOpen, setModalOpen] = useState(false);
   const [isEdit, setIsEdit] = useState(false);
   const [name, setName] = useState('');
-  const [targetKind, setTargetKind] = useState<'bot' | 'workflow'>('bot');
+  const [targetKind, setTargetKind] = useState<'bot' | 'bot_say' | 'workflow'>('bot');
   const [botId, setBotId] = useState('');
   const [wfPath, setWfPath] = useState('');
   const [prompt, setPrompt] = useState('');
@@ -179,6 +179,10 @@ export function SchedulesView({
       setBotId(tr.target.bot_id);
       setPrompt(tr.target.prompt ?? '');
       setWfPath('');
+    } else if (tr.target.kind === 'bot_say') {
+      setBotId(tr.target.bot_id);
+      setPrompt(tr.target.text ?? '');
+      setWfPath('');
     } else {
       setWfPath(tr.target.path ?? tr.path ?? '');
       setBotId('');
@@ -204,7 +208,7 @@ export function SchedulesView({
       onToast(t('schedules.err_name_required'), 'error');
       return;
     }
-    if (targetKind === 'bot' && !botId.trim()) {
+    if ((targetKind === 'bot' || targetKind === 'bot_say') && !botId.trim()) {
       onToast(t('schedules.err_bot_required'), 'error');
       return;
     }
@@ -220,8 +224,9 @@ export function SchedulesView({
         cleanName,
         {
           target_kind: targetKind,
-          bot_id: targetKind === 'bot' ? botId.trim() : undefined,
+          bot_id: targetKind === 'bot' || targetKind === 'bot_say' ? botId.trim() : undefined,
           prompt: targetKind === 'bot' ? prompt.trim() : undefined,
+          text: targetKind === 'bot_say' ? prompt.trim() : undefined,
           path: targetKind === 'workflow' ? wfPath.trim() : undefined,
           enabled,
           schedule: cron.trim() || null,
@@ -467,7 +472,14 @@ export function SchedulesView({
                     </div>
                   ) : (
                     filteredTriggers.map((tr) => {
-                      const isBot = tr.target.kind === 'bot';
+                      const isBotLike = tr.target.kind === 'bot' || tr.target.kind === 'bot_say';
+                      const isBotSay = tr.target.kind === 'bot_say';
+                      const botSayPreview =
+                        tr.target.kind === 'bot_say'
+                          ? tr.target.file
+                            ? `file: ${tr.target.file}`
+                            : tr.target.text
+                          : '';
                       return (
                         <div
                           key={tr.name}
@@ -498,15 +510,41 @@ export function SchedulesView({
                                   gap: 4,
                                 }}
                                 onClick={() => {
-                                  if (tr.target.kind === 'bot') onOpenBot(tr.target.bot_id);
-                                  else onOpenWorkflows();
+                                  if (tr.target.kind === 'bot' || tr.target.kind === 'bot_say') {
+                                    onOpenBot(tr.target.bot_id);
+                                  } else {
+                                    onOpenWorkflows();
+                                  }
                                 }}
                               >
-                                {isBot ? <Bot size={11} /> : <Workflow size={11} />}
-                                {tr.target.kind === 'bot'
+                                {isBotLike ? <Bot size={11} /> : <Workflow size={11} />}
+                                {tr.target.kind === 'bot' || tr.target.kind === 'bot_say'
                                   ? `bot:${tr.target.bot_id}`
                                   : `wf:${(tr.target.path || '').split('/').pop() || tr.name}`}
                               </button>
+                              {isBotLike && (
+                                <span
+                                  data-testid={`trigger-mode-badge-${tr.name}`}
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    fontWeight: 600,
+                                    background: isBotSay
+                                      ? 'color-mix(in srgb, var(--anix-alias-state-business-primary) 14%, transparent)'
+                                      : 'var(--anix-alias-bg-tertiary)',
+                                    color: isBotSay
+                                      ? 'var(--anix-alias-state-business-primary)'
+                                      : 'var(--anix-alias-label-secondary)',
+                                  }}
+                                >
+                                  {isBotSay
+                                    ? tr.target.kind === 'bot_say' && tr.target.file
+                                      ? t('schedules.badge_direct_say_file')
+                                      : t('schedules.badge_direct_say')
+                                    : t('schedules.badge_wake')}
+                                </span>
+                              )}
                               {tr.next_fire_unix && tr.enabled && (
                                 <span
                                   style={{
@@ -562,6 +600,11 @@ export function SchedulesView({
                             {tr.target.kind === 'bot' && tr.target.prompt && (
                               <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)' }}>
                                 {tr.target.prompt}
+                              </div>
+                            )}
+                            {tr.target.kind === 'bot_say' && botSayPreview && (
+                              <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)' }}>
+                                {botSayPreview}
                               </div>
                             )}
                           </div>
@@ -623,54 +666,85 @@ export function SchedulesView({
                   <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--anix-alias-label-secondary)', marginTop: 4 }}>
                     {t('schedules.bot_timers_heading', { count: botTimers.length })}
                   </div>
-                  {botTimers.map((tm) => (
-                    <div
-                      key={`${tm.bot_id}:${tm.id}`}
-                      style={{
-                        padding: '10px 14px',
-                        borderRadius: 10,
-                        border: '1px solid var(--anix-alias-border-primary)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
-                          <Clock size={12} />
-                          <strong>{fmtUnix(tm.fire_at_unix)}</strong>
-                          <span style={{ fontSize: 11, color: 'var(--anix-alias-accent-primary)' }}>
-                            ({fmtCountdown(tm.fire_at_unix, t('schedules.due_now'))})
-                          </span>
-                          <button
-                            type="button"
-                            className="anix-btn"
-                            style={{ fontSize: 11, padding: '1px 6px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                            onClick={() => onOpenBot(tm.bot_id)}
-                          >
-                            <Bot size={11} />
-                            {tm.bot_name || tm.bot_id}
-                          </button>
-                        </div>
-                        <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)' }}>
-                          {tm.prompt}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="anix-icon-btn"
-                        title={t('bots.cancel_timer')}
-                        onClick={async () => {
-                          await cancelBotTimer(tm.bot_id, tm.id, effectiveNodeId);
-                          await refresh();
+                  {botTimers.map((tm) => {
+                    const actionKind = tm.action?.kind ?? 'wake';
+                    const isDirect = actionKind === 'say' || actionKind === 'say_file';
+                    const bodyPreview =
+                      tm.action?.kind === 'say'
+                        ? tm.action.text
+                        : tm.action?.kind === 'say_file'
+                          ? `file: ${tm.action.path}`
+                          : tm.prompt;
+                    return (
+                      <div
+                        key={`${tm.bot_id}:${tm.id}`}
+                        style={{
+                          padding: '10px 14px',
+                          borderRadius: 10,
+                          border: '1px solid var(--anix-alias-border-primary)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
                         }}
                       >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  ))}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+                            <Clock size={12} />
+                            <strong>{fmtUnix(tm.fire_at_unix)}</strong>
+                            <span style={{ fontSize: 11, color: 'var(--anix-alias-accent-primary)' }}>
+                              ({fmtCountdown(tm.fire_at_unix, t('schedules.due_now'))})
+                            </span>
+                            <button
+                              type="button"
+                              className="anix-btn"
+                              style={{ fontSize: 11, padding: '1px 6px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                              onClick={() => onOpenBot(tm.bot_id)}
+                            >
+                              <Bot size={11} />
+                              {tm.bot_name || tm.bot_id}
+                            </button>
+                            <span
+                              data-testid={`timer-mode-badge-${tm.id}`}
+                              style={{
+                                fontSize: 10.5,
+                                padding: '1px 7px',
+                                borderRadius: 999,
+                                fontWeight: 600,
+                                background: isDirect
+                                  ? 'color-mix(in srgb, var(--anix-alias-state-business-primary) 14%, transparent)'
+                                  : 'var(--anix-alias-bg-tertiary)',
+                                color: isDirect
+                                  ? 'var(--anix-alias-state-business-primary)'
+                                  : 'var(--anix-alias-label-secondary)',
+                              }}
+                            >
+                              {actionKind === 'say_file'
+                                ? t('schedules.badge_direct_say_file')
+                                : actionKind === 'say'
+                                  ? t('schedules.badge_direct_say')
+                                  : t('schedules.badge_wake')}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 12.5, color: 'var(--anix-alias-label-secondary)' }}>
+                            {bodyPreview}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="anix-icon-btn"
+                          title={t('bots.cancel_timer')}
+                          onClick={async () => {
+                            await cancelBotTimer(tm.bot_id, tm.id, effectiveNodeId);
+                            await refresh();
+                          }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -714,15 +788,18 @@ export function SchedulesView({
                   <select
                     className="anix-input"
                     value={targetKind}
-                    onChange={(e) => setTargetKind(e.target.value as 'bot' | 'workflow')}
+                    onChange={(e) =>
+                      setTargetKind(e.target.value as 'bot' | 'bot_say' | 'workflow')
+                    }
                   >
                     <option value="bot">{t('schedules.target_bot')}</option>
+                    <option value="bot_say">{t('schedules.target_bot_say')}</option>
                     <option value="workflow">{t('schedules.target_workflow')}</option>
                   </select>
                 </label>
               </div>
 
-              {targetKind === 'bot' ? (
+              {targetKind === 'bot' || targetKind === 'bot_say' ? (
                 <>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                     <span>{t('schedules.field_bot')}</span>
@@ -749,7 +826,11 @@ export function SchedulesView({
                     )}
                   </label>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                    <span>{t('bots.trig_prompt')}</span>
+                    <span>
+                      {targetKind === 'bot_say'
+                        ? t('schedules.field_say_text')
+                        : t('bots.trig_prompt')}
+                    </span>
                     <textarea
                       className="anix-input"
                       rows={3}

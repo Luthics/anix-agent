@@ -254,6 +254,7 @@ pub fn handle_hive_workflow_trigger(req: WorkflowTriggerRequest) -> (i32, String
 
     let store = RunStore::open_default();
     match dispatch_trigger_entry(
+        None,
         &store,
         name,
         entry,
@@ -1601,9 +1602,10 @@ pub(super) async fn api_gc_workflow_runs(
 /// Legacy-path inbound Webhook trigger (`POST /api/workflows/hooks/{slug}`).
 /// Delegates directly to the unified [`api_unified_webhook`] dispatcher (`Workflow` or `Bot`).
 pub(super) async fn api_workflow_webhook(
+    state: State<AppState>,
     path: Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    api_unified_webhook(path, headers, body).await
+    api_unified_webhook(state, path, headers, body).await
 }

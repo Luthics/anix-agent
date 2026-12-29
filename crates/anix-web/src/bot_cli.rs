@@ -21,7 +21,7 @@ use clap::{Args, Subcommand};
 use workbench_core::bots::{
     BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotGoal, BotGoalPatch, BotGoalStatus,
     BotMessage, BotMessageKind, BotRequest, BotRequestAction, BotRequestKind, BotSessionMode,
-    BotSpec, BotStore, validate_bot_id,
+    BotSpec, BotStore, BotTimerAction, validate_bot_id,
 };
 use workbench_proto::{
     AgentMessageIntent, ApprovalPolicy, default_host_socket_path, host_web_socket_path,
@@ -158,7 +158,10 @@ pub enum BotAction {
         #[arg(num_args = 0..)]
         message: Vec<String>,
     },
-    /// Schedule a one-shot future wakeup timer in `inbox/scheduled/` (`--in 15m` or `--at <unix>`).
+    /// Schedule a one-shot future timer in `inbox/scheduled/` (`--in 15m` or `--at <unix>`).
+    ///
+    /// Defaults to waking the Bot session; pass `--say` or `--say-file <PATH>` for zero-LLM
+    /// deterministic on-time delivery directly into the Bot chat stream.
     Schedule {
         id: String,
         /// Relative duration (`30s`, `15m`, `2h`, `1d`).
@@ -167,13 +170,37 @@ pub enum BotAction {
         /// Explicit UTC unix timestamp in seconds.
         #[arg(long = "at", value_name = "UNIX")]
         at: Option<i64>,
-        /// Read prompt text from stdin.
+        /// Deliver finalized text directly via `bot say` (0 LLM, never blocked by `busy`).
+        #[arg(long, conflicts_with = "say_file")]
+        say: bool,
+        /// Deliver UTF-8 file content directly via `bot say` when due (0 LLM, 256 KiB cap).
+        #[arg(long = "say-file", value_name = "PATH", conflicts_with = "say")]
+        say_file: Option<PathBuf>,
+        /// Optional title for `--say` / `--say-file` delivery.
+        #[arg(long)]
+        title: Option<String>,
+        /// Outbox attention level for `--say` / `--say-file` (`ambient` | `digest` | `interrupt`).
+        #[arg(long, default_value = "ambient")]
+        level: String,
+        /// Optional linked Goal ID for `--say` / `--say-file`.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Record `--say` / `--say-file` in chat stream without pushing a host notification.
+        #[arg(long)]
+        silent: bool,
+        /// Conditional delivery: skip `--say` / `--say-file` if this Goal is no longer open.
+        #[arg(long = "if-goal-open", value_name = "GOAL_ID")]
+        if_goal_open: Option<String>,
+        /// After deterministic `--say` / `--say-file` completes, also enqueue a background wakeup prompt.
+        #[arg(long = "also-wake", value_name = "PROMPT")]
+        also_wake: Option<String>,
+        /// Read prompt or `--say` text from stdin.
         #[arg(long)]
         stdin: bool,
-        /// Read prompt text from a UTF-8 file.
+        /// Read prompt or `--say` text from a UTF-8 file.
         #[arg(short = 'f', long = "file", value_name = "PATH")]
         file: Option<PathBuf>,
-        /// Wakeup prompt delivered when the timer fires (or `-` / piped stdin / `--file`).
+        /// Wakeup prompt or `--say` text (or `-` / piped stdin / `--file`).
         prompt: Option<String>,
         #[arg(long)]
         json: bool,
@@ -381,15 +408,39 @@ pub struct TriggerCliArgs {
 pub struct TriggerAddArgs {
     /// Unique trigger name (`[A-Za-z0-9._-]`).
     pub name: String,
-    /// Target an Always-On Bot by ID.
-    #[arg(long = "bot", conflicts_with = "workflow")]
+    /// Target an Always-On Bot wakeup by ID.
+    #[arg(long = "bot", conflicts_with_all = ["workflow", "bot_say"])]
     pub bot: Option<String>,
+    /// Target deterministic zero-LLM `bot say` delivery for a Bot by ID.
+    #[arg(long = "bot-say", value_name = "BOT_ID", conflicts_with_all = ["bot", "workflow"])]
+    pub bot_say: Option<String>,
     /// Target a durable Workflow script name or path.
-    #[arg(long = "workflow", conflicts_with = "bot")]
+    #[arg(long = "workflow", conflicts_with_all = ["bot", "bot_say"])]
     pub workflow: Option<String>,
     /// Prompt delivered when a `--bot` trigger fires.
     #[arg(long, default_value = "")]
     pub prompt: String,
+    /// Direct text message delivered when a `--bot-say` trigger fires.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Optional workspace/absolute UTF-8 file delivered when a `--bot-say` trigger fires.
+    #[arg(long = "file", value_name = "PATH")]
+    pub file: Option<PathBuf>,
+    /// Optional title for `--bot-say` delivery.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Optional Outbox attention level for `--bot-say` (`ambient` | `digest` | `interrupt`).
+    #[arg(long)]
+    pub level: Option<String>,
+    /// Optional linked Goal ID for `--bot-say`.
+    #[arg(long)]
+    pub goal: Option<String>,
+    /// Record `--bot-say` in chat stream without pushing a host notification.
+    #[arg(long)]
+    pub silent: bool,
+    /// Conditional delivery: skip `--bot-say` if this Goal is no longer open.
+    #[arg(long = "if-goal-open", value_name = "GOAL_ID")]
+    pub if_goal_open: Option<String>,
     /// Optional 5-field UTC cron expression (`"*/15 * * * *"`).
     #[arg(long)]
     pub cron: Option<String>,
@@ -1068,6 +1119,14 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             id,
             after,
             at,
+            say,
+            say_file,
+            title,
+            level,
+            goal,
+            silent,
+            if_goal_open,
+            also_wake,
             stdin,
             file,
             prompt,
@@ -1075,18 +1134,6 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
         } => {
             let clean_id = match validate_bot_id(&id) {
                 Ok(v) => v,
-                Err(err) => {
-                    eprintln!("anix-agent bot schedule: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let resolved_prompt = match resolve_cli_message_input(
-                prompt,
-                stdin,
-                file.as_deref(),
-                MAX_CLI_MESSAGE_BYTES,
-            ) {
-                Ok(p) => p,
                 Err(err) => {
                     eprintln!("anix-agent bot schedule: {err}");
                     return ExitCode::FAILURE;
@@ -1107,18 +1154,119 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match store.schedule_timer(
+            let norm_level = normalize_outbox_level(&level).to_owned();
+            let norm_title = normalize_opt_str(title);
+            let norm_goal = normalize_opt_str(goal);
+            let norm_if_goal = normalize_opt_str(if_goal_open);
+            let norm_also_wake = normalize_opt_str(also_wake);
+
+            let (resolved_prompt, action) = if let Some(sf_path) = say_file {
+                if stdin || file.is_some() || prompt.is_some() {
+                    eprintln!(
+                        "anix-agent bot schedule: `--say-file` cannot be combined with inline text, `--stdin`, or `--file`"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let path_str = sf_path.display().to_string();
+                let summary = format!("[say-file] {path_str}");
+                (
+                    summary,
+                    BotTimerAction::SayFile {
+                        path: path_str,
+                        title: norm_title,
+                        level: Some(norm_level),
+                        goal_id: norm_goal,
+                        silent,
+                        if_goal_open: norm_if_goal,
+                        also_wake_prompt: norm_also_wake,
+                    },
+                )
+            } else if say {
+                let text = match resolve_cli_message_input(
+                    prompt,
+                    stdin,
+                    file.as_deref(),
+                    MAX_CLI_MESSAGE_BYTES,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!("anix-agent bot schedule: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (
+                    text.clone(),
+                    BotTimerAction::Say {
+                        text,
+                        title: norm_title,
+                        level: Some(norm_level),
+                        goal_id: norm_goal,
+                        silent,
+                        if_goal_open: norm_if_goal,
+                        also_wake_prompt: norm_also_wake,
+                    },
+                )
+            } else {
+                let wake_prompt = match resolve_cli_message_input(
+                    prompt,
+                    stdin,
+                    file.as_deref(),
+                    MAX_CLI_MESSAGE_BYTES,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!("anix-agent bot schedule: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (wake_prompt, BotTimerAction::Wake)
+            };
+
+            let action_tag = match &action {
+                BotTimerAction::Wake => "wake",
+                BotTimerAction::Say { .. } => "say",
+                BotTimerAction::SayFile { .. } => "say-file",
+            };
+
+            // Prefer local IPC `POST /api/bots/{id}/timers` so the running supervisor wakes
+            // immediately and arms `<100ms` precision sleep; gracefully fall back offline to `BotStore`.
+            let ipc_body = serde_json::json!({
+                "fire_at_unix": fire_at,
+                "prompt": resolved_prompt,
+                "source": "bot:schedule",
+                "action": action,
+            });
+            if let Some(resp) =
+                try_local_ipc_post(&format!("/api/bots/{clean_id}/timers"), &ipc_body)
+            {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&resp["timer"]).unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "Scheduled [{action_tag}] timer `{}` for bot `{clean_id}` at {} (unix={fire_at}).",
+                        resp["timer"]["id"].as_str().unwrap_or(""),
+                        unix_secs_to_rfc3339(fire_at)
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+
+            match store.schedule_timer_with_action(
                 &clean_id,
                 fire_at,
                 resolved_prompt,
                 "bot:schedule".to_owned(),
+                action,
             ) {
                 Ok(env) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&env).unwrap_or_default());
                     } else {
                         println!(
-                            "Scheduled timer `{}` for bot `{clean_id}` at {} (unix={fire_at}).",
+                            "Scheduled [{action_tag}] timer `{}` for bot `{clean_id}` at {} (unix={fire_at}).",
                             env.id,
                             unix_secs_to_rfc3339(fire_at)
                         );
@@ -1144,11 +1292,18 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             } else {
                 for t in timers {
                     let ts = t.fire_at_unix.unwrap_or(0);
+                    let tag = match &t.action {
+                        BotTimerAction::Wake => "[wake]",
+                        BotTimerAction::Say { .. } => "[say]",
+                        BotTimerAction::SayFile { .. } => "[say-file]",
+                    };
+                    let preview = t.action.summary_text(&t.prompt);
                     println!(
-                        "{}  at={}  {}",
+                        "{}  {:<10} at={}  {}",
                         t.id,
+                        tag,
                         unix_secs_to_rfc3339(ts),
-                        t.prompt.lines().next().unwrap_or("")
+                        preview.lines().next().unwrap_or("")
                     );
                 }
             }
@@ -1780,6 +1935,7 @@ pub fn run_trigger(args: TriggerCliArgs) -> ExitCode {
                 for (name, e) in entries {
                     let target_desc = match e.effective_target() {
                         Ok(TriggerTarget::Bot { bot_id, .. }) => format!("bot:{bot_id}"),
+                        Ok(TriggerTarget::BotSay { bot_id, .. }) => format!("bot-say:{bot_id}"),
                         Ok(TriggerTarget::Workflow { path, .. }) => {
                             format!("wf:{}", path.display())
                         }
@@ -1823,8 +1979,16 @@ pub fn run_trigger(args: TriggerCliArgs) -> ExitCode {
             let TriggerAddArgs {
                 name,
                 bot,
+                bot_say,
                 workflow,
                 prompt,
+                text,
+                file,
+                title,
+                level,
+                goal,
+                silent,
+                if_goal_open,
                 cron,
                 after,
                 at,
@@ -1886,6 +2050,42 @@ pub fn run_trigger(args: TriggerCliArgs) -> ExitCode {
                     None,
                     Some(TriggerTarget::Bot { bot_id, prompt }),
                 )
+            } else if let Some(raw_bot_say) = bot_say {
+                let bot_id = match validate_bot_id(&raw_bot_say) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("anix-agent trigger add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if BotStore::open_default().load(&bot_id).is_err() {
+                    eprintln!("anix-agent trigger add: bot `{bot_id}` does not exist");
+                    return ExitCode::FAILURE;
+                }
+                let say_text = text
+                    .unwrap_or(prompt)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned();
+                if say_text.trim().is_empty() && file.is_none() {
+                    eprintln!(
+                        "anix-agent trigger add: `--bot-say` requires `--text <msg>` or `--file <path>`"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                (
+                    PathBuf::new(),
+                    None,
+                    Some(TriggerTarget::BotSay {
+                        bot_id,
+                        text: say_text,
+                        file,
+                        title: normalize_opt_str(title),
+                        level: normalize_opt_str(level).map(|l| normalize_outbox_level(&l).to_owned()),
+                        goal_id: normalize_opt_str(goal),
+                        silent,
+                        if_goal_open: normalize_opt_str(if_goal_open),
+                    }),
+                )
             } else if let Some(raw_wf) = workflow {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let discovered = match resolve_workflow_target(&raw_wf, &cwd) {
@@ -1905,7 +2105,7 @@ pub fn run_trigger(args: TriggerCliArgs) -> ExitCode {
                     }),
                 )
             } else {
-                eprintln!("anix-agent trigger add: specify either `--bot <id>` or `--workflow <path>`");
+                eprintln!("anix-agent trigger add: specify `--bot <id>`, `--bot-say <id>`, or `--workflow <path>`");
                 return ExitCode::FAILURE;
             };
 
@@ -2526,5 +2726,131 @@ mod tests {
             BotAction::Schedule { ref file, at: Some(1800000000), .. }
                 if file.as_deref() == Some(Path::new("/tmp/p.md"))
         ));
+
+        // `bot schedule --say` & `--say-file` deterministic flags
+        let sched_say = TestBotCli::try_parse_from([
+            "bot",
+            "schedule",
+            "biz",
+            "--in",
+            "10m",
+            "--say",
+            "--title",
+            "Reminder",
+            "--level",
+            "interrupt",
+            "--goal",
+            "g_1",
+            "--if-goal-open",
+            "g_1",
+            "--also-wake",
+            "Check follow-up",
+            "Standup starts now!",
+        ])
+        .expect("schedule --say");
+        assert!(matches!(
+            sched_say.bot.action,
+            BotAction::Schedule {
+                say: true,
+                say_file: None,
+                ref title,
+                ref level,
+                ref goal,
+                ref if_goal_open,
+                ref also_wake,
+                ref prompt,
+                ..
+            } if title.as_deref() == Some("Reminder")
+                && level == "interrupt"
+                && goal.as_deref() == Some("g_1")
+                && if_goal_open.as_deref() == Some("g_1")
+                && also_wake.as_deref() == Some("Check follow-up")
+                && prompt.as_deref() == Some("Standup starts now!")
+        ));
+
+        let sched_say_file = TestBotCli::try_parse_from([
+            "bot",
+            "schedule",
+            "biz",
+            "--in",
+            "5m",
+            "--say-file",
+            "reports/brief.md",
+            "--silent",
+        ])
+        .expect("schedule --say-file");
+        assert!(matches!(
+            sched_say_file.bot.action,
+            BotAction::Schedule {
+                say: false,
+                ref say_file,
+                silent: true,
+                ..
+            } if say_file.as_deref() == Some(Path::new("reports/brief.md"))
+        ));
+
+        // `--say` and `--say-file` are mutually exclusive
+        assert!(
+            TestBotCli::try_parse_from([
+                "bot",
+                "schedule",
+                "biz",
+                "--in",
+                "5m",
+                "--say",
+                "--say-file",
+                "a.md",
+                "hi",
+            ])
+            .is_err()
+        );
+
+        // `trigger add --bot-say` flags
+        #[derive(Debug, Parser)]
+        struct TestTriggerCli {
+            #[command(flatten)]
+            trig: TriggerCliArgs,
+        }
+        let trig_say = TestTriggerCli::try_parse_from([
+            "trigger",
+            "add",
+            "morning-card",
+            "--bot-say",
+            "biz",
+            "--cron",
+            "0 9 * * *",
+            "--text",
+            "Good morning!",
+            "--title",
+            "Daily",
+            "--level",
+            "ambient",
+            "--if-goal-open",
+            "g_daily",
+        ])
+        .expect("trigger add --bot-say");
+        match trig_say.trig.action {
+            TriggerAction::Add(a) => {
+                assert_eq!(a.name, "morning-card");
+                assert_eq!(a.bot_say.as_deref(), Some("biz"));
+                assert_eq!(a.text.as_deref(), Some("Good morning!"));
+                assert_eq!(a.title.as_deref(), Some("Daily"));
+                assert_eq!(a.level.as_deref(), Some("ambient"));
+                assert_eq!(a.if_goal_open.as_deref(), Some("g_daily"));
+            }
+            other => panic!("unexpected trigger action: {other:?}"),
+        }
+        assert!(
+            TestTriggerCli::try_parse_from([
+                "trigger",
+                "add",
+                "conflict",
+                "--bot",
+                "biz",
+                "--bot-say",
+                "biz",
+            ])
+            .is_err()
+        );
     }
 }

@@ -1,7 +1,8 @@
 //! First-class Always-On `Bot` HTTP API, Cold-Wake Maildir Supervisor, Idle Worker Hibernation,
 //! A2A `AgentCard` Export, Pluggable Filter Hook Slots, and Attention-Graded Outbox.
 
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path as StdPath, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -21,13 +22,20 @@ use workbench_core::bots::{
     BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotGoal,
     BotGoalPatch, BotGoalStatus, BotMessage, BotMessageKind, BotRequest, BotRequestAction,
     BotRequestKind, BotRequestResolution, BotRequestStatus, BotSessionMode, BotSkillSpec, BotSpec,
-    BotStore, format_bot_event_prompt, normalize_principal_rules, validate_bot_id,
+    BotStore, BotTimerAction, format_bot_event_prompt, normalize_principal_rules, validate_bot_id,
 };
 use workbench_host::engine::PromptSubmission;
 use workbench_proto::{
     AgentMessageIntent, ApprovalPolicy, CreateSessionRequest, ParsedSendTarget, PromptDelivery,
     PromptOrigin, format_bot_send_id, now_rfc3339, now_unix_secs, parse_send_target,
 };
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 use super::authz::{
     authoritative_resolved_by, can_access_bot_session, can_approve_bot, can_view_bot,
@@ -39,6 +47,316 @@ use super::sessions::{
 };
 use super::triggers::format_unified_trigger_redacted;
 use super::{AppState, PeerGuardOutcome, TokenQuery, check_auth, json_err};
+
+/// Maximum file size (256 KiB) allowed for deterministic `SayFile` / `TriggerTarget::BotSay` reads.
+pub(super) const MAX_SAY_FILE_BYTES: usize = 256 * 1024;
+/// Upper bound on `run_bot_supervisor_loop` idle sleep when no imminent timer is pending.
+pub(super) const SUPERVISOR_MAX_SLEEP_MS: u64 = 2_000;
+/// Lower bound on positive supervisor sleep to avoid hot busy-spins.
+pub(super) const SUPERVISOR_MIN_SLEEP_MS: u64 = 20;
+
+/// Compute bounded precision sleep duration in milliseconds for `run_bot_supervisor_loop` so
+/// scheduled timers fire within `<100ms` of `fire_at_unix` without polling overhead when idle.
+pub(super) fn compute_supervisor_sleep_ms(
+    now_ms: i64,
+    earliest_fire_at_unix: Option<i64>,
+) -> u64 {
+    let Some(fire_at_secs) = earliest_fire_at_unix else {
+        return SUPERVISOR_MAX_SLEEP_MS;
+    };
+    let fire_at_ms = fire_at_secs.saturating_mul(1_000);
+    let delta_ms = fire_at_ms.saturating_sub(now_ms);
+    if delta_ms <= 0 {
+        return 0;
+    }
+    (delta_ms as u64).clamp(SUPERVISOR_MIN_SLEEP_MS, SUPERVISOR_MAX_SLEEP_MS)
+}
+
+/// Return true when `goal_id` is currently open (`active` | `waiting` | `blocked`) for `bot_id`.
+pub(super) fn is_bot_goal_open(store: &BotStore, bot_id: &str, goal_id: &str) -> bool {
+    let target = goal_id.trim();
+    if target.is_empty() {
+        return true;
+    }
+    store
+        .list_goals(bot_id, true)
+        .iter()
+        .any(|g| g.id == target)
+}
+
+/// Read UTF-8 content for deterministic `SayFile` / `TriggerTarget::BotSay` delivery.
+/// Relative paths resolve against `bot.binding.cwd` (defaulting to `.`); enforces a 256 KiB cap.
+pub(super) fn resolve_deterministic_say_file(
+    bot: &BotSpec,
+    raw_path: &str,
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("say file path must not be empty".to_owned());
+    }
+    let candidate = StdPath::new(trimmed);
+    let full_path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        bot.binding
+            .cwd
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(candidate)
+    };
+    let meta = std::fs::metadata(&full_path)
+        .map_err(|err| format!("failed reading `{}`: {err}", full_path.display()))?;
+    if meta.len() > MAX_SAY_FILE_BYTES as u64 {
+        return Err(format!(
+            "file `{}` exceeds {MAX_SAY_FILE_BYTES} byte limit ({} bytes)",
+            full_path.display(),
+            meta.len()
+        ));
+    }
+    let f = std::fs::File::open(&full_path)
+        .map_err(|err| format!("failed opening `{}`: {err}", full_path.display()))?;
+    let mut buf = Vec::new();
+    f.take((MAX_SAY_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed reading `{}`: {err}", full_path.display()))?;
+    if buf.len() > MAX_SAY_FILE_BYTES {
+        return Err(format!(
+            "file `{}` exceeds {MAX_SAY_FILE_BYTES} byte limit",
+            full_path.display()
+        ));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|_| format!("file `{}` is not valid UTF-8", full_path.display()))?;
+    let cleaned = raw.trim_end_matches(['\r', '\n']);
+    if cleaned.trim().is_empty() {
+        return Err(format!("file `{}` is empty", full_path.display()));
+    }
+    Ok(cleaned.to_owned())
+}
+
+pub(super) struct BotSayDeliveryResult {
+    pub message: BotMessage,
+    pub notification: Option<NotificationRecord>,
+}
+
+/// Single-source-of-truth Bot-to-Human direct delivery pipeline shared by:
+/// - `POST /api/bots/{id}/messages` (`anix-agent bot say`)
+/// - Deterministic scheduled timers (`BotTimerAction::Say` / `SayFile`)
+/// - Unified triggers (`TriggerTarget::BotSay`)
+///
+/// Atomically persists `messages.jsonl`, appends a `BotSay` item into `timeline.jsonl` (so pure
+/// chat renders immediately in sync), broadcasts SSE, bumps activity/unread, and pushes Outbox
+/// notifications unless `silent == true`. Zero LLM calls, never blocked by `busy`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn deliver_bot_say_internal(
+    state: &AppState,
+    store: &BotStore,
+    bot: &BotSpec,
+    text: &str,
+    title: Option<&str>,
+    level: Option<&str>,
+    goal_id: Option<&str>,
+    silent: bool,
+) -> Result<BotSayDeliveryResult, String> {
+    let cleaned = text.trim_end_matches(['\r', '\n']);
+    if cleaned.trim().is_empty() {
+        return Err("message text must not be empty".to_owned());
+    }
+    let norm_level = normalize_outbox_level(level.unwrap_or("ambient")).to_owned();
+    let mut msg = BotMessage::new(bot.id.clone(), BotMessageKind::Proactive, cleaned);
+    msg.title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    msg.level = Some(norm_level.clone());
+    msg.goal_id = goal_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    msg.session_id = bot.session_id.clone();
+
+    let saved = store.append_message(&msg)?;
+
+    if let Some(sid) = bot
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = state.engine.push_bot_say(sid, &saved);
+    }
+
+    broadcast_bot_sse(
+        state,
+        "bot_message",
+        serde_json::json!({ "bot_id": bot.id, "message": saved }),
+    );
+    notify_bots_activity(state);
+
+    let mut notification = None;
+    if !silent {
+        let notif_title = saved.title.clone().unwrap_or_else(|| {
+            format!(
+                "[{}] {}",
+                bot.name,
+                saved.text.lines().next().unwrap_or("Message")
+            )
+            .chars()
+            .take(80)
+            .collect()
+        });
+        let raw_payload = NotifyPayload {
+            title: notif_title,
+            body: saved.text.clone(),
+            severity: if norm_level == "interrupt" {
+                "warn".to_owned()
+            } else {
+                "info".to_owned()
+            },
+            level: norm_level,
+            bot_id: Some(bot.id.clone()),
+            request_id: None,
+        };
+        if let Ok(filtered) = apply_outbound_filters(bot, raw_payload) {
+            notification = Some(push_bot_notification(state, filtered));
+        }
+    }
+
+    Ok(BotSayDeliveryResult {
+        message: saved,
+        notification,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DeterministicTimerOutcome {
+    Delivered {
+        message_id: String,
+        also_woke: bool,
+    },
+    SkippedGoalClosed {
+        goal_id: String,
+    },
+    SkippedInvalidContent {
+        reason: String,
+    },
+}
+
+/// Execute a claimed deterministic `BotTimerAction::Say` / `SayFile` envelope immediately (0 LLM,
+/// never blocked by Bot `busy`).
+pub(super) fn execute_deterministic_bot_timer(
+    state: &AppState,
+    store: &BotStore,
+    bot: &BotSpec,
+    env: &BotEnvelope,
+) -> Result<DeterministicTimerOutcome, String> {
+    let (
+        text_res,
+        title,
+        level,
+        goal_id,
+        silent,
+        if_goal_open,
+        also_wake_prompt,
+    ) = match &env.action {
+        BotTimerAction::Wake => {
+            return Err("execute_deterministic_bot_timer called with Wake action".to_owned());
+        }
+        BotTimerAction::Say {
+            text,
+            title,
+            level,
+            goal_id,
+            silent,
+            if_goal_open,
+            also_wake_prompt,
+        } => {
+            let cleaned = text.trim_end_matches(['\r', '\n']);
+            let res = if cleaned.trim().is_empty() {
+                Err("scheduled say text is empty".to_owned())
+            } else {
+                Ok(cleaned.to_owned())
+            };
+            (
+                res,
+                title.as_deref(),
+                level.as_deref(),
+                goal_id.as_deref(),
+                *silent,
+                if_goal_open.as_deref(),
+                also_wake_prompt.as_deref(),
+            )
+        }
+        BotTimerAction::SayFile {
+            path,
+            title,
+            level,
+            goal_id,
+            silent,
+            if_goal_open,
+            also_wake_prompt,
+        } => (
+            resolve_deterministic_say_file(bot, path),
+            title.as_deref(),
+            level.as_deref(),
+            goal_id.as_deref(),
+            *silent,
+            if_goal_open.as_deref(),
+            also_wake_prompt.as_deref(),
+        ),
+    };
+
+    if let Some(gid) = if_goal_open.map(str::trim).filter(|s| !s.is_empty())
+        && !is_bot_goal_open(store, &bot.id, gid)
+    {
+        return Ok(DeterministicTimerOutcome::SkippedGoalClosed {
+            goal_id: gid.to_owned(),
+        });
+    }
+
+    let resolved_text = match text_res {
+        Ok(t) => t,
+        Err(reason) => {
+            eprintln!(
+                "warn: [bot:{}] deterministic timer `{}` skipped: {reason}",
+                bot.id, env.id
+            );
+            return Ok(DeterministicTimerOutcome::SkippedInvalidContent { reason });
+        }
+    };
+
+    let delivered = deliver_bot_say_internal(
+        state,
+        store,
+        bot,
+        &resolved_text,
+        title,
+        level,
+        goal_id,
+        silent,
+    )?;
+
+    let mut also_woke = false;
+    if let Some(wake_prompt) = also_wake_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut follow = BotEnvelope::new(
+            bot.id.clone(),
+            BotEventKind::Timer,
+            BotEventTrust::Owner,
+            format!("timer:also_wake:{}", env.id),
+            wake_prompt.to_owned(),
+        );
+        follow.dedup_key = Some(format!("also_wake:{}", env.id));
+        if store.enqueue_event(&follow).unwrap_or(false) {
+            also_woke = true;
+            bot_supervisor_notify().notify_one();
+        }
+    }
+
+    Ok(DeterministicTimerOutcome::Delivered {
+        message_id: delivered.message.id,
+        also_woke,
+    })
+}
 
 /// Process-local wakeup bell so immediate `POST /api/bots/{id}/wake` or trigger enqueues wake
 /// `run_bot_supervisor_loop` immediately without waiting for the 2-second poll interval.
@@ -385,10 +703,13 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
     }
 
     let notify = bot_supervisor_notify();
+    let mut next_sleep_ms: u64 = 0;
     while !shutdown.load(Ordering::Acquire) {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            _ = notify.notified() => {}
+        if next_sleep_ms > 0 {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(next_sleep_ms)) => {}
+                _ = notify.notified() => {}
+            }
         }
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -397,8 +718,51 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
         let draining = state.engine.is_draining();
         let now = now_unix_secs();
         let bots = store.list();
+        let mut earliest_fire_at: Option<i64> = None;
+
         for mut bot in bots {
-            let _ = store.promote_due_timers(&bot.id, now);
+            let (_, mut due_deterministic) = store.claim_due_scheduled_timers(&bot.id, now);
+            let mut inbox_deterministic = store.claim_deterministic_inbox_events(&bot.id);
+            due_deterministic.append(&mut inbox_deterministic);
+
+            // Deterministic `Say` / `SayFile` deliveries fire immediately with 0 LLM calls and
+            // are NEVER blocked by the Bot's ACP session being `busy`.
+            if !due_deterministic.is_empty() {
+                for (cur_path, det_env) in due_deterministic {
+                    if !bot.enabled {
+                        store.archive_event(&bot.id, &cur_path);
+                        continue;
+                    }
+                    let st_c = state.clone();
+                    let store_c = store.clone();
+                    let bot_c = bot.clone();
+                    let env_id = det_env.id.clone();
+                    let det_res = tokio::task::spawn_blocking(move || {
+                        execute_deterministic_bot_timer(&st_c, &store_c, &bot_c, &det_env)
+                    })
+                    .await;
+                    match det_res {
+                        Ok(Ok(_)) => {
+                            store.archive_event(&bot.id, &cur_path);
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!(
+                                "[bot:{}] deterministic timer `{env_id}` failed: {err}",
+                                bot.id
+                            );
+                            store.archive_event(&bot.id, &cur_path);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[bot:{}] deterministic timer `{env_id}` panicked: {err}",
+                                bot.id
+                            );
+                            store.archive_event(&bot.id, &cur_path);
+                        }
+                    }
+                }
+            }
+
             let expired_reqs = {
                 let _cas = bot_request_cas_lock().lock().ok();
                 store.expire_due_requests(&bot.id, now)
@@ -551,6 +915,19 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                     .engine
                     .sleep_idle_session_worker(sid, Duration::from_secs(bot.binding.idle_sleep_secs));
             }
+
+            if let Some(ts) = store.earliest_scheduled_fire_at(&bot.id) {
+                earliest_fire_at = Some(match earliest_fire_at {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        }
+
+        next_sleep_ms = compute_supervisor_sleep_ms(current_unix_ms(), earliest_fire_at);
+        if next_sleep_ms == 0 {
+            // Avoid tight loop if a due timer could not be claimed; yield briefly.
+            next_sleep_ms = SUPERVISOR_MIN_SLEEP_MS;
         }
     }
 }
@@ -2423,6 +2800,114 @@ pub(super) async fn api_list_bot_timers(
     .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateBotTimerRequest {
+    #[serde(default)]
+    fire_at_unix: Option<i64>,
+    #[serde(default)]
+    delay_secs: Option<u64>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    action: Option<BotTimerAction>,
+}
+
+/// Schedule a one-shot timer (`Wake`, `Say`, or `SayFile`) for a bot (`POST /api/bots/{id}/timers`)
+/// and immediately ring `bot_supervisor_notify()` for `<100ms` wakeup precision.
+pub(super) async fn api_create_bot_timer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<CreateBotTimerRequest>,
+) -> Response {
+    let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let store = BotStore::open_default();
+    let clean_id = match validate_bot_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let bot = match store.load(&clean_id) {
+        Ok(b) if can_access_bot_session(&principal, &b) => b,
+        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+            return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
+        }
+        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
+    };
+
+    let now = now_unix_secs();
+    let fire_at_unix = match (req.fire_at_unix, req.delay_secs) {
+        (Some(ts), _) => ts,
+        (None, Some(delay)) if delay > 0 => now.saturating_add(delay as i64),
+        _ => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "specify `fire_at_unix` or positive `delay_secs`",
+            );
+        }
+    };
+
+    let action = req.action.unwrap_or(BotTimerAction::Wake);
+    let prompt = match &action {
+        BotTimerAction::Wake => {
+            let p = req.prompt.unwrap_or_default();
+            if p.trim().is_empty() {
+                return json_err(StatusCode::BAD_REQUEST, "timer `prompt` must not be empty");
+            }
+            p
+        }
+        BotTimerAction::Say { text, .. } => {
+            if text.trim().is_empty() {
+                return json_err(StatusCode::BAD_REQUEST, "say timer `text` must not be empty");
+            }
+            req.prompt
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| text.clone())
+        }
+        BotTimerAction::SayFile { path, .. } => {
+            if path.trim().is_empty() {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "say_file timer `path` must not be empty",
+                );
+            }
+            req.prompt
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("[say-file] {}", path.trim()))
+        }
+    };
+
+    let source = req
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("api:timer")
+        .to_owned();
+
+    match store.schedule_timer_with_action(&bot.id, fire_at_unix, prompt, source, action) {
+        Ok(env) => {
+            bot_supervisor_notify().notify_one();
+            notify_bots_activity(&state);
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "bot_id": bot.id,
+                    "timer": env,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
 /// Cancel a pending self-scheduled timer (`DELETE /api/bots/{id}/timers/{timer_id}`).
 pub(super) async fn api_cancel_bot_timer(
     State(state): State<AppState>,
@@ -3358,90 +3843,42 @@ pub(super) async fn api_create_bot_message(
         Ok(b) if can_access_bot_session(&principal, &b) => b,
         _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
-    let text = req.text.trim();
-    if text.is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "message text must not be empty");
-    }
-    let level = normalize_outbox_level(req.level.as_deref().unwrap_or("ambient")).to_owned();
-    let mut msg = BotMessage::new(bot.id.clone(), BotMessageKind::Proactive, text);
-    msg.title = req
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    msg.level = Some(level.clone());
-    msg.goal_id = req
-        .goal_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    msg.session_id = bot.session_id.clone();
-
-    let saved = match store.append_message(&msg) {
-        Ok(m) => m,
-        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
-    };
-
-    if let Some(sid) = bot
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    let state_c = state.clone();
+    let req_text = req.text;
+    let req_title = req.title;
+    let req_level = req.level;
+    let req_goal_id = req.goal_id;
+    let req_silent = req.silent;
+    let bot_id_resp = bot.id.clone();
+    let delivered = match tokio::task::spawn_blocking(move || {
+        deliver_bot_say_internal(
+            &state_c,
+            &store,
+            &bot,
+            &req_text,
+            req_title.as_deref(),
+            req_level.as_deref(),
+            req_goal_id.as_deref(),
+            req_silent,
+        )
+    })
+    .await
     {
-        let eng = state.engine.clone();
-        let saved_for_tl = saved.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = eng.push_bot_say(&sid, &saved_for_tl);
-        })
-        .await;
-    }
-
-    broadcast_bot_sse(
-        &state,
-        "bot_message",
-        serde_json::json!({ "bot_id": bot.id, "message": saved }),
-    );
-    notify_bots_activity(&state);
-
-    let mut notification = None;
-    if !req.silent {
-        let notif_title = saved.title.clone().unwrap_or_else(|| {
-            format!(
-                "[{}] {}",
-                bot.name,
-                saved.text.lines().next().unwrap_or("Message")
-            )
-            .chars()
-            .take(80)
-            .collect()
-        });
-        let raw_payload = NotifyPayload {
-            title: notif_title,
-            body: saved.text.clone(),
-            severity: if level == "interrupt" {
-                "warn".to_owned()
-            } else {
-                "info".to_owned()
-            },
-            level,
-            bot_id: Some(bot.id.clone()),
-            request_id: None,
-        };
-        if let Ok(filtered) = apply_outbound_filters(&bot, raw_payload) {
-            notification = Some(push_bot_notification(&state, filtered));
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) if err.contains("must not be empty") => {
+            return json_err(StatusCode::BAD_REQUEST, err);
         }
-    }
+        Ok(Err(err)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
 
     (
         StatusCode::CREATED,
         Json(serde_json::json!({
             "ok": true,
-            "bot_id": bot.id,
-            "message": saved,
-            "notification": notification,
+            "bot_id": bot_id_resp,
+            "message": delivered.message,
+            "notification": delivered.notification,
         })),
     )
         .into_response()

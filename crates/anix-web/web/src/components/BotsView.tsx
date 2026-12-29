@@ -3067,52 +3067,77 @@ export function BotsView({
                     {t('bots.no_triggers')}
                   </div>
                 ) : (
-                  detail.triggers.map((tr) => (
-                    <div key={tr.name} className="anix-bots-card">
-                      <div className="anix-bots-card-top">
-                        <strong style={{ fontSize: 13 }}>{tr.name}</strong>
-                        <div style={{ display: 'flex', gap: 4 }}>
-                          <button
-                            type="button"
-                            className="anix-btn sm"
-                            onClick={async () => {
-                              await toggleTrigger(tr.name, !tr.enabled, effectiveNodeId);
-                              await refreshDetail(detail.bot.id);
-                            }}
-                          >
-                            {tr.enabled ? t('bots.disable') : t('bots.enable')}
-                          </button>
-                          <button
-                            type="button"
-                            className="anix-btn subtle danger sm"
-                            style={{ width: 27, padding: 0 }}
-                            onClick={async () => {
-                              await deleteTrigger(tr.name, effectiveNodeId);
-                              await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
-                            }}
-                          >
-                            <Trash2 size={12.5} />
-                          </button>
+                  detail.triggers.map((tr) => {
+                    const isDirectSay = tr.target.kind === 'bot_say';
+                    return (
+                      <div key={tr.name} className="anix-bots-card">
+                        <div className="anix-bots-card-top">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <strong style={{ fontSize: 13 }}>{tr.name}</strong>
+                            <span
+                              style={{
+                                fontSize: 10,
+                                padding: '1px 6px',
+                                borderRadius: 999,
+                                fontWeight: 600,
+                                background: isDirectSay
+                                  ? 'color-mix(in srgb, var(--anix-alias-state-business-primary) 14%, transparent)'
+                                  : 'var(--anix-alias-bg-tertiary)',
+                                color: isDirectSay
+                                  ? 'var(--anix-alias-state-business-primary)'
+                                  : 'var(--anix-alias-label-secondary)',
+                              }}
+                            >
+                              {isDirectSay
+                                ? tr.target.kind === 'bot_say' && tr.target.file
+                                  ? t('schedules.badge_direct_say_file')
+                                  : t('schedules.badge_direct_say')
+                                : t('schedules.badge_wake')}
+                            </span>
+                          </span>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="anix-btn sm"
+                              onClick={async () => {
+                                await toggleTrigger(tr.name, !tr.enabled, effectiveNodeId);
+                                await refreshDetail(detail.bot.id);
+                              }}
+                            >
+                              {tr.enabled ? t('bots.disable') : t('bots.enable')}
+                            </button>
+                            <button
+                              type="button"
+                              className="anix-btn subtle danger sm"
+                              style={{ width: 27, padding: 0 }}
+                              onClick={async () => {
+                                await deleteTrigger(tr.name, effectiveNodeId);
+                                await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
+                              }}
+                            >
+                              <Trash2 size={12.5} />
+                            </button>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                          {tr.schedule && <code className="anix-bots-code-chip">cron: {tr.schedule}</code>}
+                          {tr.webhook && (
+                            <code className="anix-bots-code-chip">
+                              <Webhook size={10.5} />
+                              {tr.webhook.path}
+                            </code>
+                          )}
+                          {tr.store && (
+                            <code className="anix-bots-code-chip">
+                              store: {tr.store.namespace}
+                              {tr.store.key_prefix ? `:${tr.store.key_prefix}` : ''}
+                              {tr.store.debounce_secs ? ` · ${tr.store.debounce_secs}s` : ''}
+                            </code>
+                          )}
                         </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                        {tr.schedule && <code className="anix-bots-code-chip">cron: {tr.schedule}</code>}
-                        {tr.webhook && (
-                          <code className="anix-bots-code-chip">
-                            <Webhook size={10.5} />
-                            {tr.webhook.path}
-                          </code>
-                        )}
-                        {tr.store && (
-                          <code className="anix-bots-code-chip">
-                            store: {tr.store.namespace}
-                            {tr.store.key_prefix ? `:${tr.store.key_prefix}` : ''}
-                            {tr.store.debounce_secs ? ` · ${tr.store.debounce_secs}s` : ''}
-                          </code>
-                        )}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
 
                 {/* Quick Self-Timer Scheduler tucked inside Triggers drawer */}
@@ -3164,25 +3189,58 @@ export function BotsView({
                     <div className="anix-bots-section-title" style={{ marginTop: 6 }}>
                       {t('bots.tab_timers')} ({detail.timers.length})
                     </div>
-                    {detail.timers.map((tm) => (
-                      <div key={tm.id} className="anix-bots-card-row" style={{ padding: '10px 12px' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
-                          <span style={{ fontSize: 12, fontWeight: 600 }}>
-                            {fmtUnix(tm.fire_at_unix)}
-                          </span>
-                          <span className="anix-bots-card-body">{tm.prompt}</span>
+                    {detail.timers.map((tm) => {
+                      const actionKind = tm.action?.kind ?? 'wake';
+                      const isDirect = actionKind === 'say' || actionKind === 'say_file';
+                      const preview =
+                        tm.action?.kind === 'say'
+                          ? tm.action.text
+                          : tm.action?.kind === 'say_file'
+                            ? `file: ${tm.action.path}`
+                            : tm.prompt;
+                      return (
+                        <div key={tm.id} className="anix-bots-card-row" style={{ padding: '10px 12px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                                {fmtUnix(tm.fire_at_unix)}
+                              </span>
+                              <span
+                                data-testid={`bot-drawer-timer-badge-${tm.id}`}
+                                style={{
+                                  fontSize: 10,
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  fontWeight: 600,
+                                  background: isDirect
+                                    ? 'color-mix(in srgb, var(--anix-alias-state-business-primary) 14%, transparent)'
+                                    : 'var(--anix-alias-bg-tertiary)',
+                                  color: isDirect
+                                    ? 'var(--anix-alias-state-business-primary)'
+                                    : 'var(--anix-alias-label-secondary)',
+                                }}
+                              >
+                                {actionKind === 'say_file'
+                                  ? t('schedules.badge_direct_say_file')
+                                  : actionKind === 'say'
+                                    ? t('schedules.badge_direct_say')
+                                    : t('schedules.badge_wake')}
+                              </span>
+                            </span>
+                            <span className="anix-bots-card-body">{preview}</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="anix-btn subtle danger sm"
+                            style={{ width: 27, padding: 0 }}
+                            onClick={() => void handleCancelTimer(tm.id)}
+                            title={t('bots.cancel_timer')}
+                          >
+                            <Trash2 size={12.5} />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          className="anix-btn subtle danger sm"
-                          style={{ width: 27, padding: 0 }}
-                          onClick={() => void handleCancelTimer(tm.id)}
-                          title={t('bots.cancel_timer')}
-                        >
-                          <Trash2 size={12.5} />
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </>
                 )}
 

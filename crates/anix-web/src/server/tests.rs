@@ -3019,4 +3019,445 @@ mod light_node_tests {
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn compute_supervisor_sleep_ms_clamps_for_sub_100ms_timer_precision() {
+        use super::bots::{
+            SUPERVISOR_MAX_SLEEP_MS, SUPERVISOR_MIN_SLEEP_MS, compute_supervisor_sleep_ms,
+        };
+        assert_eq!(compute_supervisor_sleep_ms(1_000_000, None), SUPERVISOR_MAX_SLEEP_MS);
+        assert_eq!(
+            compute_supervisor_sleep_ms(1_000_000, Some(1_010)),
+            SUPERVISOR_MAX_SLEEP_MS
+        );
+        assert_eq!(compute_supervisor_sleep_ms(1_000_150, Some(1_001)), 850);
+        assert_eq!(
+            compute_supervisor_sleep_ms(1_000_995, Some(1_001)),
+            SUPERVISOR_MIN_SLEEP_MS
+        );
+        assert_eq!(compute_supervisor_sleep_ms(1_001_000, Some(1_001)), 0);
+        assert_eq!(compute_supervisor_sleep_ms(1_005_000, Some(1_001)), 0);
+    }
+
+    #[tokio::test]
+    async fn deterministic_bot_timers_and_bot_say_triggers_deliver_zero_llm_even_when_busy() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        use workbench_core::bots::{
+            BotEnvelope, BotGoal, BotGoalPatch, BotGoalStatus, BotSpec, BotStore, BotTimerAction,
+        };
+        use workbench_host::EngineConfig;
+        use workbench_proto::{ApprovalPolicy, SnapshotOptions, TimelineItemKind, TimelineView};
+
+        let uniq = format!(
+            "det-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        );
+        let tmp = std::env::temp_dir().join(format!("anix-det-say-{uniq}"));
+        let bots_dir = tmp.join("bots");
+        let work_dir = tmp.join("workspace");
+        let trig_cfg = tmp.join("triggers.toml");
+        std::fs::create_dir_all(&bots_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // A worker script that sleeps 30s so the Bot's session stays genuinely `busy`!
+        let busy_anix = tmp.join("busy-anix.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &busy_anix,
+                "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 30\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&busy_anix).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&busy_anix, perms).unwrap();
+        }
+
+        let card_file = work_dir.join("briefing.md");
+        std::fs::write(&card_file, "  # Morning Card\n  - Item A\n").unwrap();
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: work_dir.clone(),
+            anix_bin: Some(busy_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+        };
+
+        let store = BotStore::open(bots_dir.clone());
+        let mut bot = BotSpec::new(&uniq, "Deterministic Bot").unwrap();
+        bot.binding.cwd = Some(work_dir.clone());
+        let created_sess = engine
+            .create_session(workbench_proto::CreateSessionRequest {
+                title: Some("Det Bot Session".into()),
+                cwd: Some(work_dir.to_string_lossy().into_owned()),
+                policy: Some(ApprovalPolicy::Auto),
+                ..Default::default()
+            })
+            .expect("create bot session");
+        bot.session_id = Some(created_sess.session_id.clone());
+        store.save(&bot).unwrap();
+
+        // Start a long-running turn so `session_live_state.1 == true` (`busy`).
+        let _ = engine.submit_prompt(
+            workbench_host::PromptSubmission {
+                session_id: created_sess.session_id.clone(),
+                worker_id: None,
+                text: "keep busy".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: workbench_proto::PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            workbench_proto::PromptOrigin::Human,
+        );
+
+        let g_open = store
+            .create_goal(&uniq, BotGoal::new("Active rollout").unwrap())
+            .unwrap();
+        let g_done = store
+            .create_goal(&uniq, BotGoal::new("Already finished").unwrap())
+            .unwrap();
+        let _ = store.update_goal(
+            &uniq,
+            &g_done.id,
+            BotGoalPatch {
+                status: Some(BotGoalStatus::Done),
+                ..Default::default()
+            },
+        );
+
+        // 1. Deterministic `Say` with open goal + `also_wake_prompt`: delivers immediately while busy
+        //    AND enqueues a background `Wake` envelope.
+        let mut env_say = BotEnvelope::new(
+            uniq.clone(),
+            workbench_core::bots::BotEventKind::Timer,
+            workbench_core::bots::BotEventTrust::Owner,
+            "bot:schedule",
+            "On-time alert!",
+        );
+        env_say.action = BotTimerAction::Say {
+            text: "On-time alert!".into(),
+            title: Some("Timer Alert".into()),
+            level: Some("interrupt".into()),
+            goal_id: Some(g_open.id.clone()),
+            silent: false,
+            if_goal_open: Some(g_open.id.clone()),
+            also_wake_prompt: Some("Follow up asynchronously".into()),
+        };
+        let out_say =
+            super::bots::execute_deterministic_bot_timer(&state, &store, &bot, &env_say)
+                .expect("execute Say timer");
+        assert!(matches!(
+            out_say,
+            super::bots::DeterministicTimerOutcome::Delivered {
+                also_woke: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            store.pending_inbox_count(&uniq),
+            1,
+            "also_wake_prompt must enqueue follow-up Wake envelope"
+        );
+
+        // 2. Deterministic `Say` gated on closed goal: skipped cleanly (no extra message or wake).
+        let mut env_closed = BotEnvelope::new(
+            uniq.clone(),
+            workbench_core::bots::BotEventKind::Timer,
+            workbench_core::bots::BotEventTrust::Owner,
+            "bot:schedule",
+            "Should skip",
+        );
+        env_closed.action = BotTimerAction::Say {
+            text: "Should skip".into(),
+            title: None,
+            level: Some("ambient".into()),
+            goal_id: None,
+            silent: true,
+            if_goal_open: Some(g_done.id.clone()),
+            also_wake_prompt: Some("Should not wake".into()),
+        };
+        let out_closed =
+            super::bots::execute_deterministic_bot_timer(&state, &store, &bot, &env_closed)
+                .expect("execute closed-goal timer");
+        assert!(matches!(
+            out_closed,
+            super::bots::DeterministicTimerOutcome::SkippedGoalClosed { .. }
+        ));
+        assert_eq!(store.pending_inbox_count(&uniq), 1);
+
+        // 3. Deterministic `SayFile` resolves relative path against `bot.binding.cwd` and preserves
+        //    leading Markdown indentation; missing file skips cleanly without panicking.
+        let mut env_file = BotEnvelope::new(
+            uniq.clone(),
+            workbench_core::bots::BotEventKind::Timer,
+            workbench_core::bots::BotEventTrust::Owner,
+            "bot:schedule",
+            "[say-file] briefing.md",
+        );
+        env_file.action = BotTimerAction::SayFile {
+            path: "briefing.md".into(),
+            title: Some("Brief".into()),
+            level: Some("ambient".into()),
+            goal_id: None,
+            silent: true,
+            if_goal_open: None,
+            also_wake_prompt: None,
+        };
+        let out_file =
+            super::bots::execute_deterministic_bot_timer(&state, &store, &bot, &env_file)
+                .expect("execute SayFile timer");
+        assert!(matches!(
+            out_file,
+            super::bots::DeterministicTimerOutcome::Delivered {
+                also_woke: false,
+                ..
+            }
+        ));
+
+        let mut env_missing = env_file.clone();
+        env_missing.action = BotTimerAction::SayFile {
+            path: "does-not-exist.md".into(),
+            title: None,
+            level: None,
+            goal_id: None,
+            silent: true,
+            if_goal_open: None,
+            also_wake_prompt: None,
+        };
+        let out_missing =
+            super::bots::execute_deterministic_bot_timer(&state, &store, &bot, &env_missing)
+                .expect("missing file skips gracefully");
+        assert!(matches!(
+            out_missing,
+            super::bots::DeterministicTimerOutcome::SkippedInvalidContent { .. }
+        ));
+
+        // Verify both delivered messages entered `messages.jsonl`, `unread_count == 2`, AND `timeline.jsonl` (`bot_pure`)!
+        let summary = store.message_summary(&uniq);
+        assert_eq!(summary.unread_count, 2);
+        let pure_snap = engine
+            .get_session_snapshot_no_focus(
+                &created_sess.session_id,
+                SnapshotOptions {
+                    view: TimelineView::BotPure,
+                    ..Default::default()
+                },
+            )
+            .expect("bot_pure snapshot");
+        let bot_say_texts: Vec<String> = pure_snap
+            .timeline
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                TimelineItemKind::BotSay { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bot_say_texts,
+            vec!["On-time alert!", "  # Morning Card\n  - Item A"]
+        );
+
+        // 4. Unified `TriggerTarget::BotSay` via HTTP (`PUT /api/triggers`, `POST .../run`,
+        //    `POST /api/hooks/{slug}`) + `POST /api/bots/{id}/timers`!
+        let prev_bots_env = std::env::var_os("ANIX_BOTS_DIR");
+        let prev_trig_env = std::env::var_os("ANIX_TRIGGERS_CONFIG");
+        unsafe {
+            std::env::set_var("ANIX_BOTS_DIR", &bots_dir);
+            std::env::set_var("ANIX_TRIGGERS_CONFIG", &trig_cfg);
+        }
+
+        let app = build_router(state.clone());
+
+        // 4a. `POST /api/bots/{id}/timers` creates a `Say` timer cleanly
+        let timer_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/bots/{uniq}/timers"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "delay_secs": 300,
+                            "action": {
+                                "kind": "say",
+                                "text": "Scheduled HTTP say",
+                                "level": "ambient",
+                                "silent": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timer_resp.status(), axum::http::StatusCode::CREATED);
+
+        // 4b. `PUT /api/triggers/det-hook` targeting `bot_say` with webhook + `if_goal_open`
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/triggers/det-hook")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "target_kind": "bot_say",
+                            "bot_id": uniq,
+                            "text": "Webhook direct say!",
+                            "title": "Hook",
+                            "level": "ambient",
+                            "silent": true,
+                            "if_goal_open": g_open.id,
+                            "webhook_slug": "det-say-hook"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), axum::http::StatusCode::OK);
+        let put_bytes = axum::body::to_bytes(put_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let put_json: serde_json::Value = serde_json::from_slice(&put_bytes).unwrap();
+        let secret = put_json["webhook_secret"].as_str().expect("webhook_secret").to_owned();
+        assert_eq!(put_json["trigger"]["target_kind"], "bot_say");
+
+        // 4c. Fire via webhook `POST /api/hooks/det-say-hook` -> delivers immediately via `deliver_bot_say_internal`!
+        let hook_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hooks/det-say-hook")
+                    .header("x-anix-webhook-secret", secret.as_str())
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hook_resp.status(), axum::http::StatusCode::OK);
+        let hook_bytes = axum::body::to_bytes(hook_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let hook_json: serde_json::Value = serde_json::from_slice(&hook_bytes).unwrap();
+        assert_eq!(hook_json["target_kind"], "bot_say");
+        assert_eq!(hook_json["delivered"], true);
+
+        // 4d. Close `g_open` and re-fire via manual run -> skipped (`goal_closed`)!
+        let _ = store.update_goal(
+            &uniq,
+            &g_open.id,
+            BotGoalPatch {
+                status: Some(BotGoalStatus::Done),
+                ..Default::default()
+            },
+        );
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/triggers/det-hook/run")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), axum::http::StatusCode::OK);
+        let run_bytes = axum::body::to_bytes(run_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let run_json: serde_json::Value = serde_json::from_slice(&run_bytes).unwrap();
+        assert_eq!(run_json["delivered"], false);
+        assert!(
+            run_json["skipped_reason"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("goal_closed:")
+        );
+
+        // Confirm total delivered BotSay count on timeline is 3 (Say + SayFile + Webhook BotSay).
+        let pure_after = engine
+            .get_session_snapshot_no_focus(
+                &created_sess.session_id,
+                SnapshotOptions {
+                    view: TimelineView::BotPure,
+                    ..Default::default()
+                },
+            )
+            .expect("bot_pure after webhook");
+        let bot_say_after: Vec<String> = pure_after
+            .timeline
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                TimelineItemKind::BotSay { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bot_say_after,
+            vec![
+                "On-time alert!",
+                "  # Morning Card\n  - Item A",
+                "Webhook direct say!"
+            ]
+        );
+
+        unsafe {
+            match prev_bots_env {
+                Some(v) => std::env::set_var("ANIX_BOTS_DIR", v),
+                None => std::env::remove_var("ANIX_BOTS_DIR"),
+            }
+            match prev_trig_env {
+                Some(v) => std::env::set_var("ANIX_TRIGGERS_CONFIG", v),
+                None => std::env::remove_var("ANIX_TRIGGERS_CONFIG"),
+            }
+        }
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

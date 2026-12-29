@@ -387,7 +387,7 @@ pub fn trigger_workflow_run(
 
     let (script_path, entry_cwd) = match entry.effective_target()? {
         TriggerTarget::Workflow { path, cwd } => (path, cwd),
-        TriggerTarget::Bot { bot_id, .. } => {
+        TriggerTarget::Bot { bot_id, .. } | TriggerTarget::BotSay { bot_id, .. } => {
             return Err(format!(
                 "trigger `{workflow_name}` targets bot `{bot_id}`, not a workflow script"
             ));

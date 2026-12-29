@@ -215,8 +215,10 @@ pub(super) async fn sync_peer_store_with_peers(
                                     let keys: Vec<String> =
                                         applied_records.iter().map(|r| r.key.clone()).collect();
                                     state.cluster_events.notify_store_changed(&ns, &keys);
+                                    let st_trig = state.clone();
                                     tokio::task::spawn_blocking(move || {
                                         super::triggers::trigger_store_events_for_records(
+                                            Some(&st_trig),
                                             &applied_records,
                                             "peer_sync",
                                             None,
@@ -440,8 +442,10 @@ pub(super) async fn api_store_put_record(
                 });
             }
             let trig_rec = rec.clone();
+            let st_trig = state.clone();
             tokio::task::spawn_blocking(move || {
                 super::triggers::trigger_store_events_for_records(
+                    Some(&st_trig),
                     &[trig_rec],
                     "local_put",
                     source_wf.as_deref(),
@@ -492,8 +496,10 @@ pub(super) async fn api_store_delete_record(
                 });
             }
             let trig_rec = rec.clone();
+            let st_trig = state.clone();
             tokio::task::spawn_blocking(move || {
                 super::triggers::trigger_store_events_for_records(
+                    Some(&st_trig),
                     &[trig_rec],
                     "local_delete",
                     source_wf.as_deref(),
@@ -611,8 +617,10 @@ pub(super) async fn api_store_peer_merge(
                 state
                     .cluster_events
                     .notify_store_changed(&outcome.ns, &keys);
+                let st_trig = state.clone();
                 tokio::task::spawn_blocking(move || {
                     super::triggers::trigger_store_events_for_records(
+                        Some(&st_trig),
                         &applied_records,
                         "peer_merge",
                         None,

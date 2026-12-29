@@ -569,7 +569,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/bots/{id}/wake", post(api_wake_bot))
         .route("/api/bots/{id}/send", post(api_send_bot_local))
-        .route("/api/bots/{id}/timers", get(api_list_bot_timers))
+        .route(
+            "/api/bots/{id}/timers",
+            get(api_list_bot_timers).post(api_create_bot_timer),
+        )
         .route("/api/bots/{id}/timers/{timer_id}", delete(api_cancel_bot_timer))
         .route("/api/bots/{id}/outbox", post(api_bot_outbox))
         .route("/api/bot-requests", get(api_list_all_bot_requests))
@@ -779,6 +782,6 @@ pub use bots::run_bot_supervisor_loop;
 pub use config::run_cluster_config_autosync_loop;
 pub use send_outbox::run_send_outbox_loop;
 pub use store::run_peer_store_autosync_loop;
-pub use triggers::run_trigger_scheduler_loop;
+pub use triggers::{run_trigger_scheduler_loop, run_trigger_scheduler_loop_with_state};
 pub use wakeup::{run_delegated_parent_wakeup_loop, run_remote_subagent_pull_loop};
 pub use workflows::{handle_hive_workflow_trigger, run_workflow_supervisor_loop};

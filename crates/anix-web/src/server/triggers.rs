@@ -26,7 +26,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use workbench_core::bots::{BotEnvelope, BotEventKind, BotEventTrust, BotStore, validate_bot_id};
+use workbench_core::bots::{
+    BotEnvelope, BotEventKind, BotEventTrust, BotStore, BotTimerAction, validate_bot_id,
+};
 
 use super::authz::{require_admin, resolve_principal};
 use super::{AppState, TokenQuery, check_auth, json_err, verified_audit_caller};
@@ -40,6 +42,13 @@ pub(super) enum TriggerDispatchOutcome {
         event_id: String,
         enqueued: bool,
         deduplicated: bool,
+    },
+    BotSay {
+        bot_id: String,
+        message_id: Option<String>,
+        delivered: bool,
+        deduplicated: bool,
+        skipped_reason: Option<String>,
     },
 }
 
@@ -72,6 +81,23 @@ impl TriggerDispatchOutcome {
                 "enqueued": enqueued,
                 "deduplicated": deduplicated,
             }),
+            Self::BotSay {
+                bot_id,
+                message_id,
+                delivered,
+                deduplicated,
+                skipped_reason,
+            } => serde_json::json!({
+                "ok": true,
+                "trigger": trigger_name,
+                "target_kind": "bot_say",
+                "bot_id": bot_id,
+                "message_id": message_id,
+                "status": if *deduplicated { "deduplicated" } else if *delivered { "delivered" } else { "skipped" },
+                "delivered": delivered,
+                "deduplicated": deduplicated,
+                "skipped_reason": skipped_reason,
+            }),
         }
     }
 
@@ -95,14 +121,16 @@ impl TriggerDispatchOutcome {
                     StatusCode::ACCEPTED
                 }
             }
+            Self::BotSay { .. } => StatusCode::OK,
         }
     }
 }
 
 /// Dispatch a centralized trigger entry (`cron`, `once`, `webhook`, `store`, `hive`) to its
-/// target (`Workflow` script or Always-On `Bot` Maildir inbox).
+/// target (`Workflow` script, Always-On `Bot` wakeup, or zero-LLM `BotSay` direct delivery).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_trigger_entry(
+    state: Option<&AppState>,
     run_store: &RunStore,
     trigger_name: &str,
     entry: &WorkflowTriggerEntry,
@@ -177,6 +205,136 @@ pub(super) fn dispatch_trigger_entry(
                 enqueued,
                 deduplicated: !enqueued,
             })
+        }
+        TriggerTarget::BotSay {
+            bot_id,
+            text,
+            file,
+            title,
+            level,
+            goal_id,
+            silent,
+            if_goal_open,
+        } => {
+            let clean_bot = validate_bot_id(&bot_id)?;
+            let bot_store = BotStore::open_default();
+            let bot = bot_store.load(&clean_bot)?;
+            if !bot.enabled {
+                return Ok(TriggerDispatchOutcome::BotSay {
+                    bot_id: clean_bot,
+                    message_id: None,
+                    delivered: false,
+                    deduplicated: false,
+                    skipped_reason: Some("bot_disabled".to_owned()),
+                });
+            }
+            if let Some(gid) = if_goal_open
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !super::bots::is_bot_goal_open(&bot_store, &clean_bot, gid)
+            {
+                return Ok(TriggerDispatchOutcome::BotSay {
+                    bot_id: clean_bot,
+                    message_id: None,
+                    delivered: false,
+                    deduplicated: false,
+                    skipped_reason: Some(format!("goal_closed:{gid}")),
+                });
+            }
+            if let Some(key) = dedup_scope_key.map(str::trim).filter(|s| !s.is_empty())
+                && !bot_store.check_and_record_dedup_key(&clean_bot, key)
+            {
+                return Ok(TriggerDispatchOutcome::BotSay {
+                    bot_id: clean_bot,
+                    message_id: None,
+                    delivered: false,
+                    deduplicated: true,
+                    skipped_reason: None,
+                });
+            }
+
+            let resolved_text = if let Some(ref fpath) = file {
+                match super::bots::resolve_deterministic_say_file(
+                    &bot,
+                    &fpath.to_string_lossy(),
+                ) {
+                    Ok(content) => content,
+                    Err(reason) => {
+                        eprintln!(
+                            "warn: trigger `{trigger_name}` BotSay file skipped for `{clean_bot}`: {reason}"
+                        );
+                        return Ok(TriggerDispatchOutcome::BotSay {
+                            bot_id: clean_bot,
+                            message_id: None,
+                            delivered: false,
+                            deduplicated: false,
+                            skipped_reason: Some(reason),
+                        });
+                    }
+                }
+            } else {
+                let cleaned = text.trim_end_matches(['\r', '\n']);
+                if cleaned.trim().is_empty() {
+                    return Ok(TriggerDispatchOutcome::BotSay {
+                        bot_id: clean_bot,
+                        message_id: None,
+                        delivered: false,
+                        deduplicated: false,
+                        skipped_reason: Some("empty_text".to_owned()),
+                    });
+                }
+                cleaned.to_owned()
+            };
+
+            if let Some(app_state) = state {
+                let res = super::bots::deliver_bot_say_internal(
+                    app_state,
+                    &bot_store,
+                    &bot,
+                    &resolved_text,
+                    title.as_deref(),
+                    level.as_deref(),
+                    goal_id.as_deref(),
+                    silent,
+                )?;
+                Ok(TriggerDispatchOutcome::BotSay {
+                    bot_id: clean_bot,
+                    message_id: Some(res.message.id),
+                    delivered: true,
+                    deduplicated: false,
+                    skipped_reason: None,
+                })
+            } else {
+                // Fallback when invoked without `AppState` (e.g. standalone Hive callback):
+                // enqueue a zero-LLM deterministic `Say` envelope so `run_bot_supervisor_loop`
+                // executes `deliver_bot_say_internal` immediately with full timeline + SSE sync.
+                let mut env = BotEnvelope::new(
+                    clean_bot.clone(),
+                    BotEventKind::Timer,
+                    BotEventTrust::System,
+                    format!("trigger:{trigger_name}"),
+                    resolved_text.clone(),
+                );
+                env.action = BotTimerAction::Say {
+                    text: resolved_text,
+                    title,
+                    level,
+                    goal_id,
+                    silent,
+                    if_goal_open,
+                    also_wake_prompt: None,
+                };
+                let _ = bot_store.enqueue_event(&env)?;
+                super::bots::bot_supervisor_notify().notify_one();
+                Ok(TriggerDispatchOutcome::BotSay {
+                    bot_id: clean_bot,
+                    message_id: Some(env.id),
+                    delivered: true,
+                    deduplicated: false,
+                    skipped_reason: None,
+                })
+            }
         }
     }
 }
@@ -288,7 +446,11 @@ fn next_store_debounce_sleep(now: Instant, default_max: Duration) -> Duration {
 
 /// Extract due (or all, when `force_all == true`) debounced batches at `now` and dispatch them
 /// against the live trigger registry. Returns the number of batches dispatched.
-pub(super) fn flush_due_store_debounce_batches_at(now: Instant, force_all: bool) -> usize {
+pub(super) fn flush_due_store_debounce_batches_at(
+    state: Option<&AppState>,
+    now: Instant,
+    force_all: bool,
+) -> usize {
     let due: Vec<(String, PendingStoreBatch)> = {
         let Ok(mut map) = store_debounce_buffer().lock() else {
             return 0;
@@ -332,6 +494,7 @@ pub(super) fn flush_due_store_debounce_batches_at(now: Instant, force_all: bool)
             continue;
         }
         if dispatch_store_trigger_batch(
+            state,
             &run_store,
             &trig_name,
             entry,
@@ -346,7 +509,9 @@ pub(super) fn flush_due_store_debounce_batches_at(now: Instant, force_all: bool)
     dispatched
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_store_trigger_batch(
+    state: Option<&AppState>,
     run_store: &RunStore,
     trig_name: &str,
     entry: &WorkflowTriggerEntry,
@@ -417,6 +582,7 @@ fn dispatch_store_trigger_batch(
     );
 
     dispatch_trigger_entry(
+        state,
         run_store,
         trig_name,
         entry,
@@ -430,12 +596,18 @@ fn dispatch_store_trigger_batch(
     .is_ok()
 }
 
-/// Dedicated first-class Trigger Scheduler daemon loop.
-///
-/// Independently evaluates centralized UTC Cron schedules, one-shot `once` triggers, and due
-/// debounced PeerStore batches from `~/.config/anix/triggers.toml` (falling back to legacy
-/// `workflows.toml`) and dispatches cleanly to either a `Bot` or a `Workflow` target.
+/// Dedicated first-class Trigger Scheduler daemon loop (legacy signature without `AppState`).
 pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
+    run_trigger_scheduler_loop_with_state(None, shutdown).await;
+}
+
+/// Dedicated first-class Trigger Scheduler daemon loop with full [`AppState`] so zero-LLM
+/// `TriggerTarget::BotSay` deliveries write `messages.jsonl`, `timeline.jsonl`, SSE, and Outbox
+/// notifications directly through `deliver_bot_say_internal`.
+pub async fn run_trigger_scheduler_loop_with_state(
+    state: Option<AppState>,
+    shutdown: Arc<AtomicBool>,
+) {
     let run_store = RunStore::open_default();
     let mut last_cron_minute: i64 = -1;
 
@@ -448,11 +620,11 @@ pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
             }
         }
         if shutdown.load(Ordering::Acquire) {
-            let _ = flush_due_store_debounce_batches_at(Instant::now(), true);
+            let _ = flush_due_store_debounce_batches_at(state.as_ref(), Instant::now(), true);
             break;
         }
 
-        let _ = flush_due_store_debounce_batches_at(Instant::now(), false);
+        let _ = flush_due_store_debounce_batches_at(state.as_ref(), Instant::now(), false);
 
         let now_unix = workbench_proto::now_unix_secs();
         let cur_minute = now_unix.div_euclid(60);
@@ -477,6 +649,7 @@ pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
                 {
                     let dedup = format!("cron:{name}:{cur_minute}");
                     let _ = dispatch_trigger_entry(
+                        state.as_ref(),
                         &run_store,
                         name,
                         entry,
@@ -501,6 +674,7 @@ pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
             if now_unix >= due {
                 let dedup = format!("once:{name}:{due}");
                 let _ = dispatch_trigger_entry(
+                    state.as_ref(),
                     &run_store,
                     name,
                     entry,
@@ -527,6 +701,7 @@ pub async fn run_trigger_scheduler_loop(shutdown: Arc<AtomicBool>) {
 /// registry whose `(namespace, key_prefix, include_deletes)` filter matches newly persisted
 /// `PeerStore` records.
 pub(super) fn trigger_store_events_for_records(
+    state: Option<&AppState>,
     records: &[workbench_core::peer_store::StoreRecord],
     source: &str,
     source_workflow: Option<&str>,
@@ -579,6 +754,7 @@ pub(super) fn trigger_store_events_for_records(
         } else {
             let raw_count = matched.len() as u64;
             let _ = dispatch_store_trigger_batch(
+                state,
                 &run_store,
                 trig_name,
                 entry,
@@ -626,6 +802,29 @@ pub(super) fn format_unified_trigger_redacted(
                 "kind": "bot",
                 "bot_id": bot_id,
                 "prompt": prompt,
+            }),
+        ),
+        Ok(TriggerTarget::BotSay {
+            bot_id,
+            text,
+            file,
+            title,
+            level,
+            goal_id,
+            silent,
+            if_goal_open,
+        }) => (
+            "bot_say",
+            serde_json::json!({
+                "kind": "bot_say",
+                "bot_id": bot_id,
+                "text": text,
+                "file": file,
+                "title": title,
+                "level": level,
+                "goal_id": goal_id,
+                "silent": silent,
+                "if_goal_open": if_goal_open,
             }),
         ),
         Ok(TriggerTarget::Workflow { path, cwd }) => (
@@ -708,8 +907,13 @@ pub(super) async fn api_list_triggers(
         .iter()
         .filter(|(_, e)| {
             if let Some(ref tf) = target_filter {
-                let kind = if e.is_bot_target() { "bot" } else { "workflow" };
-                if kind != tf.as_str() {
+                let matches_target = match tf.as_str() {
+                    "bot" => e.is_bot_target(),
+                    "bot_say" => e.is_bot_say_target(),
+                    "workflow" => !e.is_bot_target(),
+                    _ => false,
+                };
+                if !matches_target {
                     return false;
                 }
             }
@@ -743,6 +947,7 @@ pub(super) async fn api_list_triggers(
                 "created_at_unix": tm.created_at_unix,
                 "source": tm.source,
                 "prompt": tm.prompt,
+                "action": tm.action,
             }));
         }
     }
@@ -787,19 +992,28 @@ pub(super) async fn api_run_trigger_now(
         return json_err(StatusCode::NOT_FOUND, format!("trigger `{name}` not found"));
     };
     let run_store = RunStore::open_default();
-    match dispatch_trigger_entry(
-        &run_store,
-        name,
-        entry,
-        "manual",
-        BTreeMap::new(),
-        None,
-        None,
-        None,
-        entry.max_policy.clone(),
-    ) {
-        Ok(outcome) => (outcome.http_status(), Json(outcome.to_json(name))).into_response(),
-        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    let state_c = state.clone();
+    let name_c = name.to_owned();
+    let entry_c = entry.clone();
+    match tokio::task::spawn_blocking(move || {
+        dispatch_trigger_entry(
+            Some(&state_c),
+            &run_store,
+            &name_c,
+            &entry_c,
+            "manual",
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+            entry_c.max_policy.clone(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => (outcome.http_status(), Json(outcome.to_json(name))).into_response(),
+        Ok(Err(err)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -817,12 +1031,33 @@ pub(super) struct UpsertTriggerRequest {
     path: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
-    /// Bot identifier (required for `bot` targets).
+    /// Bot identifier (required for `bot` and `bot_say` targets).
     #[serde(default)]
     bot_id: Option<String>,
     /// Prompt text delivered when a `bot` trigger fires.
     #[serde(default)]
     prompt: Option<String>,
+    /// Direct text message for `bot_say` targets.
+    #[serde(default)]
+    text: Option<String>,
+    /// Optional workspace/absolute file path for `bot_say` targets.
+    #[serde(default)]
+    file: Option<String>,
+    /// Optional Outbox/chat title for `bot_say` targets.
+    #[serde(default)]
+    title: Option<String>,
+    /// Optional Outbox attention level (`ambient` | `digest` | `interrupt`) for `bot_say` targets.
+    #[serde(default)]
+    level: Option<String>,
+    /// Optional linked goal ID for `bot_say` targets.
+    #[serde(default)]
+    goal_id: Option<String>,
+    /// Suppress Outbox notification for `bot_say` targets.
+    #[serde(default)]
+    silent: bool,
+    /// Optional condition: only deliver `bot_say` if this goal is still open.
+    #[serde(default)]
+    if_goal_open: Option<String>,
     #[serde(default = "default_true")]
     enabled: bool,
     /// Optional 5-field UTC cron expression.
@@ -954,6 +1189,83 @@ pub(super) async fn api_put_trigger(
                 Some(TriggerTarget::Bot { bot_id, prompt }),
             )
         }
+        "bot_say" => {
+            let raw_bot = req
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.as_ref().and_then(|e| e.bot_id()));
+            let Some(raw_bot) = raw_bot else {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "bot_say trigger requires `bot_id`",
+                );
+            };
+            let bot_id = match validate_bot_id(raw_bot) {
+                Ok(id) => id,
+                Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+            };
+            let bot_store = BotStore::open_default();
+            if bot_store.load(&bot_id).is_err() {
+                return json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("bot `{bot_id}` does not exist"),
+                );
+            }
+            let text = req
+                .text
+                .or(req.prompt)
+                .unwrap_or_default()
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            let file = req
+                .file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if text.trim().is_empty() && file.is_none() {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "bot_say trigger requires non-empty `text` or `file`",
+                );
+            }
+            (
+                PathBuf::new(),
+                None,
+                Some(TriggerTarget::BotSay {
+                    bot_id,
+                    text,
+                    file,
+                    title: req
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    level: req
+                        .level
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    goal_id: req
+                        .goal_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    silent: req.silent,
+                    if_goal_open: req
+                        .if_goal_open
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                }),
+            )
+        }
         "workflow" => {
             let raw_path = req
                 .path
@@ -990,7 +1302,7 @@ pub(super) async fn api_put_trigger(
         other => {
             return json_err(
                 StatusCode::BAD_REQUEST,
-                format!("invalid target_kind `{other}` (expected `bot` or `workflow`)"),
+                format!("invalid target_kind `{other}` (expected `bot`, `bot_say`, or `workflow`)"),
             );
         }
     };
@@ -1290,6 +1602,7 @@ pub(super) async fn api_delete_trigger(
 /// Authenticates via constant-time shared secret or `X-Hub-Signature-256` HMAC-SHA256 and routes
 /// cleanly to either a Workflow script or an Always-On Bot Maildir inbox.
 pub(super) async fn api_unified_webhook(
+    State(state): State<AppState>,
     Path(raw_slug): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -1355,19 +1668,30 @@ pub(super) async fn api_unified_webhook(
     let dedup_key = delivery_id.map(|d| format!("webhook:{slug}:{d}"));
 
     let store = RunStore::open_default();
-    match dispatch_trigger_entry(
-        &store,
-        trig_name,
-        entry,
-        "webhook",
-        BTreeMap::new(),
-        Some(body.to_vec()),
-        None,
-        dedup_key.as_deref(),
-        entry.max_policy.clone(),
-    ) {
-        Ok(outcome) => (outcome.http_status(), Json(outcome.to_json(trig_name))).into_response(),
-        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    let state_c = state.clone();
+    let trig_name_c = trig_name.to_owned();
+    let entry_c = entry.clone();
+    let body_vec = body.to_vec();
+    let dedup_c = dedup_key.clone();
+    match tokio::task::spawn_blocking(move || {
+        dispatch_trigger_entry(
+            Some(&state_c),
+            &store,
+            &trig_name_c,
+            &entry_c,
+            "webhook",
+            BTreeMap::new(),
+            Some(body_vec),
+            None,
+            dedup_c.as_deref(),
+            entry_c.max_policy.clone(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => (outcome.http_status(), Json(outcome.to_json(trig_name))).into_response(),
+        Ok(Err(err)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 

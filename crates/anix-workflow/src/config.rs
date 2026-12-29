@@ -19,7 +19,11 @@ pub const WORKFLOWS_CONFIG_VERSION: u32 = 1;
 pub const ENV_WF_CONFIG: &str = "ANIX_WF_CONFIG";
 pub const ENV_TRIGGERS_CONFIG: &str = "ANIX_TRIGGERS_CONFIG";
 
-/// Target invoked when a centralized trigger fires (Workflow script OR Always-On Bot).
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+/// Target invoked when a centralized trigger fires (Workflow script, Bot Wakeup, or Direct Bot Say).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriggerTarget {
@@ -34,6 +38,24 @@ pub enum TriggerTarget {
         bot_id: String,
         #[serde(default)]
         prompt: String,
+    },
+    /// Deterministic zero-LLM direct `bot say` delivery to a Bot's chat stream & Outbox.
+    BotSay {
+        bot_id: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false_bool")]
+        silent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_goal_open: Option<String>,
     },
 }
 
@@ -327,12 +349,20 @@ impl WorkflowTriggerEntry {
     }
 
     pub fn is_bot_target(&self) -> bool {
-        matches!(self.target, Some(TriggerTarget::Bot { .. }))
+        matches!(
+            self.target,
+            Some(TriggerTarget::Bot { .. } | TriggerTarget::BotSay { .. })
+        )
+    }
+
+    pub fn is_bot_say_target(&self) -> bool {
+        matches!(self.target, Some(TriggerTarget::BotSay { .. }))
     }
 
     pub fn bot_id(&self) -> Option<&str> {
         match self.target {
-            Some(TriggerTarget::Bot { ref bot_id, .. }) => Some(bot_id.as_str()),
+            Some(TriggerTarget::Bot { ref bot_id, .. })
+            | Some(TriggerTarget::BotSay { ref bot_id, .. }) => Some(bot_id.as_str()),
             _ => None,
         }
     }
@@ -907,6 +937,34 @@ mod tests {
                 max_policy: None,
             },
         );
+        cfg.workflows.insert(
+            "bot-morning-say".into(),
+            WorkflowTriggerEntry {
+                path: PathBuf::new(),
+                cwd: None,
+                target: Some(TriggerTarget::BotSay {
+                    bot_id: "ops-watchdog".into(),
+                    text: "Morning check-in!".into(),
+                    file: None,
+                    title: Some("Daily".into()),
+                    level: Some("ambient".into()),
+                    goal_id: None,
+                    silent: false,
+                    if_goal_open: Some("g_morning".into()),
+                }),
+                enabled: true,
+                schedule: Some("0 9 * * *".into()),
+                fire_at_unix: None,
+                fired_at_unix: None,
+                concurrency: ConcurrencyPolicy::Skip,
+                missed_trigger: MissedTriggerPolicy::Skip,
+                webhook: None,
+                hive: None,
+                store: None,
+                default_inputs: BTreeMap::new(),
+                max_policy: None,
+            },
+        );
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let back: WorkflowsConfig = toml::from_str(&raw).unwrap();
         assert_eq!(back.workflows["gpu-watcher"].store.as_ref(), Some(&s1));
@@ -918,6 +976,23 @@ mod tests {
         assert!(matches!(
             back.workflows["bot-morning"].effective_target().unwrap(),
             TriggerTarget::Bot { ref bot_id, .. } if bot_id == "ops-watchdog"
+        ));
+        assert!(back.workflows["bot-morning-say"].is_bot_target());
+        assert!(back.workflows["bot-morning-say"].is_bot_say_target());
+        assert_eq!(
+            back.workflows["bot-morning-say"].bot_id(),
+            Some("ops-watchdog")
+        );
+        assert!(matches!(
+            back.workflows["bot-morning-say"].effective_target().unwrap(),
+            TriggerTarget::BotSay {
+                ref bot_id,
+                ref text,
+                ref if_goal_open,
+                ..
+            } if bot_id == "ops-watchdog"
+                && text == "Morning check-in!"
+                && if_goal_open.as_deref() == Some("g_morning")
         ));
     }
 }

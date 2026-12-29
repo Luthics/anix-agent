@@ -416,6 +416,77 @@ impl BotEventTrust {
     }
 }
 
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+/// Deterministic action executed when a scheduled [`BotEnvelope`] fires.
+///
+/// Defaults to [`BotTimerAction::Wake`] so legacy serialized envelopes omitting `action` stay
+/// 100% backward-compatible.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotTimerAction {
+    /// Standard wakeup: inject the envelope prompt into the Bot's ACP/LLM session.
+    #[default]
+    Wake,
+    /// Deterministic direct `bot say` delivery (0 LLM calls, never blocked by `busy`).
+    Say {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false_bool")]
+        silent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_goal_open: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        also_wake_prompt: Option<String>,
+    },
+    /// Deterministic direct `bot say` reading UTF-8 text from a workspace/absolute file
+    /// (0 LLM calls, 256 KiB cap, never blocked by `busy`).
+    SayFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false_bool")]
+        silent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_goal_open: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        also_wake_prompt: Option<String>,
+    },
+}
+
+impl BotTimerAction {
+    pub fn is_wake(&self) -> bool {
+        matches!(self, Self::Wake)
+    }
+
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Say { .. } => "say",
+            Self::SayFile { .. } => "say_file",
+        }
+    }
+
+    pub fn summary_text(&self, fallback_prompt: &str) -> String {
+        match self {
+            Self::Wake => fallback_prompt.to_owned(),
+            Self::Say { text, .. } => text.clone(),
+            Self::SayFile { path, .. } => format!("file: {path}"),
+        }
+    }
+}
+
 /// Crash-safe Maildir event envelope queued for a `Bot` (`inbox/{scheduled,new,cur,done}/*.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotEnvelope {
@@ -432,6 +503,8 @@ pub struct BotEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fire_at_unix: Option<i64>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "BotTimerAction::is_wake")]
+    pub action: BotTimerAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -459,6 +532,7 @@ impl BotEnvelope {
             created_at_unix: now_unix_secs(),
             fire_at_unix: None,
             prompt: prompt.into(),
+            action: BotTimerAction::Wake,
             payload: None,
             dedup_key: None,
             in_reply_to: None,
@@ -1043,6 +1117,19 @@ impl BotStore {
         true
     }
 
+    /// Public idempotency dedup-ring check (e.g. for deterministic `TriggerTarget::BotSay`).
+    /// Returns `true` when `key` is new and recorded; `false` when already seen.
+    pub fn check_and_record_dedup_key(&self, bot_id: &str, key: &str) -> bool {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return false;
+        };
+        if key.trim().is_empty() {
+            return true;
+        }
+        let _ = self.ensure_bot_layout(&clean);
+        self.check_and_record_dedup(&clean, key.trim())
+    }
+
     /// Atomically enqueue an event envelope into `inbox/new/` (or `inbox/scheduled/` if `fire_at_unix`
     /// is in the future). Returns `Ok(false)` when suppressed by `dedup_key`.
     pub fn enqueue_event(&self, env: &BotEnvelope) -> Result<bool, String> {
@@ -1122,6 +1209,19 @@ impl BotStore {
         prompt: String,
         source: String,
     ) -> Result<BotEnvelope, String> {
+        self.schedule_timer_with_action(bot_id, fire_at_unix, prompt, source, BotTimerAction::Wake)
+    }
+
+    /// Schedule a one-shot future timer with an explicit [`BotTimerAction`] (`Wake`, `Say`, or
+    /// `SayFile`). Enforces [`MAX_PENDING_TIMERS_PER_BOT`].
+    pub fn schedule_timer_with_action(
+        &self,
+        bot_id: &str,
+        fire_at_unix: i64,
+        prompt: String,
+        source: String,
+        action: BotTimerAction,
+    ) -> Result<BotEnvelope, String> {
         let clean = validate_bot_id(bot_id)?;
         let pending = self.list_timers(&clean);
         if pending.len() >= MAX_PENDING_TIMERS_PER_BOT {
@@ -1130,10 +1230,45 @@ impl BotStore {
                 pending.len()
             ));
         }
-        let mut env = BotEnvelope::new(clean, BotEventKind::Timer, BotEventTrust::Owner, source, prompt);
+        let mut env =
+            BotEnvelope::new(clean, BotEventKind::Timer, BotEventTrust::Owner, source, prompt);
         env.fire_at_unix = Some(fire_at_unix);
+        env.action = action;
         self.enqueue_event(&env)?;
         Ok(env)
+    }
+
+    /// Parse the leading `<fire_at_unix:020>_` prefix from an `inbox/scheduled/` filename without
+    /// opening or reading the JSON file.
+    fn parse_scheduled_filename_ts(file_name: &str) -> Option<i64> {
+        let (ts_part, _) = file_name.split_once('_')?;
+        ts_part.parse::<i64>().ok()
+    }
+
+    /// O(1)-read lookup of the earliest `fire_at_unix` pending in `inbox/scheduled/` by inspecting
+    /// only directory entry filename prefixes (`<fire_at_unix:020>_ev_...json`), performing ZERO
+    /// JSON file reads.
+    pub fn earliest_scheduled_fire_at(&self, bot_id: &str) -> Option<i64> {
+        let clean = validate_bot_id(bot_id).ok()?;
+        let sched_dir = self.inbox_dir(&clean).join("scheduled");
+        let entries = fs::read_dir(&sched_dir).ok()?;
+        let mut earliest: Option<i64> = None;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(".json") {
+                continue;
+            }
+            if let Some(ts) = Self::parse_scheduled_filename_ts(name_str) {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        }
+        earliest
     }
 
     /// List pending future timers in `inbox/scheduled/` sorted chronologically.
@@ -1203,6 +1338,12 @@ impl BotStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
+            if let Some(fname_str) = path.file_name().and_then(|s| s.to_str())
+                && let Some(ts_prefix) = Self::parse_scheduled_filename_ts(fname_str)
+                && ts_prefix > now_unix
+            {
+                continue;
+            }
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
@@ -1217,6 +1358,110 @@ impl BotStore {
             }
         }
         promoted
+    }
+
+    /// Process all due timers in `inbox/scheduled/` (`fire_at_unix <= now_unix`), separating:
+    /// - `BotTimerAction::Wake` -> promoted atomically into `inbox/new/` (returned count `.0`);
+    /// - `BotTimerAction::Say` / `SayFile` -> claimed atomically into `inbox/cur/` (returned vec `.1`)
+    ///   so deterministic deliveries run immediately with 0 LLM calls even while the bot is busy.
+    pub fn claim_due_scheduled_timers(
+        &self,
+        bot_id: &str,
+        now_unix: i64,
+    ) -> (usize, Vec<(PathBuf, BotEnvelope)>) {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return (0, Vec::new());
+        };
+        let inbox = self.inbox_dir(&clean);
+        let sched_dir = inbox.join("scheduled");
+        let new_dir = inbox.join("new");
+        let cur_dir = inbox.join("cur");
+        let Ok(entries) = fs::read_dir(&sched_dir) else {
+            return (0, Vec::new());
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+
+        let mut promoted_wakes = 0usize;
+        let mut claimed_deterministic = Vec::new();
+        for path in paths {
+            let Some(fname) = path.file_name() else {
+                continue;
+            };
+            if let Some(fname_str) = fname.to_str()
+                && let Some(ts_prefix) = Self::parse_scheduled_filename_ts(fname_str)
+                && ts_prefix > now_unix
+            {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_str::<BotEnvelope>(&raw) else {
+                continue;
+            };
+            if env.fire_at_unix.unwrap_or(0) > now_unix {
+                continue;
+            }
+            if env.action.is_wake() {
+                if fs::rename(&path, new_dir.join(fname)).is_ok() {
+                    promoted_wakes += 1;
+                }
+            } else {
+                let dest = cur_dir.join(fname);
+                if fs::rename(&path, &dest).is_ok() {
+                    claimed_deterministic.push((dest, env));
+                }
+            }
+        }
+        (promoted_wakes, claimed_deterministic)
+    }
+
+    /// Claim any non-`Wake` (`Say` / `SayFile`) envelopes currently sitting in `inbox/new/`
+    /// (e.g. immediately due `--at <= now` timers, crash-recovered deterministic deliveries, or
+    /// fallback `BotSay` trigger envelopes), moving them atomically into `inbox/cur/` so they
+    /// execute immediately even while the bot's ACP session is busy.
+    pub fn claim_deterministic_inbox_events(&self, bot_id: &str) -> Vec<(PathBuf, BotEnvelope)> {
+        let Ok(clean) = validate_bot_id(bot_id) else {
+            return Vec::new();
+        };
+        let inbox = self.inbox_dir(&clean);
+        let new_dir = inbox.join("new");
+        let cur_dir = inbox.join("cur");
+        let Ok(entries) = fs::read_dir(&new_dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+
+        let mut claimed = Vec::new();
+        for path in files {
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_str::<BotEnvelope>(&raw) else {
+                continue;
+            };
+            if env.action.is_wake() {
+                continue;
+            }
+            let Some(fname) = path.file_name() else {
+                continue;
+            };
+            let dest = cur_dir.join(fname);
+            if fs::rename(&path, &dest).is_ok() {
+                claimed.push((dest, env));
+            }
+        }
+        claimed
     }
 
     /// Count ready envelopes waiting in `inbox/new/`.
@@ -1889,13 +2134,13 @@ pub const ANIX_BOT_RUNTIME_CTX_ID: &str = "core:bot-runtime";
 
 /// Monotonic version of [`build_bot_runtime_contract_prompt`]. Bump whenever the built-in Bot CLI
 /// capabilities or visibility contract changes so live persistent sessions automatically refresh once.
-pub const ANIX_BOT_RUNTIME_CTX_VERSION: &str = "3";
+pub const ANIX_BOT_RUNTIME_CTX_VERSION: &str = "4";
 
 /// Tier 1 (Version-Gated Global Runtime Contract): immutable across turns, goals, memory, and
 /// bot edits; re-injected ONLY when [`ANIX_BOT_RUNTIME_CTX_VERSION`] changes.
 pub fn build_bot_runtime_contract_prompt() -> String {
     "\
-## Always-On Bot Runtime & Visibility Contract (v3)
+## Always-On Bot Runtime & Visibility Contract (v4)
 - **Silent by Default — Explicit `bot say` Only**:
   * The human's main Bot chat view ONLY displays messages sent via `anix-agent bot say <bot_id> ...`.
   * Your normal assistant output, reasoning, and tool calls stay strictly hidden inside the underlying debug session — **even when the human messages you directly**.
@@ -1910,12 +2155,15 @@ pub fn build_bot_runtime_contract_prompt() -> String {
   * Message another Bot: `anix-agent bot send [--node <peer>] <id> \"<message>\"`
   * Persistent Goals (cross-session commitments; closing a goal auto-cancels its linked timer):
     `anix-agent bot goal ls <id> | add <id> \"<title>\" [--desired \"<criteria>\"] [--timer <tid>] | update <id> <goal_id> --status active|waiting|blocked|done --note \"<delta>\" | done <id> <goal_id>`
-  * Self-Schedule future wakeup: `anix-agent bot schedule <id> --in <dur> \"<prompt>\"` (e.g. `15m`, `2h`, `1d`).
+  * Self-Schedule future timer: `anix-agent bot schedule <id> --in <dur>|--at <unix> [--say | --say-file <path>] [--if-goal-open <gid>] \"<text or prompt>\"` (e.g. `15m`, `2h`, `1d`).
   * Non-blocking Ask Human (returns immediately; pass `--dedup-key <k>` to prevent duplicate nags):
     `anix-agent bot ask <id> --title \"<short>\" [--dedup-key \"<k>\"] [--choice \"A\"] \"<question>\"`
   * Non-blocking Propose Action (human-only confirmation before executing irreversible/high-risk work):
     `anix-agent bot propose <id> --title \"<short>\" --prompt \"<why>\" [--dedup-key \"<k>\"] [--cmd \"<shell command>\"]`
   * Clean Session Roll-over: `anix-agent bot rollover <id>` (keeps Memory & Goals, opens a fresh session).
+- **Unix Pipeline & Deterministic Delivery (Zero-Context-Pollution)**:
+  * **Pipe files/outputs instead of re-reading**: When forwarding existing files, long logs, templates, or script-assembled reports to the human, feed `bot say` via Unix pipe or `-f` (`cat file.md | anix-agent bot say <id>`, `{ echo \"Summary:\"; cat card.md; } | anix-agent bot say <id>`, or `anix-agent bot say <id> -f file.md`) — never load large verbatim text into context just to echo it back.
+  * **Deterministic Scheduled Delivery (`0 LLM`, On-Time)**: For finalized reminders, briefings, or countdowns, prefer `anix-agent bot schedule <id> --in/--at ... --say` (or `--say-file <path>` / piped stdin + optional `--if-goal-open <gid>`) so delivery fires on time with 0 LLM calls even while busy. When external conditions must be checked before deciding whether to send, prefer a deterministic Workflow/script piping into `bot say`; use default wakeup scheduling only when live reasoning is truly needed (schedule 1–2m early for time-sensitive wakeups).
 - **Delegation & Peer Collaboration (Anix-First)**:
   * **Prefer Anix Native `delegate`**: For long-running, coding, build, or multi-step sub-tasks, prefer `anix` MCP `delegate` (creates independent persistent Anix sessions with cross-node execution, UI visibility, automatic wakeup, and `inflight` restart auto-resume) instead of host-internal ephemeral subagents (e.g. `invoke_subagent`), which stop on daemon restart; reserve host-internal subagents only for brief read-only lookups.
   * **First-Class Bot / Peer Messaging**: To contact another Bot or session across the cluster, prefer `anix` MCP `send(id=\"bot:<id>\", ...)` / `list_agents` or CLI `anix-agent bot send <id> \"...\"` (goes through the Bot Front Door, survives `rollover`, supports cold wake and `reply_to` loops).
@@ -2496,10 +2744,13 @@ mod tests {
 
         let runtime = build_bot_runtime_contract_prompt();
         assert_eq!(ANIX_BOT_RUNTIME_CTX_ID, "core:bot-runtime");
-        assert_eq!(ANIX_BOT_RUNTIME_CTX_VERSION, "3");
+        assert_eq!(ANIX_BOT_RUNTIME_CTX_VERSION, "4");
         assert!(runtime.contains("Silent by Default"));
         assert!(runtime.contains("anix-agent bot say"));
         assert!(runtime.contains("anix-agent bot send"));
+        assert!(runtime.contains("Unix Pipeline & Deterministic Delivery"));
+        assert!(runtime.contains("--say-file"));
+        assert!(runtime.contains("--if-goal-open"));
         assert!(runtime.contains("Delegation & Peer Collaboration (Anix-First)"));
         assert!(runtime.contains("send(id=\"bot:<id>\""));
         assert!(runtime.contains("delegate"));
@@ -2698,6 +2949,105 @@ mod tests {
 
         let err2 = store.enqueue_and_claim_event(&env).unwrap_err();
         assert!(err2.contains("invalid bot.toml"), "unexpected err2: {err2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_timer_action_serde_earliest_lookup_and_due_partitioning() {
+        let (dir, store) = temp_store("timer-actions");
+        let spec = BotSpec::new("sched", "Scheduler Bot").unwrap();
+        store.save(&spec).unwrap();
+
+        // 1. Legacy envelope JSON without `action` field deserializes cleanly as `Wake`.
+        let legacy_json = r#"{
+            "id": "ev_legacy1234",
+            "bot_id": "sched",
+            "kind": "timer",
+            "trust": "owner",
+            "source": "bot:schedule",
+            "created_at_unix": 1700000000,
+            "fire_at_unix": 1700000300,
+            "prompt": "legacy check"
+        }"#;
+        let legacy: BotEnvelope = serde_json::from_str(legacy_json).expect("legacy envelope");
+        assert_eq!(legacy.action, BotTimerAction::Wake);
+        // Wake action is omitted on serialization for clean backward wire compatibility.
+        let encoded_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded_legacy.contains("\"action\""));
+
+        // 2. Schedule mixed future timers: Wake (now+300), Say (now+120), SayFile (now+240).
+        let now = now_unix_secs();
+        let t_wake = store
+            .schedule_timer_with_action(
+                "sched",
+                now + 300,
+                "wake later".into(),
+                "bot:schedule".into(),
+                BotTimerAction::Wake,
+            )
+            .unwrap();
+        let t_say = store
+            .schedule_timer_with_action(
+                "sched",
+                now + 120,
+                "standup reminder".into(),
+                "bot:schedule".into(),
+                BotTimerAction::Say {
+                    text: "Standup in 5 minutes!".into(),
+                    title: Some("Standup".into()),
+                    level: Some("ambient".into()),
+                    goal_id: None,
+                    silent: false,
+                    if_goal_open: Some("g_open1".into()),
+                    also_wake_prompt: Some("Prep notes".into()),
+                },
+            )
+            .unwrap();
+        let t_file = store
+            .schedule_timer_with_action(
+                "sched",
+                now + 240,
+                "[say-file] digest.md".into(),
+                "bot:schedule".into(),
+                BotTimerAction::SayFile {
+                    path: "digest.md".into(),
+                    title: None,
+                    level: Some("digest".into()),
+                    goal_id: None,
+                    silent: true,
+                    if_goal_open: None,
+                    also_wake_prompt: None,
+                },
+            )
+            .unwrap();
+
+        // 3. `earliest_scheduled_fire_at` returns exact minimum without reading JSON.
+        assert_eq!(store.earliest_scheduled_fire_at("sched"), Some(now + 120));
+
+        // 4. At `now + 150`: only `t_say` is due -> claimed directly to `cur/`, 0 wakes promoted!
+        let (wakes_1, det_1) = store.claim_due_scheduled_timers("sched", now + 150);
+        assert_eq!(wakes_1, 0);
+        assert_eq!(det_1.len(), 1);
+        assert_eq!(det_1[0].1.id, t_say.id);
+        assert!(matches!(det_1[0].1.action, BotTimerAction::Say { .. }));
+        store.archive_event("sched", &det_1[0].0);
+
+        // Next earliest advances cleanly to `t_file` (now + 240).
+        assert_eq!(store.earliest_scheduled_fire_at("sched"), Some(now + 240));
+
+        // 5. At `now + 350`: `t_file` is claimed deterministically & `t_wake` promoted to `inbox/new/`.
+        let (wakes_2, det_2) = store.claim_due_scheduled_timers("sched", now + 350);
+        assert_eq!(wakes_2, 1);
+        assert_eq!(det_2.len(), 1);
+        assert_eq!(det_2[0].1.id, t_file.id);
+        assert!(matches!(det_2[0].1.action, BotTimerAction::SayFile { .. }));
+        assert_eq!(store.pending_inbox_count("sched"), 1);
+        let (wake_cur, wake_env) = store.claim_next_event("sched").expect("promoted wake");
+        assert_eq!(wake_env.id, t_wake.id);
+        store.archive_event("sched", &wake_cur);
+        store.archive_event("sched", &det_2[0].0);
+        assert_eq!(store.earliest_scheduled_fire_at("sched"), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

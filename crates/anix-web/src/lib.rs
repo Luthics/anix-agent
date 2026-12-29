@@ -1152,9 +1152,14 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 tokio::spawn(async move {
                     crate::server::run_workflow_supervisor_loop(wf_state, wf_stop).await;
                 });
+                let trig_state = internal_state.clone();
                 let trig_stop = Arc::clone(&hive_shutdown_for_sync);
                 tokio::spawn(async move {
-                    crate::server::run_trigger_scheduler_loop(trig_stop).await;
+                    crate::server::run_trigger_scheduler_loop_with_state(
+                        Some(trig_state),
+                        trig_stop,
+                    )
+                    .await;
                 });
                 let bot_state = internal_state.clone();
                 let bot_stop = Arc::clone(&hive_shutdown_for_sync);
