@@ -2827,17 +2827,20 @@ pub(super) async fn api_create_bot_timer(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    if let Err(resp) = require_admin(&principal, "schedule bot timers") {
+        return resp;
+    }
     let store = BotStore::open_default();
     let clean_id = match validate_bot_id(&raw_id) {
         Ok(id) => id,
         Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
     };
     let bot = match store.load(&clean_id) {
-        Ok(b) if can_access_bot_session(&principal, &b) => b,
-        Err(err) if principal.is_admin() && store.spec_path(&clean_id).is_file() => {
+        Ok(b) => b,
+        Err(err) if store.spec_path(&clean_id).is_file() => {
             return json_err(StatusCode::UNPROCESSABLE_ENTITY, err);
         }
-        _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
+        Err(_) => return json_err(StatusCode::NOT_FOUND, format!("bot `{clean_id}` not found")),
     };
 
     let now = now_unix_secs();

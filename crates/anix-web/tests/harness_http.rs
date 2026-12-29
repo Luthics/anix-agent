@@ -350,6 +350,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/bots/{id}/memory", Method::PUT, false),
     ("/api/bots/{id}/session", Method::POST, true),
     ("/api/bots/{id}/rollover", Method::POST, true),
+    ("/api/bots/{id}/recover", Method::POST, false),
     ("/api/bots/{id}/read", Method::POST, false),
     ("/api/bots/{id}/goals", Method::GET, true),
     ("/api/bots/{id}/goals", Method::POST, false),
@@ -360,6 +361,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/bots/{id}/wake", Method::POST, false),
     ("/api/bots/{id}/send", Method::POST, false),
     ("/api/bots/{id}/timers", Method::GET, true),
+    ("/api/bots/{id}/timers", Method::POST, false),
     ("/api/bots/{id}/timers/{timer_id}", Method::DELETE, true),
     ("/api/bots/{id}/outbox", Method::POST, false),
     ("/api/bot-requests", Method::GET, true),
@@ -4119,6 +4121,18 @@ strict = true
             format!("/api/sessions/{bot_sid}/questions/{qid}/respond"),
             r#"{"decision":"answer","answer":"ok"}"#,
         ),
+        (
+            "/api/bots/team-bot/timers".to_owned(),
+            r#"{"delay_secs":60,"action":{"kind":"say_file","path":"/etc/passwd","silent":true}}"#,
+        ),
+        (
+            "/api/bots/team-bot/timers".to_owned(),
+            r#"{"delay_secs":60,"action":{"kind":"say","text":"unauth","silent":true}}"#,
+        ),
+        (
+            "/api/bots/team-bot/timers".to_owned(),
+            r#"{"delay_secs":60,"prompt":"wake"}"#,
+        ),
     ] {
         let resp = app
             .clone()
@@ -4141,8 +4155,52 @@ strict = true
         );
     }
 
-    // 4. Designated approver Alice succeeds AND server stamps authoritative resolved_by (ignoring spoofed body)!
+    // Even designated non-admin approver Alice cannot schedule host-file timers on `team-bot` (403),
+    // and zero timers were persisted; Admin can schedule timers (201).
     let (p_alice, s_alice) = signed_headers("alice", "Alice", &["member"]);
+    let alice_timer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/team-bot/timers")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_alice)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_alice)
+                .body(Body::from(
+                    r#"{"delay_secs":60,"action":{"kind":"say_file","path":"/etc/passwd","silent":true}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_timer.status(), StatusCode::FORBIDDEN);
+    assert!(
+        workbench_core::bots::BotStore::open(bots_dir.clone())
+            .list_timers("team-bot")
+            .is_empty(),
+        "non-admin timer requests must not persist any timer"
+    );
+
+    let admin_timer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/team-bot/timers")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    r#"{"delay_secs":300,"action":{"kind":"say","text":"admin ok","silent":true}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_timer.status(), StatusCode::CREATED);
+
+    // 4. Designated approver Alice succeeds AND server stamps authoritative resolved_by (ignoring spoofed body)!
     let alice_ok = app
         .clone()
         .oneshot(
@@ -5335,9 +5393,38 @@ async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
     assert_eq!(detail_json["timers"].as_array().unwrap().len(), 0);
     assert_eq!(detail_json["goals"].as_array().unwrap().len(), 1);
     let msgs = detail_json["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0]["kind"], "proactive");
-    assert_eq!(msgs[1]["kind"], "rollover");
+
+    // Single-source-of-truth rollover divider lives in the new session's timeline.
+    let tl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{new_sid}?view=bot_pure"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tl_resp.status(), StatusCode::OK);
+    let tl_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tl_resp.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let tl_items = tl_json["timeline"]["items"]
+        .as_array()
+        .expect("timeline items");
+    assert!(
+        tl_items.iter().any(|item| {
+            item["kind"] == "bot_rollover"
+                && item["from_session_id"].as_str() == Some(sid.as_str())
+        }),
+        "expected bot_rollover divider in new session timeline, got {tl_items:?}"
+    );
 
     unsafe {
         restore_env("ANIX_BOTS_DIR", prev_bots);
@@ -5527,6 +5614,10 @@ async fn sessions_api_hot_trims_old_human_tail_while_include_archived_and_direct
 
 #[tokio::test]
 async fn session_approve_and_elicitation_http_fallback_are_idempotent_and_propose_is_non_blocking() {
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let harness = IsolatedHarness::new();
     let app = build_router(harness.state(false, true));
 
