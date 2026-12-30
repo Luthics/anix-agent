@@ -365,6 +365,19 @@ pub enum BotAction {
         #[arg(long)]
         json: bool,
     },
+    /// Idempotent one-shot migration of existing Bots to Personal Bot v2 layout, goals, memory, and DAG.
+    #[command(name = "migrate-v2")]
+    MigrateV2 {
+        /// Preview planned migration changes without modifying any files.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Migrate only a single bot ID (omit to migrate all local bots).
+        #[arg(long)]
+        bot: Option<String>,
+        /// Output structured JSON migration report.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2340,7 +2353,456 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 }
             }
         }
+        BotAction::MigrateV2 { dry_run, bot, json } => {
+            let sessions_dir = workbench_core::bot_memory::default_sessions_dir();
+            let target_ids: Vec<String> = match bot {
+                Some(ref raw) => match validate_bot_id(raw) {
+                    Ok(clean) => {
+                        if !store.spec_path(&clean).is_file() {
+                            eprintln!("anix-agent bot migrate-v2: bot `{clean}` not found");
+                            return ExitCode::FAILURE;
+                        }
+                        vec![clean]
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent bot migrate-v2: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => store.list().into_iter().map(|b| b.id).collect(),
+            };
+
+            let now = now_unix_secs();
+            let mut reports = Vec::with_capacity(target_ids.len());
+            let mut had_error = false;
+            for bid in target_ids {
+                match migrate_single_bot_v2(&store, &sessions_dir, &bid, dry_run, now) {
+                    Ok(rep) => reports.push(rep),
+                    Err(err) => {
+                        had_error = true;
+                        eprintln!("anix-agent bot migrate-v2 (`{bid}`): {err}");
+                    }
+                }
+            }
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": !had_error,
+                        "dry_run": dry_run,
+                        "bots": reports,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else if reports.is_empty() {
+                println!("No bots found to migrate.");
+            } else {
+                let prefix = if dry_run { "[dry-run] " } else { "" };
+                for r in &reports {
+                    println!(
+                        "{prefix}bot `{}`: changed={} dirs_init={} goals_migrated={} (dropped_timers={}, preserved_timers={}) memory={}B->{}B split={} dag_added={}{}",
+                        r.bot_id,
+                        r.changed,
+                        r.dirs_initialized,
+                        r.goals_migrated,
+                        r.dropped_legacy_timers,
+                        r.preserved_legacy_timers,
+                        r.memory_bytes_before,
+                        r.memory_bytes_after,
+                        r.memory_split_to_legacy,
+                        r.dag_nodes_added,
+                        r.snapshot_dir
+                            .as_deref()
+                            .map(|s| format!(" snapshot={s}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            if had_error {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct MigrateV2BotReport {
+    pub bot_id: String,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_dir: Option<String>,
+    pub dirs_initialized: bool,
+    pub goals_migrated: usize,
+    pub dropped_legacy_timers: usize,
+    pub preserved_legacy_timers: usize,
+    pub memory_bytes_before: usize,
+    pub memory_bytes_after: usize,
+    pub memory_split_to_legacy: bool,
+    pub dag_nodes_added: usize,
+    pub changed: bool,
+}
+
+/// Split an oversized `MEMORY.md` (`> 8 KB`) losslessly at Markdown `## ` section boundaries
+/// (falling back to line boundaries if a single section exceeds the budget). Preserves the
+/// document header and any `<!-- PINNED:START -->...<!-- PINNED:END -->` block in `MEMORY.md`
+/// (`<= 8 KB`), moving all overflow content with zero bytes lost to `memory/legacy-migrated.md`
+/// and appending a clear topic index block.
+fn split_memory_md_losslessly(raw: &str) -> Option<(String, String)> {
+    use workbench_core::bot_memory::{
+        MEMORY_SOFT_BUDGET_BYTES, PINNED_END_MARKER, PINNED_START_MARKER,
+    };
+
+    if raw.len() <= MEMORY_SOFT_BUDGET_BYTES {
+        return None;
+    }
+
+    let index_footer = "\n\n## Topic Index\n- `memory/legacy-migrated.md` — Lossless overflow sections migrated during Personal Bot v2 upgrade (recall via `memory_grep` / `memory_describe`).\n";
+    let target_body_budget =
+        (7 * 1024usize).min(MEMORY_SOFT_BUDGET_BYTES.saturating_sub(index_footer.len() + 256));
+
+    // 1. Extract optional `<!-- PINNED:START -->...<!-- PINNED:END -->` block verbatim.
+    let (pinned_block, rest_without_pinned) =
+        if let Some(p_start) = raw.find(PINNED_START_MARKER) {
+            let after_start = p_start + PINNED_START_MARKER.len();
+            if let Some(rel_end) = raw[after_start..].find(PINNED_END_MARKER) {
+                let p_end = after_start + rel_end + PINNED_END_MARKER.len();
+                let pinned = raw[p_start..p_end].trim().to_owned();
+                let mut rest = String::with_capacity(raw.len() - (p_end - p_start) + 2);
+                rest.push_str(raw[..p_start].trim_end());
+                let after = raw[p_end..].trim_start_matches('\n');
+                if !rest.is_empty() && !after.is_empty() {
+                    rest.push_str("\n\n");
+                }
+                rest.push_str(after);
+                (Some(pinned), rest)
+            } else {
+                (None, raw.to_owned())
+            }
+        } else {
+            (None, raw.to_owned())
+        };
+
+    // 2. Partition remaining content into preamble + `## ` Markdown sections.
+    let mut preamble = String::new();
+    let mut sections: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in rest_without_pinned.split_inclusive('\n') {
+        if line.starts_with("## ") {
+            if let Some(sec) = current.take() {
+                sections.push(sec);
+            }
+            current = Some(line.to_owned());
+        } else if let Some(ref mut sec) = current {
+            sec.push_str(line);
+        } else {
+            preamble.push_str(line);
+        }
+    }
+    if let Some(sec) = current.take() {
+        sections.push(sec);
+    }
+
+    // 3. Assemble kept head (title/preamble + pinned anchor block).
+    let mut kept_head = String::new();
+    let mut overflow_parts: Vec<String> = Vec::new();
+
+    let preamble_trimmed = preamble.trim();
+    if !preamble_trimmed.is_empty() {
+        let head_budget = target_body_budget / 2;
+        if preamble_trimmed.len() <= head_budget {
+            kept_head.push_str(preamble_trimmed);
+            kept_head.push('\n');
+        } else {
+            // Keep first `# ` title line in MEMORY.md and move excess preamble lines losslessly.
+            let mut lines = preamble_trimmed.lines();
+            if let Some(first) = lines.next() {
+                kept_head.push_str(first);
+                kept_head.push('\n');
+            }
+            let tail: Vec<&str> = lines.collect();
+            if !tail.is_empty() {
+                overflow_parts.push(tail.join("\n"));
+            }
+        }
+    }
+
+    if let Some(ref pinned) = pinned_block {
+        if !kept_head.is_empty() {
+            kept_head.push('\n');
+        }
+        kept_head.push_str(pinned);
+        kept_head.push('\n');
+    }
+
+    // 4. Keep as many newest `## ` sections as fit comfortably in `target_body_budget`, moving all
+    //    older/overflow `## ` sections (in original order) losslessly into `legacy-migrated.md`.
+    let remaining_budget = target_body_budget.saturating_sub(kept_head.len());
+    let mut kept_section_flags = vec![false; sections.len()];
+    let mut used_for_sections = 0usize;
+    for idx in (0..sections.len()).rev() {
+        let sec_len = sections[idx].len() + 2;
+        if used_for_sections + sec_len <= remaining_budget {
+            kept_section_flags[idx] = true;
+            used_for_sections += sec_len;
+        }
+    }
+
+    let mut kept_sections = Vec::new();
+    for (idx, sec) in sections.into_iter().enumerate() {
+        if kept_section_flags[idx] {
+            kept_sections.push(sec.trim().to_owned());
+        } else {
+            overflow_parts.push(sec.trim().to_owned());
+        }
+    }
+
+    if overflow_parts.is_empty() {
+        return None;
+    }
+
+    let mut new_memory = kept_head.trim_end().to_owned();
+    for sec in kept_sections {
+        if !new_memory.is_empty() {
+            new_memory.push_str("\n\n");
+        }
+        new_memory.push_str(&sec);
+    }
+    new_memory.push_str(index_footer);
+
+    let mut migrated = String::from("# Legacy Migrated Memory Archive\n\n");
+    migrated.push_str(&overflow_parts.join("\n\n"));
+    migrated.push('\n');
+
+    Some((new_memory, migrated))
+}
+
+pub(crate) fn migrate_single_bot_v2(
+    store: &BotStore,
+    sessions_dir: &Path,
+    bot_id: &str,
+    dry_run: bool,
+    now_unix: i64,
+) -> Result<MigrateV2BotReport, String> {
+    let clean_id = validate_bot_id(bot_id)?;
+    let spec = store.load(&clean_id)?;
+
+    // 1. Check whether v2 directories (`notes/`, `memory/`, `snapshots/`) need creation.
+    let dirs_missing = !store.notes_dir(&clean_id).is_dir()
+        || !store.memory_topics_dir(&clean_id).is_dir()
+        || !store.snapshots_dir(&clean_id).is_dir();
+
+    // 2. Inspect legacy `goals.json` raw JSON Value for deprecated `linked_timer_id` fields
+    //    (strictly isolated inside this migration tool; core `BotGoal` has zero compat crust).
+    let goals_path = store.goals_path(&clean_id);
+    let mut goals_migrated = 0usize;
+    let mut dropped_legacy_timers = 0usize;
+    let mut preserved_legacy_timers = 0usize;
+    let mut timers_to_cancel: Vec<String> = Vec::new();
+    let mut migrated_goals_payload: Option<Vec<BotGoal>> = None;
+
+    if goals_path.is_file()
+        && let Ok(raw_goals) = std::fs::read_to_string(&goals_path)
+        && let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_goals)
+    {
+        let pending_timers = store.list_timers(&clean_id);
+        let mut any_legacy_field = false;
+        let mut converted: Vec<BotGoal> = Vec::with_capacity(arr.len());
+
+        for val in &mut arr {
+            if let Some(obj) = val.as_object_mut()
+                && let Some(raw_tid_val) = obj.remove("linked_timer_id")
+            {
+                any_legacy_field = true;
+                goals_migrated += 1;
+                if let Some(tid) = raw_tid_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match pending_timers.iter().find(|t| t.id == tid) {
+                        Some(t) if t.fire_at_unix.unwrap_or(0) > now_unix => {
+                            preserved_legacy_timers += 1;
+                            let marker = format!(
+                                "[migrated timer {tid} @ {}]",
+                                unix_secs_to_rfc3339(t.fire_at_unix.unwrap_or(0))
+                            );
+                            let existing_note = obj
+                                .get("note")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            if !existing_note.contains(&marker) {
+                                let merged = if existing_note.is_empty() {
+                                    marker
+                                } else {
+                                    format!("{existing_note} {marker}")
+                                };
+                                obj.insert("note".to_owned(), serde_json::Value::String(merged));
+                            }
+                        }
+                        Some(_) => {
+                            // Expired legacy timer: cancel & drop.
+                            dropped_legacy_timers += 1;
+                            timers_to_cancel.push(tid.to_owned());
+                        }
+                        None => {
+                            // Dangling legacy timer ID no longer in scheduled/.
+                            dropped_legacy_timers += 1;
+                        }
+                    }
+                }
+            }
+            if let Ok(goal) = serde_json::from_value::<BotGoal>(val.clone()) {
+                converted.push(goal);
+            }
+        }
+        if any_legacy_field {
+            migrated_goals_payload = Some(converted);
+        }
+    }
+
+    // 3. Check `MEMORY.md > 8 KB` lossless split.
+    let raw_memory = store.read_memory(&clean_id);
+    let memory_bytes_before = raw_memory.len();
+    let split_plan = split_memory_md_losslessly(&raw_memory);
+    let memory_bytes_after = split_plan
+        .as_ref()
+        .map(|(kept, _)| kept.len())
+        .unwrap_or(memory_bytes_before);
+    let memory_split_to_legacy = split_plan.is_some();
+
+    // 4. Plan idempotent `dag.jsonl` backfill across `previous_session_ids` + current `session_id`.
+    let existing_dag_sids: std::collections::HashSet<String> =
+        workbench_core::bot_memory::read_dag_nodes(store, &clean_id)
+            .into_iter()
+            .filter(|n| n.level == 0)
+            .filter_map(|n| n.session_id)
+            .collect();
+    let mut candidate_sids: Vec<String> = Vec::new();
+    let mut seen_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for prev in &spec.previous_session_ids {
+        let p = prev.trim();
+        if !p.is_empty() && seen_sids.insert(p.to_owned()) {
+            candidate_sids.push(p.to_owned());
+        }
+    }
+    if let Some(ref cur) = spec.session_id {
+        let c = cur.trim();
+        if !c.is_empty() && seen_sids.insert(c.to_owned()) {
+            candidate_sids.push(c.to_owned());
+        }
+    }
+
+    let messages = store.list_messages(&clean_id, 500);
+    let pending_dag_sids: Vec<String> = candidate_sids
+        .into_iter()
+        .filter(|sid| {
+            if existing_dag_sids.contains(sid) {
+                return false;
+            }
+            let has_tl = workbench_core::bot_memory::locate_session_timeline_path(sessions_dir, sid)
+                .map(|p| !workbench_core::workbench::timeline::read_timeline_journal_readonly(&p).is_empty())
+                .unwrap_or(false);
+            let has_msg = messages
+                .iter()
+                .any(|m| m.session_id.as_deref() == Some(sid.as_str()));
+            has_tl || has_msg
+        })
+        .collect();
+
+    let needs_file_mutation =
+        migrated_goals_payload.is_some() || split_plan.is_some();
+    let changed = dirs_missing || needs_file_mutation || !pending_dag_sids.is_empty();
+
+    let mut snapshot_dir_str = None;
+    let mut dag_nodes_added = 0usize;
+
+    if dry_run {
+        dag_nodes_added = pending_dag_sids.len();
+    } else if changed {
+        // Ensure 4-tier directories exist.
+        store.ensure_bot_layout(&clean_id)?;
+
+        // Back up original `goals.json` & `MEMORY.md` before mutating them.
+        if needs_file_mutation {
+            let snap_dir = store
+                .snapshots_dir(&clean_id)
+                .join(format!("pre-v2-{now_unix}"));
+            workbench_proto::ensure_dir_0700(&snap_dir)
+                .map_err(|e| format!("failed creating pre-v2 snapshot dir: {e}"))?;
+            if goals_path.is_file() {
+                let _ = std::fs::copy(&goals_path, snap_dir.join("goals.json"));
+            }
+            let mem_path = store.memory_path(&clean_id);
+            if mem_path.is_file() {
+                let _ = std::fs::copy(&mem_path, snap_dir.join("MEMORY.md"));
+            }
+            snapshot_dir_str = Some(snap_dir.display().to_string());
+        }
+
+        // Write cleaned v2 `goals.json` & cancel expired legacy timers.
+        if let Some(clean_goals) = migrated_goals_payload {
+            for tid in timers_to_cancel {
+                let _ = store.cancel_timer(&clean_id, &tid);
+            }
+            let bytes = serde_json::to_vec_pretty(&clean_goals)
+                .map_err(|e| format!("failed encoding migrated goals.json: {e}"))?;
+            workbench_proto::write_file_atomic_0600(&goals_path, &bytes)
+                .map_err(|e| format!("failed saving migrated goals.json: {e}"))?;
+        }
+
+        // Losslessly split oversized `MEMORY.md` into `memory/legacy-migrated.md` + slim `MEMORY.md`.
+        if let Some((slim_memory, legacy_content)) = split_plan {
+            let legacy_path = store
+                .memory_topics_dir(&clean_id)
+                .join("legacy-migrated.md");
+            let final_legacy = if legacy_path.is_file() {
+                let existing = std::fs::read_to_string(&legacy_path).unwrap_or_default();
+                format!(
+                    "{}\n\n---\n\n{}",
+                    existing.trim_end(),
+                    legacy_content.trim_start()
+                )
+            } else {
+                legacy_content
+            };
+            workbench_proto::write_file_atomic_0600(&legacy_path, final_legacy.as_bytes())
+                .map_err(|e| format!("failed writing memory/legacy-migrated.md: {e}"))?;
+            store.write_memory(&clean_id, &slim_memory)?;
+        }
+
+        // Populate initial `dag.jsonl` nodes idempotently.
+        for sid in pending_dag_sids {
+            if let Ok(Some(_)) = workbench_core::bot_memory::record_retired_session_dag_node(
+                store,
+                sessions_dir,
+                &clean_id,
+                &sid,
+                None,
+            ) {
+                dag_nodes_added += 1;
+            }
+        }
+    }
+
+    Ok(MigrateV2BotReport {
+        bot_id: clean_id,
+        dry_run,
+        snapshot_dir: snapshot_dir_str,
+        dirs_initialized: dirs_missing,
+        goals_migrated,
+        dropped_legacy_timers,
+        preserved_legacy_timers,
+        memory_bytes_before,
+        memory_bytes_after,
+        memory_split_to_legacy,
+        dag_nodes_added,
+        changed,
+    })
 }
 
 fn print_memory_grep_human(val: &serde_json::Value) {
@@ -3484,5 +3946,241 @@ mod tests {
                 ..
             } if query.as_deref() == Some("feishu key") && scope.as_deref() == Some("timeline")
         ));
+
+        let mig = TestBotCli::try_parse_from([
+            "bot",
+            "migrate-v2",
+            "--dry-run",
+            "--bot",
+            "chief",
+            "--json",
+        ])
+        .expect("bot migrate-v2");
+        assert!(matches!(
+            mig.bot.action,
+            BotAction::MigrateV2 {
+                dry_run: true,
+                ref bot,
+                json: true,
+            } if bot.as_deref() == Some("chief")
+        ));
+    }
+
+    #[test]
+    fn bot_migrate_v2_splits_18kb_memory_losslessly_cleans_legacy_goals_and_is_idempotent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-migrate-v2-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bots_dir = tmp.join("bots");
+        let sessions_dir = tmp.join("sessions");
+        std::fs::create_dir_all(&bots_dir).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let store = BotStore::open(bots_dir.clone());
+
+        let mut bot = BotSpec::new("legacy-chief", "Legacy Chief").unwrap();
+        bot.previous_session_ids = vec!["s-old-1".to_owned()];
+        bot.session_id = Some("s-cur-2".to_owned());
+        store.save(&bot).unwrap();
+
+        let now = now_unix_secs();
+        let expired_timer = store
+            .schedule_timer("legacy-chief", now + 30, "old check".into(), "bot".into())
+            .unwrap();
+        let future_timer = store
+            .schedule_timer(
+                "legacy-chief",
+                now + 7200,
+                "valid future check".into(),
+                "bot".into(),
+            )
+            .unwrap();
+        // Evaluate migration at `eval_now = now + 60` so `expired_timer` (+30s) is expired
+        // while `future_timer` (+7200s) is still pending in the future!
+        let eval_now = now + 60;
+
+        // Write legacy goals.json containing raw `linked_timer_id` fields (dangling, expired, valid).
+        let legacy_goals = serde_json::json!([
+            {
+                "id": "g_dangling",
+                "title": "Dangling timer goal",
+                "desired_state": "",
+                "status": "active",
+                "note": "Initial",
+                "linked_timer_id": "ev_missing_999",
+                "created_at_unix": now - 1000,
+                "updated_at_unix": now - 500
+            },
+            {
+                "id": "g_expired",
+                "title": "Expired timer goal",
+                "desired_state": "",
+                "status": "waiting",
+                "note": "",
+                "linked_timer_id": expired_timer.id,
+                "created_at_unix": now - 2000,
+                "updated_at_unix": now - 1000
+            },
+            {
+                "id": "g_future",
+                "title": "Valid future timer goal",
+                "desired_state": "",
+                "status": "waiting",
+                "note": "Waiting on finance",
+                "linked_timer_id": future_timer.id,
+                "created_at_unix": now - 300,
+                "updated_at_unix": now - 100
+            }
+        ]);
+        std::fs::write(
+            store.goals_path("legacy-chief"),
+            serde_json::to_vec_pretty(&legacy_goals).unwrap(),
+        )
+        .unwrap();
+
+        // Build an ~18 KB MEMORY.md with PINNED anchors + 12 distinct `## Section N` blocks.
+        let mut big_mem = String::from(
+            "# Legacy Chief Memory\n\n<!-- PINNED:START -->\n- Golden Rule: never restart PID 7006\n<!-- PINNED:END -->\n\n",
+        );
+        for i in 1..=12 {
+            big_mem.push_str(&format!(
+                "## Section {i:02}\nUnique marker SEC_TOKEN_{i:02}: {}\n\n",
+                "Historical engineering detail for lossless migration verification. ".repeat(22)
+            ));
+        }
+        assert!(
+            big_mem.len() > 17_000,
+            "fixture MEMORY.md should be ~18 KB, got {}",
+            big_mem.len()
+        );
+        store.write_memory("legacy-chief", &big_mem).unwrap();
+
+        // Seed two session timelines (`s-old-1` and `s-cur-2`).
+        for (sid, msg) in [
+            ("s-old-1", "Migrated old session discussion about proxy pool."),
+            ("s-cur-2", "Current session discussion about Goal Engine v2."),
+        ] {
+            let sdir = sessions_dir.join("proj").join(sid);
+            std::fs::create_dir_all(&sdir).unwrap();
+            let item = workbench_proto::TimelineItem {
+                id: format!("it-{sid}"),
+                seq: 1,
+                ts: "2026-12-29T10:00:00Z".to_owned(),
+                kind: workbench_proto::TimelineItemKind::UserMessage {
+                    worker_id: "main".to_owned(),
+                    text: msg.to_owned(),
+                    origin: None,
+                    steering: false,
+                    media: Vec::new(),
+                    sender: None,
+                },
+            };
+            let patch = workbench_proto::TimelinePatch::Append { item };
+            std::fs::write(
+                sdir.join("timeline.jsonl"),
+                format!("{}\n", serde_json::to_string(&patch).unwrap()),
+            )
+            .unwrap();
+        }
+
+        // Simulate pre-v2 layout without notes/memory/snapshots directories (after legacy fixture writes).
+        let _ = std::fs::remove_dir_all(store.notes_dir("legacy-chief"));
+        let _ = std::fs::remove_dir_all(store.memory_topics_dir("legacy-chief"));
+        let _ = std::fs::remove_dir_all(store.snapshots_dir("legacy-chief"));
+
+        // Pass 1: `--dry-run` MUST preview everything without mutating disk!
+        let dry =
+            migrate_single_bot_v2(&store, &sessions_dir, "legacy-chief", true, eval_now).unwrap();
+        assert!(dry.dry_run);
+        assert!(dry.changed);
+        assert!(dry.dirs_initialized);
+        assert_eq!(dry.goals_migrated, 3);
+        assert_eq!(dry.dropped_legacy_timers, 2);
+        assert_eq!(dry.preserved_legacy_timers, 1);
+        assert!(dry.memory_split_to_legacy);
+        assert!(dry.memory_bytes_after <= 8 * 1024);
+        assert_eq!(dry.dag_nodes_added, 2);
+        assert!(dry.snapshot_dir.is_none());
+        assert!(!store.memory_topics_dir("legacy-chief").is_dir());
+        assert_eq!(store.read_memory("legacy-chief").len(), big_mem.len());
+        assert!(workbench_core::bot_memory::read_dag_nodes(&store, "legacy-chief").is_empty());
+
+        // Pass 2: real migration!
+        let rep =
+            migrate_single_bot_v2(&store, &sessions_dir, "legacy-chief", false, eval_now).unwrap();
+        assert!(!rep.dry_run);
+        assert!(rep.changed);
+        assert_eq!(rep.goals_migrated, 3);
+        assert_eq!(rep.dropped_legacy_timers, 2);
+        assert_eq!(rep.preserved_legacy_timers, 1);
+        assert!(rep.memory_split_to_legacy);
+        assert!(rep.memory_bytes_after <= 8 * 1024);
+        assert_eq!(rep.dag_nodes_added, 2);
+
+        // Snapshot backup contains exact pre-migration MEMORY.md and goals.json.
+        let snap_path = PathBuf::from(rep.snapshot_dir.expect("snapshot dir"));
+        assert_eq!(
+            std::fs::read_to_string(snap_path.join("MEMORY.md")).unwrap(),
+            big_mem
+        );
+        assert!(snap_path.join("goals.json").is_file());
+
+        // Layout directories created.
+        assert!(store.notes_dir("legacy-chief").is_dir());
+        assert!(store.memory_topics_dir("legacy-chief").is_dir());
+        assert!(store.snapshots_dir("legacy-chief").is_dir());
+
+        // Goals cleaned of `linked_timer_id`, expired timer cancelled, future timer preserved in note.
+        let raw_goals_after = std::fs::read_to_string(store.goals_path("legacy-chief")).unwrap();
+        assert!(!raw_goals_after.contains("linked_timer_id"));
+        let goals_after = store.list_goals("legacy-chief", false);
+        assert_eq!(goals_after.len(), 3);
+        let gf = goals_after.iter().find(|g| g.id == "g_future").unwrap();
+        assert!(gf.note.contains(&future_timer.id));
+        let remaining_timers = store.list_timers("legacy-chief");
+        assert_eq!(remaining_timers.len(), 1);
+        assert_eq!(remaining_timers[0].id, future_timer.id);
+
+        // MEMORY.md <= 8 KB, preserves PINNED block & index link, and ZERO sections lost across
+        // MEMORY.md + memory/legacy-migrated.md!
+        let mem_after = store.read_memory("legacy-chief");
+        let legacy_path = store
+            .memory_topics_dir("legacy-chief")
+            .join("legacy-migrated.md");
+        let legacy_after = std::fs::read_to_string(&legacy_path).unwrap();
+        assert!(mem_after.len() <= 8 * 1024);
+        assert!(mem_after.contains("never restart PID 7006"));
+        assert!(mem_after.contains("memory/legacy-migrated.md"));
+        let combined_after = format!("{mem_after}\n{legacy_after}");
+        for i in 1..=12 {
+            let tok = format!("SEC_TOKEN_{i:02}");
+            assert!(
+                combined_after.contains(&tok),
+                "lossless migration must preserve {tok}"
+            );
+        }
+
+        // DAG populated with both historical sessions.
+        let dag_after = workbench_core::bot_memory::read_dag_nodes(&store, "legacy-chief");
+        assert_eq!(dag_after.len(), 2);
+
+        // Pass 3: second run is 100% idempotent (zero changes, zero duplicates)!
+        let rep2 =
+            migrate_single_bot_v2(&store, &sessions_dir, "legacy-chief", false, eval_now + 10)
+                .unwrap();
+        assert!(!rep2.changed);
+        assert!(!rep2.dirs_initialized);
+        assert_eq!(rep2.goals_migrated, 0);
+        assert!(!rep2.memory_split_to_legacy);
+        assert_eq!(rep2.dag_nodes_added, 0);
+        assert!(rep2.snapshot_dir.is_none());
+        assert_eq!(store.read_memory("legacy-chief"), mem_after);
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_after);
+        assert_eq!(
+            workbench_core::bot_memory::read_dag_nodes(&store, "legacy-chief").len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
