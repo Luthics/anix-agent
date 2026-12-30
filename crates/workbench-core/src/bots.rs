@@ -239,6 +239,12 @@ pub struct BotSpec {
     pub allowed_members: Vec<String>,
     #[serde(default)]
     pub binding: BotBindingSpec,
+    /// Zero-config idle Dreaming, automatic `/compact`, and automatic Rollover thresholds.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::bot_dream::BotDreamPolicy::is_default"
+    )]
+    pub dream: crate::bot_dream::BotDreamPolicy,
     /// Reserved pluggable inbound filter hook IDs (MVP: empty = pass-through).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inbound_filters: Vec<String>,
@@ -284,6 +290,7 @@ impl BotSpec {
             approvers: Vec::new(),
             allowed_members: Vec::new(),
             binding: BotBindingSpec::default(),
+            dream: crate::bot_dream::BotDreamPolicy::default(),
             inbound_filters: Vec::new(),
             outbound_filters: Vec::new(),
             session_id: None,
@@ -1172,6 +1179,14 @@ impl BotStore {
         self.bot_dir(id).join("read_state.json")
     }
 
+    pub fn dream_state_path(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("dream_state.json")
+    }
+
+    pub fn dream_lock_path(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join(".dream.lock")
+    }
+
     pub fn inbox_dir(&self, id: &str) -> PathBuf {
         self.bot_dir(id).join("inbox")
     }
@@ -1350,6 +1365,32 @@ impl BotStore {
             if src.is_file() {
                 fs::copy(&src, snap_dir.join(fname))
                     .map_err(|e| format!("failed snapshotting {fname} for `{clean}`: {e}"))?;
+            }
+        }
+        let topics_src = self.memory_topics_dir(&clean);
+        if let Ok(rd) = fs::read_dir(&topics_src) {
+            let topic_files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md")
+                })
+                .collect();
+            if !topic_files.is_empty() {
+                let topics_dst = snap_dir.join("memory");
+                ensure_dir_0700(&topics_dst).map_err(|e| {
+                    format!("failed creating snapshot memory dir for `{clean}`: {e}")
+                })?;
+                for src in topic_files {
+                    if let Some(fname) = src.file_name() {
+                        fs::copy(&src, topics_dst.join(fname)).map_err(|e| {
+                            format!(
+                                "failed snapshotting memory/{} for `{clean}`: {e}",
+                                fname.to_string_lossy()
+                            )
+                        })?;
+                    }
+                }
             }
         }
         // Prune snapshots beyond MAX_SNAPSHOTS_RETAINED (14), oldest first by mtime/name.
