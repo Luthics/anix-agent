@@ -133,6 +133,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         external_session_id: None,
         last_context_tokens: Some(42_000),
         last_context_max_tokens: Some(1_048_576),
+        last_supports_compact: None,
         reply_seq: 1,
         completion_seq: 1,
         read_seq: 1,
@@ -2641,6 +2642,139 @@ fn system_dreamer_session_is_hidden_auto_denies_approvals_and_reports_idle_metri
             "system:dreamer must never emit ApprovalRequested or ElicitationRequested: {ev:?}"
         );
     }
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cold_acp_session_idle_metrics_supports_compact_resolution() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anix-compact-cap-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let dummy_anix = tmp.join("dummy-anix");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &dummy_anix,
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&dummy_anix).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dummy_anix, perms).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(&dummy_anix, "").unwrap();
+    }
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(dummy_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Auto),
+    })
+    .expect("start engine");
+
+    let sessions_root = engine.sessions_dir();
+    let write_cold_meta =
+        |sid: &str, acp_profile: Option<&str>, last_supports_compact: Option<bool>| {
+            let sdir = sessions_root.join("proj-compact").join(sid);
+            std::fs::create_dir_all(&sdir).unwrap();
+            let now = workbench_proto::now_rfc3339();
+            let meta = workbench_core::session::SessionMeta {
+                id: sid.to_owned(),
+                title: sid.to_owned(),
+                cwd: tmp.clone(),
+                created_at: now.clone(),
+                updated_at: now,
+                agent_path: PathBuf::from("anix"),
+                model: Some("gemini-4-neon".into()),
+                provider: acp_profile.map(|p| format!("acp:{p}")),
+                reasoning_effort: None,
+                acp_profile: acp_profile.map(str::to_owned),
+                acp_session_id: acp_profile.map(|_| format!("ext-{sid}")),
+                acp_mode: None,
+                import_source: None,
+                external_session_id: None,
+                last_context_tokens: Some(250_000),
+                last_context_max_tokens: Some(1_000_000),
+                last_supports_compact,
+                reply_seq: 12,
+                completion_seq: 12,
+                read_seq: 12,
+                manually_unread: false,
+                last_preview: None,
+                parent_session_id: None,
+                parent_node: None,
+                parent_bot_id: None,
+                goal_id: None,
+                delegated_by: None,
+                workspace_mode: None,
+                worktree_branch: None,
+                worktree_repo_root: None,
+                workflow_run_id: None,
+                workflow_step_key: None,
+                source: Some("bot:ops".into()),
+                muted_in_sidebar: true,
+                remote_children: Vec::new(),
+                visual_ui_spec_version: 0,
+                injected_contexts: std::collections::BTreeMap::new(),
+                auto_resume: None,
+                prev_session_id: None,
+                active_wal: sdir.join("main.wal.jsonl"),
+                active_leaf: None,
+                approval_policy: ApprovalPolicy::Auto,
+            };
+            workbench_core::session::save_session_meta(&sdir, &meta).unwrap();
+        };
+
+    // 1. Cold `acp:agy` with `last_supports_compact = None` -> true (both cold & after hydrate).
+    write_cold_meta("s-cold-agy", Some("agy"), None);
+    let m_agy = engine
+        .session_idle_metrics("s-cold-agy")
+        .expect("cold agy metrics");
+    assert!(
+        m_agy.supports_compact,
+        "cold acp:agy session must report supports_compact == true"
+    );
+    engine
+        .ensure_session_loaded("s-cold-agy")
+        .expect("hydrate agy session");
+    let m_agy_hydrated = engine
+        .session_idle_metrics("s-cold-agy")
+        .expect("hydrated agy metrics");
+    assert!(
+        m_agy_hydrated.supports_compact,
+        "hydrated acp:agy session must retain supports_compact == true"
+    );
+
+    // 2. Cold non-agy ACP with `last_supports_compact = Some(false)` -> false.
+    write_cold_meta("s-cold-codex", Some("codex"), Some(false));
+    let m_codex = engine
+        .session_idle_metrics("s-cold-codex")
+        .expect("cold codex metrics");
+    assert!(
+        !m_codex.supports_compact,
+        "cold non-agy ACP session with last_supports_compact=Some(false) must be false"
+    );
+
+    // 3. Cold non-agy ACP with `last_supports_compact = Some(true)` -> true.
+    write_cold_meta("s-cold-claude", Some("claude"), Some(true));
+    let m_claude = engine
+        .session_idle_metrics("s-cold-claude")
+        .expect("cold claude metrics");
+    assert!(
+        m_claude.supports_compact,
+        "cold ACP session with last_supports_compact=Some(true) must be true"
+    );
 
     engine.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);

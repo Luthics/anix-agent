@@ -576,6 +576,7 @@ mod tests {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            last_supports_compact: None,
             reply_seq: 0,
             completion_seq: 0,
             read_seq: 0,

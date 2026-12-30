@@ -10,7 +10,7 @@
 //! - Pre-commit second race recheck discards stale Dream proposals silently if any live activity
 //!   arrived while the Dreamer was running.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
@@ -187,6 +187,37 @@ impl Drop for TempDirCleanup {
     }
 }
 
+/// Resolve effective Dreamer session binding (`acp_profile`, `model`, `provider`) by inheriting
+/// from `bot.binding` first and falling back to the Bot's active session `SessionMeta` when any
+/// field is omitted in `bot.toml`, guaranteeing zero-config same-model low-effort execution.
+pub(super) fn resolve_dreamer_session_binding(
+    engine: &workbench_host::WorkbenchEngine,
+    bot: &BotSpec,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut acp_profile = bot.binding.acp_profile.clone();
+    let mut model = bot.binding.model.clone();
+    let mut provider = bot.binding.provider.clone();
+    if (acp_profile.is_none() || model.is_none() || provider.is_none())
+        && let Some(sid) = bot
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some((_, meta)) = engine.session_meta_on_disk_or_open(sid)
+    {
+        if acp_profile.is_none() {
+            acp_profile = meta.acp_profile;
+        }
+        if model.is_none() {
+            model = meta.model;
+        }
+        if provider.is_none() {
+            provider = meta.provider;
+        }
+    }
+    (acp_profile, model, provider)
+}
+
 /// Production zero-config read-only Dreamer executor using a hidden ephemeral ACP/Anix session.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct AcpIsolatedDreamerExecutor;
@@ -214,11 +245,13 @@ impl DreamerExecutor for AcpIsolatedDreamerExecutor {
                 .map_err(|e| DreamExecError::Failed(format!("failed creating dream tmpdir: {e}")))?;
             let _tmp_guard = TempDirCleanup(temp_dir_path.clone());
 
+            let (acp_profile, model, provider) =
+                resolve_dreamer_session_binding(&state.engine, bot);
             let create_req = CreateSessionRequest {
-                model: bot.binding.model.clone(),
-                provider: bot.binding.provider.clone(),
+                model,
+                provider,
                 effort: Some("low".to_owned()),
-                acp_profile: bot.binding.acp_profile.clone(),
+                acp_profile,
                 acp_resume_session: None,
                 cwd: Some(temp_dir_path.display().to_string()),
                 policy: Some(ApprovalPolicy::Plan),
@@ -352,7 +385,12 @@ async fn run_isolated_dreamer_turn(
         };
 
         match tracker.step(&probe, now) {
-            TurnStepOutcome::Completed | TurnStepOutcome::PendingApproval => break,
+            TurnStepOutcome::Completed => break,
+            TurnStepOutcome::PendingApproval => {
+                return Err(DreamExecError::Failed(
+                    "dreamer blocked on unexpected pending approval".to_owned(),
+                ));
+            }
             TurnStepOutcome::WaitingInQueue | TurnStepOutcome::Running { .. } => {}
         }
 
@@ -882,6 +920,104 @@ fn record_dream_failure(
     let _ = save_dream_state(store, bot_id, dream_state);
 }
 
+fn record_compact_failure(
+    store: &BotStore,
+    bot_id: &str,
+    dream_state: &mut BotDreamState,
+    err: &str,
+) {
+    let now = now_unix_secs();
+    dream_state.consecutive_failures = dream_state.consecutive_failures.saturating_add(1);
+    let backoff = dream_failure_backoff_secs(dream_state.consecutive_failures);
+    dream_state.backoff_until_unix = now.saturating_add(backoff);
+    dream_state.last_error = Some(format!("auto /compact failed: {err}").chars().take(400).collect());
+    let _ = save_dream_state(store, bot_id, dream_state);
+}
+
+struct InFlightCompactGuard {
+    set: Arc<StdMutex<HashSet<String>>>,
+    bot_id: String,
+}
+
+impl Drop for InFlightCompactGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.bot_id);
+        }
+    }
+}
+
+/// Execute one guarded idle native `/compact` pass for a bot.
+/// Records exponential failure backoff if `trigger_session_compact` fails so a failing backend
+/// never causes a 60s retry storm, and holds an `in_flight_compacts` slot against concurrent dupes.
+pub(super) async fn run_idle_compact_for_bot(
+    state: AppState,
+    store: BotStore,
+    bot_id: String,
+    session_id: String,
+    tokens: Option<u64>,
+) -> bool {
+    let acquired = state
+        .in_flight_compacts
+        .lock()
+        .map(|mut set| set.insert(bot_id.clone()))
+        .unwrap_or(false);
+    if !acquired {
+        return false;
+    }
+    let _guard = InFlightCompactGuard {
+        set: Arc::clone(&state.in_flight_compacts),
+        bot_id: bot_id.clone(),
+    };
+
+    let eng = state.engine.clone();
+    let sid_inner = session_id.clone();
+    let res = tokio::task::spawn_blocking(move || eng.trigger_session_compact(&sid_inner)).await;
+    match res {
+        Ok(Ok(())) => {
+            let mut ds = load_dream_state(&store, &bot_id);
+            ds.last_compact_at_unix = now_unix_secs();
+            ds.last_compact_tokens = tokens;
+            ds.consecutive_failures = 0;
+            ds.backoff_until_unix = 0;
+            ds.last_error = None;
+            let _ = save_dream_state(&store, &bot_id, &ds);
+            broadcast_bot_sse(
+                &state,
+                "bot_dream_event",
+                serde_json::json!({
+                    "bot_id": bot_id,
+                    "event": "auto_compact",
+                    "tokens": tokens,
+                }),
+            );
+            true
+        }
+        Ok(Err(err)) => {
+            eprintln!("[bot:{bot_id}] idle /compact failed (entering backoff): {err}");
+            let mut ds = load_dream_state(&store, &bot_id);
+            record_compact_failure(&store, &bot_id, &mut ds, &err);
+            broadcast_bot_sse(
+                &state,
+                "bot_dream_event",
+                serde_json::json!({
+                    "bot_id": bot_id,
+                    "event": "auto_compact_failed",
+                    "error": err,
+                }),
+            );
+            false
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            eprintln!("[bot:{bot_id}] idle /compact task panicked (entering backoff): {msg}");
+            let mut ds = load_dream_state(&store, &bot_id);
+            record_compact_failure(&store, &bot_id, &mut ds, &msg);
+            false
+        }
+    }
+}
+
 pub(super) fn build_dream_idle_metrics(
     bot: &BotSpec,
     store: &BotStore,
@@ -943,7 +1079,12 @@ pub(super) fn evaluate_and_dispatch_idle_bot_maintenance(
         .in_flight_dreams
         .lock()
         .map(|m| m.contains_key(&bot.id))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || state
+            .in_flight_compacts
+            .lock()
+            .map(|s| s.contains(&bot.id))
+            .unwrap_or(false);
     if already_running {
         return;
     }
@@ -987,34 +1128,7 @@ pub(super) fn evaluate_and_dispatch_idle_bot_maintenance(
             let tokens = sm.last_context_tokens;
             eprintln!("[bot:{bid}] triggering idle native /compact ({reason})");
             tokio::spawn(async move {
-                let eng = st_c.engine.clone();
-                let sid_inner = sid_c.clone();
-                let res =
-                    tokio::task::spawn_blocking(move || eng.trigger_session_compact(&sid_inner))
-                        .await;
-                match res {
-                    Ok(Ok(())) => {
-                        let mut ds = load_dream_state(&store_c, &bid);
-                        ds.last_compact_at_unix = now_unix_secs();
-                        ds.last_compact_tokens = tokens;
-                        let _ = save_dream_state(&store_c, &bid, &ds);
-                        broadcast_bot_sse(
-                            &st_c,
-                            "bot_dream_event",
-                            serde_json::json!({
-                                "bot_id": bid,
-                                "event": "auto_compact",
-                                "tokens": tokens,
-                            }),
-                        );
-                    }
-                    Ok(Err(err)) => {
-                        eprintln!("[bot:{bid}] idle /compact skipped/failed: {err}");
-                    }
-                    Err(err) => {
-                        eprintln!("[bot:{bid}] idle /compact task panicked: {err}");
-                    }
-                }
+                let _ = run_idle_compact_for_bot(st_c, store_c, bid, sid_c, tokens).await;
             });
         }
         BotDreamDecision::LightDream { reason } => {

@@ -1147,8 +1147,11 @@ pub fn apply_dream_proposal_with_guardrails(
     report.snapshot_dir = Some(snap_dir.display().to_string());
 
     // Pre-validate L3 `memory_topics` so we know exact sunk bytes for Guardrail 3 anti-collapse.
+    // Defer `delete: true` topic removals until AFTER Guardrail 2 & 3 validate `memory_md` so a
+    // rejected `memory_md` never leaves a merged topic deleted from disk.
     let topics_dir = store.memory_topics_dir(&clean_bot);
-    let mut accepted_topic_ops: Vec<(String, PathBuf, Option<String>, usize)> = Vec::new();
+    let mut accepted_topic_writes: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut pending_topic_deletes: Vec<(String, PathBuf)> = Vec::new();
     let mut sunk_topic_bytes: usize = 0;
 
     for tw in &proposal.memory_topics {
@@ -1161,7 +1164,7 @@ pub fn apply_dream_proposal_with_guardrails(
         }
         let target_path = topics_dir.join(&tw.filename);
         if tw.delete {
-            accepted_topic_ops.push((tw.filename.clone(), target_path, None, 0));
+            pending_topic_deletes.push((tw.filename.clone(), target_path));
         } else {
             if tw.content.len() > MAX_DREAM_TOPIC_BYTES {
                 report.rejected_reasons.push(format!(
@@ -1177,38 +1180,23 @@ pub fn apply_dream_proposal_with_guardrails(
                 .unwrap_or(0);
             let added_bytes = tw.content.len().saturating_sub(existing_len);
             sunk_topic_bytes = sunk_topic_bytes.saturating_add(added_bytes);
-            accepted_topic_ops.push((
-                tw.filename.clone(),
-                target_path,
-                Some(tw.content.clone()),
-                added_bytes,
-            ));
+            accepted_topic_writes.push((tw.filename.clone(), target_path, tw.content.clone()));
         }
     }
 
-    // Apply accepted L3 topic writes/deletes atomically.
-    if !accepted_topic_ops.is_empty() {
+    // Apply non-destructive L3 topic writes atomically.
+    if !accepted_topic_writes.is_empty() {
         ensure_dir_0700(&topics_dir)
             .map_err(|e| format!("failed creating memory topics dir for `{clean_bot}`: {e}"))?;
-        for (fname, path, content_opt, _) in accepted_topic_ops {
-            match content_opt {
-                Some(content) => {
-                    write_file_atomic_0600(&path, content.as_bytes())
-                        .map_err(|e| format!("failed writing topic `{fname}`: {e}"))?;
-                    report.written_topics.push(fname);
-                }
-                None => {
-                    if path.is_file() {
-                        fs::remove_file(&path)
-                            .map_err(|e| format!("failed deleting topic `{fname}`: {e}"))?;
-                        report.deleted_topics.push(fname);
-                    }
-                }
-            }
+        for (fname, path, content) in accepted_topic_writes {
+            write_file_atomic_0600(&path, content.as_bytes())
+                .map_err(|e| format!("failed writing topic `{fname}`: {e}"))?;
+            report.written_topics.push(fname);
         }
     }
 
     // Guardrail 2 & 3 on L4 `MEMORY.md`.
+    let mut memory_accepted = true;
     if let Some(ref proposed_mem) = proposal.memory_md {
         let old_mem = store.read_memory(&clean_bot);
         let mut memory_ok = true;
@@ -1268,6 +1256,23 @@ pub fn apply_dream_proposal_with_guardrails(
             store.write_memory(&clean_bot, proposed_mem)?;
             report.applied_memory_md = true;
             report.memory_md_bytes = Some(proposed_mem.len());
+        } else {
+            memory_accepted = false;
+        }
+    }
+
+    // Apply deferred L3 topic deletions ONLY if `memory_md` was omitted or passed all guardrails.
+    for (fname, path) in pending_topic_deletes {
+        if !memory_accepted {
+            report.rejected_reasons.push(format!(
+                "skipped deleting topic `{fname}`: memory_md was rejected by guardrails"
+            ));
+            continue;
+        }
+        if path.is_file() {
+            fs::remove_file(&path)
+                .map_err(|e| format!("failed deleting topic `{fname}`: {e}"))?;
+            report.deleted_topics.push(fname);
         }
     }
 
@@ -1642,7 +1647,7 @@ Some transient detail.\n";
         let altered = original.replace("7006", "7007");
         let proposal = DreamProposal {
             summary: "Bad pinned mutation".into(),
-            memory_md: Some(altered),
+            memory_md: Some(altered.clone()),
             memory_topics: vec![],
             handoff_md: None,
             goal_updates: vec![],
@@ -1659,7 +1664,41 @@ Some transient detail.\n";
         );
         assert_eq!(store.read_memory("alpha"), original);
 
-        // Preserve PINNED byte-for-byte -> succeeds.
+        // Regression (Fix 3): when memory_md is rejected for mutating PINNED, a `delete: true`
+        // topic in the SAME proposal must NOT be deleted from disk!
+        let topic_dir = store.memory_topics_dir("alpha");
+        fs::create_dir_all(&topic_dir).unwrap();
+        let topic_file = topic_dir.join("runbook.md");
+        fs::write(&topic_file, "# Runbook\nCritical steps.\n").unwrap();
+        let bad_with_delete = DreamProposal {
+            summary: "Merge runbook back but mutate PINNED".into(),
+            memory_md: Some(altered),
+            memory_topics: vec![DreamTopicWrite {
+                filename: "runbook.md".into(),
+                content: String::new(),
+                delete: true,
+            }],
+            handoff_md: None,
+            goal_updates: vec![],
+        };
+        let del_rep =
+            apply_dream_proposal_with_guardrails(&store, "alpha", &bad_with_delete).unwrap();
+        assert!(!del_rep.applied_memory_md);
+        assert!(del_rep.deleted_topics.is_empty());
+        assert!(
+            topic_file.is_file(),
+            "topic file must remain intact on disk when memory_md is rejected"
+        );
+        assert!(
+            del_rep
+                .rejected_reasons
+                .iter()
+                .any(|r| r.contains("skipped deleting topic `runbook.md`")),
+            "expected skipped-delete reason, got {:?}",
+            del_rep.rejected_reasons
+        );
+
+        // Preserve PINNED byte-for-byte -> succeeds AND allows deleting merged topic.
         let valid = "\
 # Memory\n\
 <!-- PINNED:START -->\n\
@@ -1669,12 +1708,18 @@ Clean concise summary.\n";
         let ok_prop = DreamProposal {
             summary: "Clean update".into(),
             memory_md: Some(valid.to_owned()),
-            memory_topics: vec![],
+            memory_topics: vec![DreamTopicWrite {
+                filename: "runbook.md".into(),
+                content: String::new(),
+                delete: true,
+            }],
             handoff_md: None,
             goal_updates: vec![],
         };
         let ok_rep = apply_dream_proposal_with_guardrails(&store, "alpha", &ok_prop).unwrap();
         assert!(ok_rep.applied_memory_md);
+        assert_eq!(ok_rep.deleted_topics, vec!["runbook.md"]);
+        assert!(!topic_file.exists());
         assert_eq!(store.read_memory("alpha"), valid);
         let _ = fs::remove_dir_all(root);
     }

@@ -113,6 +113,10 @@ pub struct SessionMeta {
     /// Last authoritative context window capacity observed for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_context_max_tokens: Option<u32>,
+    /// Last known `/compact` support confirmed by the backend (persisted so cold/hibernated
+    /// sessions accurately report compact capability without waking a worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_supports_compact: Option<bool>,
     /// Monotonic counter incremented each time the main worker finishes a reply cycle.
     /// Bounded O(1) per session inside `meta.json` (zero unbounded growth).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -234,6 +238,17 @@ impl SessionMeta {
     /// explicitly marked this session as unread.
     pub fn has_unread(&self) -> bool {
         self.manually_unread || self.reply_seq > self.read_seq
+    }
+
+    /// Resolve effective `/compact` support for cold or hydrated sessions:
+    /// prefers persisted `last_supports_compact`, otherwise defaults to `true` for native `anix`
+    /// and `acp:agy` sessions and `false` for other ACP profiles until confirmed by `run_start`.
+    pub fn effective_supports_compact(&self) -> bool {
+        self.last_supports_compact.unwrap_or_else(|| {
+            self.acp_profile
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case("agy"))
+        })
     }
 }
 
@@ -896,6 +911,7 @@ impl SessionStore {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            last_supports_compact: None,
             reply_seq: 0,
             completion_seq: 0,
             read_seq: 0,
@@ -2299,6 +2315,7 @@ mod tests {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            last_supports_compact: None,
             reply_seq: 0,
             completion_seq: 0,
             read_seq: 0,

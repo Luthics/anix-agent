@@ -108,6 +108,7 @@ pub(super) fn hydrate_persisted_session_runtime(
         always_allowed,
         acp_replay_pending,
     );
+    sess.capabilities.supports_compact = sess.meta.effective_supports_compact();
     if let Some(ref tel) = acp_telemetry {
         let fallback_ctx = sess
             .meta

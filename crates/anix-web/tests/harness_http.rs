@@ -126,6 +126,7 @@ impl IsolatedHarness {
             cluster_events: Arc::new(anix_web::server::ClusterEventHub::new()),
             hive_stream: Arc::new(anix_web::server::HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -5624,6 +5625,7 @@ async fn sessions_api_hot_trims_old_human_tail_while_include_archived_and_direct
         external_session_id: None,
         last_context_tokens: None,
         last_context_max_tokens: None,
+        last_supports_compact: None,
         reply_seq: 1,
         completion_seq: 1,
         read_seq: 1,

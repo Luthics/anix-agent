@@ -1639,6 +1639,27 @@ impl SessionRuntime {
                             }
                         }
                         self.capabilities.apply_acp_run_start(&effective_meta);
+                        if !effective_meta.available_commands.is_empty() {
+                            let announced_compact = effective_meta
+                                .available_commands
+                                .iter()
+                                .any(|c| c.trim_start_matches('/').eq_ignore_ascii_case("compact"));
+                            if announced_compact {
+                                if self.meta.last_supports_compact != Some(true) {
+                                    self.meta.last_supports_compact = Some(true);
+                                    meta_dirty = true;
+                                }
+                            } else if self.meta.last_supports_compact.is_none()
+                                && !self
+                                    .meta
+                                    .acp_profile
+                                    .as_deref()
+                                    .is_some_and(|p| p.eq_ignore_ascii_case("agy"))
+                            {
+                                self.meta.last_supports_compact = Some(false);
+                                meta_dirty = true;
+                            }
+                        }
                         if let Some(ref prof) = self.meta.acp_profile
                             && (!effective_meta.available_models.is_empty()
                                 || !effective_meta.model_options.is_empty())
@@ -2917,6 +2938,7 @@ mod tests {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            last_supports_compact: None,
             reply_seq: 0,
             completion_seq: 0,
             read_seq: 0,

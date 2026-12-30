@@ -4158,6 +4158,12 @@ impl WorkbenchEngine {
                         last_activity_unix = w_unix;
                     }
                 }
+                let has_alive_worker = sess.workers.values().any(|w| w.handle.alive);
+                let supports_compact = if has_alive_worker {
+                    sess.capabilities.supports_compact
+                } else {
+                    sess.capabilities.supports_compact || sess.meta.effective_supports_compact()
+                };
                 return Some(SessionIdleMetrics {
                     busy,
                     compacting,
@@ -4168,7 +4174,7 @@ impl WorkbenchEngine {
                     turn_count,
                     created_at_unix,
                     last_activity_unix,
-                    supports_compact: sess.capabilities.supports_compact,
+                    supports_compact,
                 });
             }
         }
@@ -4193,7 +4199,7 @@ impl WorkbenchEngine {
             turn_count,
             created_at_unix,
             last_activity_unix,
-            supports_compact: meta.acp_profile.is_none(),
+            supports_compact: meta.effective_supports_compact(),
         })
     }
 
@@ -4215,7 +4221,7 @@ impl WorkbenchEngine {
             let Some(sess) = guard.host.session(&session_id) else {
                 return Err(format!("session `{session_id}` not open"));
             };
-            if !sess.capabilities.supports_compact {
+            if !sess.capabilities.supports_compact && !sess.meta.effective_supports_compact() {
                 return Err(
                     "compact is not supported by this backend (requires native `anix` or an ACP backend advertising `/compact`)"
                         .into(),

@@ -839,6 +839,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
@@ -1095,6 +1096,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
@@ -1554,6 +1556,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let app = build_router(state);
@@ -1782,6 +1785,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
@@ -2199,6 +2203,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let app = build_router(state.clone());
@@ -2418,6 +2423,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
@@ -2619,6 +2625,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
@@ -2862,6 +2869,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
@@ -3146,6 +3154,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
@@ -3562,6 +3571,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let store = BotStore::open(bots_dir.clone());
@@ -3799,6 +3809,7 @@ mod light_node_tests {
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let store = BotStore::open(bots_dir.clone());
@@ -4078,6 +4089,130 @@ mod light_node_tests {
             st_json["dream_state"]["last_summary"],
             "Completed Phase 1 and prepared clean handoff"
         );
+
+        // 8. Regression (Fix 2): IdleCompact failure writes exponential backoff & deduplicates
+        //    concurrent triggers while `in_flight_compacts` holds the bot.
+        {
+            let mut g = state.in_flight_compacts.lock().unwrap();
+            g.insert("dreambot".into());
+        }
+        let dup_skipped = super::bot_dream_runner::run_idle_compact_for_bot(
+            state.clone(),
+            store.clone(),
+            "dreambot".into(),
+            roll.session_id.clone(),
+            Some(250_000),
+        )
+        .await;
+        assert!(
+            !dup_skipped,
+            "duplicate concurrent idle /compact must be skipped while in_flight_compacts holds bot"
+        );
+        state.in_flight_compacts.lock().unwrap().remove("dreambot");
+
+        // Trigger idle /compact against unmaterialized/missing WAL session -> fails cleanly AND
+        // writes exponential backoff so evaluate_bot_dream_decision will NOT retry every 60s!
+        let fail_ok = super::bot_dream_runner::run_idle_compact_for_bot(
+            state.clone(),
+            store.clone(),
+            "dreambot".into(),
+            roll.session_id.clone(),
+            Some(250_000),
+        )
+        .await;
+        assert!(!fail_ok);
+        let st_compact_fail = load_dream_state(&store, "dreambot");
+        assert_eq!(st_compact_fail.consecutive_failures, 1);
+        let now_check = workbench_proto::now_unix_secs();
+        assert!(st_compact_fail.backoff_until_unix > now_check);
+        assert!(
+            st_compact_fail
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("auto /compact failed")
+        );
+        assert_eq!(
+            workbench_core::bot_dream::evaluate_bot_dream_decision(
+                &bot.dream,
+                &st_compact_fail,
+                &workbench_core::bot_dream::DreamIdleMetrics {
+                    bot_enabled: true,
+                    supports_compact: true,
+                    session_id: Some(roll.session_id.clone()),
+                    last_context_tokens: Some(250_000),
+                    turn_count: 10,
+                    idle_secs: 1800,
+                    ..Default::default()
+                },
+                now_check
+            ),
+            workbench_core::bot_dream::BotDreamDecision::None
+        );
+
+        // 9. Regression (Fix 4b): Dreamer inherits {acp_profile, model, provider} from the Bot's
+        //    active session meta when `bot.binding` leaves them unset!
+        let sdir = engine
+            .sessions_dir()
+            .join("proj-inherit")
+            .join("s-inherit-meta");
+        std::fs::create_dir_all(&sdir).unwrap();
+        let now_iso = workbench_proto::now_rfc3339();
+        let meta = workbench_core::session::SessionMeta {
+            id: "s-inherit-meta".into(),
+            title: "Inherit Bot".into(),
+            cwd: work_dir.clone(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
+            agent_path: std::path::PathBuf::from("anix"),
+            model: Some("gemini-4-neon".into()),
+            provider: Some("acp:agy".into()),
+            reasoning_effort: Some("high".into()),
+            acp_profile: Some("agy".into()),
+            acp_session_id: Some("ext-123".into()),
+            acp_mode: None,
+            import_source: None,
+            external_session_id: None,
+            last_context_tokens: Some(120_000),
+            last_context_max_tokens: Some(1_000_000),
+            last_supports_compact: Some(true),
+            reply_seq: 5,
+            completion_seq: 5,
+            read_seq: 5,
+            manually_unread: false,
+            last_preview: None,
+            parent_session_id: None,
+            parent_node: None,
+            parent_bot_id: None,
+            goal_id: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
+            source: Some("bot:inheritbot".into()),
+            muted_in_sidebar: true,
+            remote_children: Vec::new(),
+            visual_ui_spec_version: 0,
+            injected_contexts: std::collections::BTreeMap::new(),
+            auto_resume: None,
+            prev_session_id: None,
+            active_wal: sdir.join("main.wal.jsonl"),
+            active_leaf: None,
+            approval_policy: ApprovalPolicy::Auto,
+        };
+        workbench_core::session::save_session_meta(&sdir, &meta).unwrap();
+        let mut inherit_bot = BotSpec::new("inheritbot", "Inherit Bot").unwrap();
+        inherit_bot.session_id = Some("s-inherit-meta".into());
+        assert!(inherit_bot.binding.acp_profile.is_none());
+        assert!(inherit_bot.binding.model.is_none());
+        assert!(inherit_bot.binding.provider.is_none());
+        let (prof, mdl, prov) =
+            super::bot_dream_runner::resolve_dreamer_session_binding(&engine, &inherit_bot);
+        assert_eq!(prof.as_deref(), Some("agy"));
+        assert_eq!(mdl.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(prov.as_deref(), Some("acp:agy"));
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

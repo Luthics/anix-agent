@@ -1141,6 +1141,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 cluster_events: Arc::new(crate::server::ClusterEventHub::new()),
                 hive_stream: Arc::new(crate::server::HiveStreamHub::new()),
                 in_flight_dreams: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                in_flight_compacts: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
                 dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             };
             {

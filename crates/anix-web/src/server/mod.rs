@@ -93,6 +93,8 @@ pub struct AppState {
     pub hive_stream: Arc<HiveStreamHub>,
     /// Active idle Dreamer runs keyed by `bot_id` for 0ms human-activity preemption.
     pub in_flight_dreams: Arc<StdMutex<HashMap<String, InFlightDream>>>,
+    /// Active idle `/compact` dispatches keyed by `bot_id` preventing duplicate concurrent triggers.
+    pub in_flight_compacts: Arc<StdMutex<HashSet<String>>>,
     /// Global concurrency gate (`permits = 1`) ensuring at most one Bot Dreamer runs at a time.
     pub dream_semaphore: Arc<tokio::sync::Semaphore>,
 }
