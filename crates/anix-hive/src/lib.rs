@@ -2,6 +2,7 @@
 
 pub mod capabilities;
 pub mod cli;
+pub mod cp;
 pub mod crawler;
 pub mod daemon;
 pub mod maildir;

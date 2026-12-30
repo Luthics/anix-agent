@@ -214,6 +214,31 @@ pub enum HiveCommand {
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
     },
+    /// Stream files or directories across Hive nodes with SHA-256 verification and atomic commit.
+    Cp {
+        /// Source path (`<path>` or `<node>:<path>`).
+        src: String,
+        /// Destination path (`<path>` or `<node>:<path>`).
+        dst: String,
+        /// Copy directories recursively.
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Streaming chunk size in KiB (64..=1024, default 512).
+        #[arg(long, default_value_t = crate::cp::DEFAULT_CHUNK_KB)]
+        chunk_kb: usize,
+        /// Output structured JSON summary.
+        #[arg(long)]
+        json: bool,
+        /// Suppress progress output on stderr.
+        #[arg(short = 'q', long)]
+        quiet: bool,
+        /// Skip extra post-pull remote full-file SHA-256 verification (per-chunk SHA-256 still enforced).
+        #[arg(long = "no-verify")]
+        no_verify: bool,
+        /// Override local daemon `host.sock` path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
     /// Cluster PQ certificates, enrollment tickets, revocation, and CA-signed ACL policies.
     Auth {
         #[command(subcommand)]
@@ -575,6 +600,25 @@ pub fn run(command: HiveCommand) -> ExitCode {
             timeout,
             socket,
         } => run_ping(target, count, timeout, socket),
+        HiveCommand::Cp {
+            src,
+            dst,
+            recursive,
+            chunk_kb,
+            json,
+            quiet,
+            no_verify,
+            socket,
+        } => crate::cp::run_hive_cp(crate::cp::CpOptions {
+            src,
+            dst,
+            recursive,
+            chunk_kb,
+            json,
+            quiet,
+            no_verify,
+            socket,
+        }),
         HiveCommand::Auth { action } => match action {
             HiveAuthAction::Invite {
                 port,
