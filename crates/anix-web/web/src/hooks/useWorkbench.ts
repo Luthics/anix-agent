@@ -470,6 +470,7 @@ export function useWorkbench(
   const [sendingPrompt, setSendingPrompt] = useState(false);
   const [nodeError, setNodeError] = useState<{ status: number; message: string } | null>(null);
   const [retryEpoch, setRetryEpoch] = useState(0);
+  const [sessionsChangedSeq, setSessionsChangedSeq] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeNodeIdRef = useRef<string | null>(activeNodeId);
@@ -2245,6 +2246,7 @@ export function useWorkbench(
             break;
           }
           case 'sessions_changed': {
+            setSessionsChangedSeq((n) => n + 1);
             scheduleRefreshSessions();
             break;
           }
@@ -2481,6 +2483,7 @@ export function useWorkbench(
     removeSession,
     refreshSessions,
     refreshHost,
+    sessionsChangedSeq,
     pushToast,
     dismissToast,
   };

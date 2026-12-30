@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchBots } from '../api';
 import { canonicalBotOrderKey } from '../lib/botOrder';
+import {
+  resolveClusterBotsPollIntervalMs,
+  shouldRefreshBotsOnVisibility,
+} from '../lib/clusterPollingPolicy';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import type { BotListItemDto, GlobalMeshNode } from '../types';
 
@@ -113,6 +117,8 @@ export interface UseClusterBotsOptions {
   refreshTick?: number;
   /** Optional user-defined canonical `<nodeId>:<botId>` order synced via PeerStore. */
   customOrder?: readonly string[] | null;
+  /** True when `/api/cluster/events` SSE is live (disables 15s polling in favor of 3m safety sync). */
+  streamLive?: boolean;
 }
 
 export interface UseClusterBotsResult {
@@ -140,6 +146,7 @@ export function useClusterBots({
   localNodeIdFallback = null,
   refreshTick = 0,
   customOrder = null,
+  streamLive = false,
 }: UseClusterBotsOptions): UseClusterBotsResult {
   const [byNode, setByNode] = useState<Record<string, BotListItemDto[]>>({});
   const [hasLoadedLocal, setHasLoadedLocal] = useState(false);
@@ -151,6 +158,7 @@ export function useClusterBots({
   enabledRef.current = enabled;
   const inflightRef = useRef(false);
   const pendingForceRef = useRef(false);
+  const lastFullFetchAtRef = useRef(0);
 
   const effectiveLocalId = useMemo(
     () =>
@@ -230,6 +238,7 @@ export function useClusterBots({
     if (targets.length === 0) return;
 
     inflightRef.current = true;
+    lastFullFetchAtRef.current = Date.now();
     setSyncing(true);
     try {
       const next: Record<string, BotListItemDto[]> = {};
@@ -275,13 +284,17 @@ export function useClusterBots({
 
   useEffect(() => {
     if (!enabled) return;
+    const intervalMs = resolveClusterBotsPollIntervalMs(streamLive);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void refreshBots('all');
       }
-    }, 15_000);
+    }, intervalMs);
     const onVisible = () => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible' &&
+        shouldRefreshBotsOnVisibility(lastFullFetchAtRef.current, Date.now(), streamLive)
+      ) {
         void refreshBots('all');
       }
     };
@@ -290,7 +303,7 @@ export function useClusterBots({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [enabled, refreshBots]);
+  }, [enabled, streamLive, refreshBots]);
 
   const bots = useMemo(() => {
     const out: ClusterBotEntry[] = [];

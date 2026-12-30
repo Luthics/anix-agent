@@ -145,6 +145,14 @@ import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
 import { ACP_PROFILE_ARGS_HINT, isKnownAcpProfile } from './lib/acpProfiles';
+import {
+  computeQuestionsEventDelayMs,
+  isNotificationInboxLikelyCompacted,
+  resolveQuestionsFallbackIntervalMs,
+  shouldRefreshQuestionsForNodeEvent,
+  shouldRefreshQuestionsOnVisibility,
+  shouldRunLegacyBotSessionsBridge,
+} from './lib/clusterPollingPolicy';
 import { hasDeviceTools } from './lib/deviceTools';
 import { isLightNode, isOnlineWorkbenchGateway } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
@@ -456,6 +464,7 @@ export function App() {
     createNewSession,
     removeSession,
     refreshHost,
+    sessionsChangedSeq,
     pushToast,
     dismissToast,
   } = useWorkbench(activeNodeId, initialRoute.view === 'chat' ? initialRoute.sessionId : null);
@@ -684,7 +693,12 @@ export function App() {
     localNodeIdFallback: clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? host?.hostname ?? null,
     refreshTick: botRefreshTick,
     customOrder: botOrder,
+    streamLive: clusterEvents.streamLive,
   });
+
+  // Track nodes that have emitted native `node_bots_changed` (`bots_gen`) frames over SSE so
+  // the legacy `node_sessions` fallback bridge skips them permanently without affecting older peers.
+  const botsGenCapableNodesRef = useRef<Set<string>>(new Set());
 
   // Real-time cross-node Bot unread / activity sync pushed over `/api/cluster/events`.
   const lastBotsChangedSeqRef = useRef(0);
@@ -692,6 +706,7 @@ export function App() {
     const evt = clusterEvents.lastBotsChanged;
     if (authRequired || !evt || evt.seq === lastBotsChangedSeqRef.current) return;
     lastBotsChangedSeqRef.current = evt.seq;
+    botsGenCapableNodesRef.current.add(evt.nodeId);
     void refreshBotsList(evt.nodeId);
     const activeBotHost = botNodeId ?? localGatewayId;
     if (activeView === 'bots' && (!activeBotHost || evt.nodeId === activeBotHost)) {
@@ -718,10 +733,19 @@ export function App() {
     const hasBotSession =
       Boolean(nodeSessions?.some((s) => s.source?.startsWith('bot:'))) ||
       botsListRef.current.some((b) => b.nodeId === evt.nodeId);
-    if (!hasBotSession) return;
     const now = Date.now();
     const prevAt = lastNodeSessionsBotSyncRef.current[evt.nodeId] ?? 0;
-    if (now - prevAt < 2500) return;
+    if (
+      !shouldRunLegacyBotSessionsBridge({
+        nodeId: evt.nodeId,
+        botsGenCapableNodes: botsGenCapableNodesRef.current,
+        hasBotSession,
+        prevSyncAtMs: prevAt,
+        nowMs: now,
+      })
+    ) {
+      return;
+    }
     lastNodeSessionsBotSyncRef.current[evt.nodeId] = now;
     const timer = window.setTimeout(() => {
       void refreshBotsList(evt.nodeId);
@@ -942,16 +966,29 @@ export function App() {
     [snapshot, activeNodeId, sendCommand, triggerComposerInsert, pushToast],
   );
 
+  const refreshNotificationsPromiseRef = useRef<Promise<void> | null>(null);
   const refreshNotifications = useCallback(async () => {
     if (authRequired) return;
-    try {
-      const res = await fetchHiveNotifications();
-      setNotifications(res.notifications);
-      setUnreadNotifications(res.unread_count);
-    } catch {
-      // ignore transient errors while reconnecting
+    if (refreshNotificationsPromiseRef.current) {
+      return refreshNotificationsPromiseRef.current;
     }
+    const req = (async () => {
+      try {
+        const res = await fetchHiveNotifications();
+        setNotifications(res.notifications);
+        setUnreadNotifications(res.unread_count);
+      } catch {
+        // ignore transient errors while reconnecting
+      } finally {
+        refreshNotificationsPromiseRef.current = null;
+      }
+    })();
+    refreshNotificationsPromiseRef.current = req;
+    return req;
   }, [authRequired]);
+
+  const inboxModalOpenRef = useRef(inboxModalOpen);
+  inboxModalOpenRef.current = inboxModalOpen;
 
   // Sync Hive notifications live from `/api/cluster/events` SSE (zero 10s polling when live).
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
@@ -990,13 +1027,21 @@ export function App() {
         }
       }
     }
-    setNotifications(incoming);
     setUnreadNotifications(clusterEvents.unreadNotifications);
+    if (
+      inboxModalOpenRef.current &&
+      isNotificationInboxLikelyCompacted(incoming, clusterEvents.unreadNotifications)
+    ) {
+      void refreshNotifications();
+    } else {
+      setNotifications(incoming);
+    }
   }, [
     clusterEvents.notifications,
     clusterEvents.unreadNotifications,
     displayPrefs.desktopNotifications,
     pushToast,
+    refreshNotifications,
   ]);
 
   useEffect(() => {
@@ -2194,10 +2239,15 @@ export function App() {
   );
 
   const activeQuestionSessionId = snapshot?.session_id ?? null;
+  const activeQuestionSessionBusy = Boolean(snapshot?.workers.some((w) => w.busy));
   const sessionQuestionsRef = useRef<AsyncQuestionDto[]>(sessionQuestions);
   sessionQuestionsRef.current = sessionQuestions;
   const inFlightQuestionIdsRef = useRef<Map<string, Set<string>>>(new Map());
   const questionsReqSeqRef = useRef(0);
+  const lastQuestionsFetchAtRef = useRef(0);
+  const questionsEventTimerRef = useRef<number | null>(null);
+  const lastHandledQuestionsWsSeqRef = useRef(sessionsChangedSeq);
+  const lastHandledQuestionsNodeSeqRef = useRef(clusterEvents.lastNodeSessionsUpdated?.seq ?? 0);
 
   const refreshSessionQuestions = useCallback(async () => {
     const seq = ++questionsReqSeqRef.current;
@@ -2205,6 +2255,7 @@ export function App() {
       setSessionQuestions([]);
       return;
     }
+    lastQuestionsFetchAtRef.current = Date.now();
     const targetNode = activeNodeId;
     const targetSid = activeQuestionSessionId;
     const qKey = `${targetNode ?? '__local__'}:${targetSid}`;
@@ -2224,16 +2275,95 @@ export function App() {
     }
   }, [activeNodeId, activeQuestionSessionId, authRequired]);
 
-  useEffect(() => {
-    void refreshSessionQuestions();
+  const scheduleThrottledQuestionsRefresh = useCallback(() => {
     if (!activeQuestionSessionId || authRequired) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
+    if (questionsEventTimerRef.current !== null) return;
+    const delayMs = computeQuestionsEventDelayMs(lastQuestionsFetchAtRef.current, Date.now());
+    if (delayMs === 0) {
+      void refreshSessionQuestions();
+      return;
+    }
+    questionsEventTimerRef.current = window.setTimeout(() => {
+      questionsEventTimerRef.current = null;
+      void refreshSessionQuestions();
+    }, delayMs);
+  }, [activeQuestionSessionId, authRequired, refreshSessionQuestions]);
+
+  // 1. Fetch once whenever the viewed session or host changes (and clear pending throttle timer).
+  useEffect(() => {
+    if (questionsEventTimerRef.current !== null) {
+      window.clearTimeout(questionsEventTimerRef.current);
+      questionsEventTimerRef.current = null;
+    }
+    void refreshSessionQuestions();
+    return () => {
+      if (questionsEventTimerRef.current !== null) {
+        window.clearTimeout(questionsEventTimerRef.current);
+        questionsEventTimerRef.current = null;
+      }
+    };
+  }, [activeQuestionSessionId, authRequired, refreshSessionQuestions]);
+
+  // 2. Event-driven refresh (800ms throttled) on active-session WS `sessions_changed` or
+  //    matching-node `node_sessions` SSE updates (e.g. POST /api/sessions/{id}/questions).
+  useEffect(() => {
+    if (sessionsChangedSeq === lastHandledQuestionsWsSeqRef.current) return;
+    lastHandledQuestionsWsSeqRef.current = sessionsChangedSeq;
+    scheduleThrottledQuestionsRefresh();
+  }, [sessionsChangedSeq, scheduleThrottledQuestionsRefresh]);
+
+  useEffect(() => {
+    const evt = clusterEvents.lastNodeSessionsUpdated;
+    if (!evt || evt.seq === lastHandledQuestionsNodeSeqRef.current) return;
+    lastHandledQuestionsNodeSeqRef.current = evt.seq;
+    if (shouldRefreshQuestionsForNodeEvent(evt.nodeId, activeNodeId, localGatewayId)) {
+      scheduleThrottledQuestionsRefresh();
+    }
+  }, [
+    clusterEvents.lastNodeSessionsUpdated,
+    activeNodeId,
+    localGatewayId,
+    scheduleThrottledQuestionsRefresh,
+  ]);
+
+  // 3. Throttled visibilitychange refresh (>= 15s) + busy-only low-frequency safety fallback
+  //    (zero periodic polling when idle!).
+  useEffect(() => {
+    if (!activeQuestionSessionId || authRequired) return;
+    const onVisible = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        shouldRefreshQuestionsOnVisibility(lastQuestionsFetchAtRef.current, Date.now())
+      ) {
         void refreshSessionQuestions();
       }
-    }, 5_000);
-    return () => window.clearInterval(timer);
-  }, [activeQuestionSessionId, authRequired, refreshSessionQuestions]);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    const fallbackIntervalMs = resolveQuestionsFallbackIntervalMs(
+      activeQuestionSessionBusy,
+      clusterEvents.streamLive,
+    );
+    const timer =
+      fallbackIntervalMs !== null
+        ? window.setInterval(() => {
+            if (document.visibilityState === 'visible') {
+              void refreshSessionQuestions();
+            }
+          }, fallbackIntervalMs)
+        : null;
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [
+    activeQuestionSessionId,
+    activeQuestionSessionBusy,
+    authRequired,
+    clusterEvents.streamLive,
+    refreshSessionQuestions,
+  ]);
 
   const handleRespondSessionQuestion = useCallback(
     async (
@@ -4799,8 +4929,10 @@ export function App() {
       <NotificationInboxModal
         open={inboxModalOpen}
         notifications={notifications}
+        totalUnreadCount={unreadNotifications}
         hasActiveSession={snapshot !== null}
         onClose={() => setInboxModalOpen(false)}
+        onHydrateFull={refreshNotifications}
         onOpenBot={(botId, fromNode) => {
           const resolvedNode =
             fromNode && fromNode !== localGatewayId ? fromNode : null;

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, Bot, Check, CheckCheck, Send, ShieldAlert, Trash2, X } from 'lucide-react';
 import type { NotificationRecordDto } from '../api';
 import { useI18n } from '../lib/i18n';
@@ -25,8 +25,10 @@ function levelBadgeStyle(level: 'interrupt' | 'ambient' | 'digest'): { bg: strin
 interface NotificationInboxModalProps {
   open: boolean;
   notifications: NotificationRecordDto[];
+  totalUnreadCount?: number;
   hasActiveSession: boolean;
   onClose: () => void;
+  onHydrateFull?: () => void;
   onAck: (id: string) => void;
   onDelete: (id: string) => void;
   onHandToAgent: (rec: NotificationRecordDto) => void;
@@ -45,8 +47,10 @@ function formatTime(ms: number): string {
 export function NotificationInboxModal({
   open,
   notifications,
+  totalUnreadCount,
   hasActiveSession,
   onClose,
+  onHydrateFull,
   onAck,
   onDelete,
   onHandToAgent,
@@ -54,6 +58,15 @@ export function NotificationInboxModal({
 }: NotificationInboxModalProps) {
   const { t } = useI18n();
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
+
+  // Silently hydrate full untruncated inbox history once per drawer open (SSE frames carry
+  // compacted previews to keep streaming traffic <8 KB while full bodies live on GET /notifications).
+  const onHydrateFullRef = useRef(onHydrateFull);
+  onHydrateFullRef.current = onHydrateFull;
+  useEffect(() => {
+    if (!open) return;
+    onHydrateFullRef.current?.();
+  }, [open]);
 
   const counts = useMemo(() => {
     const c = { all: notifications.length, interrupt: 0, ambient: 0, digest: 0 };
@@ -73,7 +86,10 @@ export function NotificationInboxModal({
 
   if (!open) return null;
 
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  const unreadCount =
+    typeof totalUnreadCount === 'number'
+      ? Math.max(totalUnreadCount, notifications.filter((n) => !n.read).length)
+      : notifications.filter((n) => !n.read).length;
 
   return (
     <div

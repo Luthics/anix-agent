@@ -1764,7 +1764,7 @@ export function killRuntimeTask(
 }
 
 export function fetchBots(nodeId: string | null = null): Promise<{ bots: BotListItemDto[] }> {
-  return requestJson<{ bots: BotListItemDto[] }>(`${nodePrefix(nodeId)}/api/bots`, {
+  return requestJson<{ bots: BotListItemDto[] }>(`${nodePrefix(nodeId)}/api/bots?summary=1`, {
     timeoutMs: 10_000,
   });
 }
