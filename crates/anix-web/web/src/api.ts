@@ -4,6 +4,8 @@ import type {
   AttentionReportDto,
   AsyncQuestionDto,
   BotDetailDto,
+  BotDreamRunOutcomeDto,
+  BotDreamStatusDto,
   BotEnvelopeDto,
   BotGoalDto,
   BotGoalStatus,
@@ -2016,6 +2018,37 @@ export function rolloverBotSession(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ note: note || undefined }),
       timeoutMs: 15_000,
+    },
+  );
+}
+
+export function fetchBotDreamStatus(
+  id: string,
+  nodeId: string | null = null,
+): Promise<BotDreamStatusDto> {
+  return requestJson<BotDreamStatusDto>(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/dream-status`,
+    { timeoutMs: 10_000 },
+  );
+}
+
+export function triggerBotDream(
+  id: string,
+  opts: {
+    mode?: 'auto' | 'light' | 'deep';
+    dry_run?: boolean;
+    rollover?: boolean;
+    force?: boolean;
+  } = {},
+  nodeId: string | null = null,
+): Promise<BotDreamRunOutcomeDto> {
+  return requestJson<BotDreamRunOutcomeDto>(
+    `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/dream`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
+      timeoutMs: 195_000,
     },
   );
 }

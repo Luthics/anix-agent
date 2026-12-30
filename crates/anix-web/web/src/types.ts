@@ -2039,6 +2039,93 @@ export interface BotListItemDto {
   can_manage?: boolean;
 }
 
+export type BotDreamMode = 'light' | 'deep';
+
+export interface BotDreamPolicyDto {
+  enabled: boolean;
+  idle_compact_secs: number;
+  compact_token_threshold: number;
+  compact_cooldown_secs: number;
+  idle_light_dream_secs: number;
+  light_dream_interval_secs: number;
+  light_dream_min_turns: number;
+  light_dream_turn_trigger: number;
+  idle_deep_dream_secs: number;
+  rollover_token_threshold: number;
+  rollover_turn_threshold: number;
+  rollover_max_session_age_secs: number;
+  rollover_cooldown_secs: number;
+}
+
+export interface BotDreamStateDto {
+  last_dream_session_id?: string | null;
+  last_dream_seq: number;
+  last_dream_at_unix: number;
+  last_dream_turn_count?: number;
+  last_mode?: BotDreamMode | null;
+  last_summary?: string | null;
+  last_error?: string | null;
+  last_compact_at_unix: number;
+  last_compact_tokens?: number | null;
+  last_rollover_at_unix: number;
+  consecutive_failures: number;
+  backoff_until_unix: number;
+}
+
+export interface SessionIdleMetricsDto {
+  busy: boolean;
+  compacting: boolean;
+  pending_approvals_count: number;
+  pending_elicitations_count: number;
+  last_context_tokens?: number | null;
+  last_context_max_tokens?: number | null;
+  turn_count: number;
+  created_at_unix: number;
+  last_activity_unix: number;
+  supports_compact: boolean;
+}
+
+export interface BotDreamStatusDto {
+  ok: boolean;
+  bot_id: string;
+  dream_state: BotDreamStateDto;
+  policy: BotDreamPolicyDto;
+  metrics?: SessionIdleMetricsDto | null;
+  running: boolean;
+  running_mode?: BotDreamMode | null;
+  running_started_at_unix?: number | null;
+}
+
+export interface BotDreamApplyReportDto {
+  summary: string;
+  snapshot_dir?: string | null;
+  applied_memory_md: boolean;
+  memory_md_bytes?: number | null;
+  written_topics?: string[];
+  deleted_topics?: string[];
+  applied_handoff_md: boolean;
+  handoff_truncated: boolean;
+  updated_goals?: string[];
+  rejected_reasons?: string[];
+}
+
+export interface BotDreamRunOutcomeDto {
+  ok: boolean;
+  bot_id: string;
+  mode: BotDreamMode;
+  status: string;
+  dry_run: boolean;
+  report?: BotDreamApplyReportDto | null;
+  rollover?: {
+    bot: BotSpecDto;
+    previous_session_id?: string | null;
+    session_id: string;
+    archived_messages: number;
+  } | null;
+  dream_state: BotDreamStateDto;
+  error?: string | null;
+}
+
 export interface BotDetailDto extends BotListItemDto {
   memory: string;
   goals?: BotGoalDto[];
@@ -2047,6 +2134,7 @@ export interface BotDetailDto extends BotListItemDto {
   requests?: BotRequestDto[];
   triggers: UnifiedTriggerDto[];
   agent_card: Record<string, unknown>;
+  dream_status?: BotDreamStatusDto | null;
 }
 
 export interface BotBindingPatchDto {

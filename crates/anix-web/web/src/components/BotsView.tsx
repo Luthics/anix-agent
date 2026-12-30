@@ -53,10 +53,12 @@ import {
   deleteTrigger,
   ensureBotSession,
   fetchBotDetail,
+  fetchBotDreamStatus,
   recoverBot,
   respondBotRequest,
   rolloverBotSession,
   toggleTrigger,
+  triggerBotDream,
   updateBot,
   updateBotGoal,
   updateBotMemory,
@@ -101,13 +103,14 @@ import {
   shouldShowMobileFullBotRoster,
 } from '../lib/botViewState';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { cleanSessionTitle, fmtBytes, fmtRelativeTime } from '../lib/format';
+import { cleanSessionTitle, fmtBytes, fmtRelativeTime, fmtTokens } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { formatMobileBackBadge } from '../lib/mobileNav';
 import { botNavId } from '../lib/sidebarNav';
 import type {
   AsyncQuestionDto,
   BotDetailDto,
+  BotDreamStatusDto,
   BotGoalDto,
   BotGoalStatus,
   GoalWakeContractDto,
@@ -386,6 +389,8 @@ export function BotsView({
   const [showClosedGoals, setShowClosedGoals] = useState(false);
   const [savingGoal, setSavingGoal] = useState(false);
   const [rollingOver, setRollingOver] = useState(false);
+  const [dreaming, setDreaming] = useState(false);
+  const [liveDreamStatus, setLiveDreamStatus] = useState<BotDreamStatusDto | null>(null);
   const [recoveringBot, setRecoveringBot] = useState(false);
 
   // Optional inline Schedule Reminder inside Triggers drawer
@@ -937,6 +942,81 @@ export function BotsView({
       await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const detailDreamStatus = useMemo<BotDreamStatusDto | null>(() => {
+    if (detail && liveDreamStatus && liveDreamStatus.bot_id === detail.bot.id) {
+      return liveDreamStatus;
+    }
+    return detail?.dream_status ?? null;
+  }, [detail, liveDreamStatus]);
+
+  useEffect(() => {
+    setLiveDreamStatus(null);
+  }, [selectedBotId, effectiveNodeId]);
+
+  useEffect(() => {
+    if (!drawerOpen || !detail?.bot.id) return;
+    if (drawerTab !== 'profile' && drawerTab !== 'memory') return;
+    let cancelled = false;
+    const bid = detail.bot.id;
+    const node = effectiveNodeId;
+    void fetchBotDreamStatus(bid, node)
+      .then((res) => {
+        if (!cancelled) setLiveDreamStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [drawerOpen, drawerTab, detail?.bot.id, effectiveNodeId]);
+
+  const handleTriggerDream = async () => {
+    if (!detail || dreaming || detailDreamStatus?.running) return;
+    const bid = detail.bot.id;
+    setDreaming(true);
+    try {
+      const res = await triggerBotDream(
+        bid,
+        { mode: 'auto', dry_run: false },
+        effectiveNodeId,
+      );
+      if (res.status === 'rolled_over' && res.rollover?.session_id) {
+        onToast(t('bots.dream_toast_rolled_over'), 'success');
+        onBindBotSession(bid, effectiveNodeId, res.rollover.session_id);
+      } else if (res.status === 'applied') {
+        onToast(
+          t('bots.dream_toast_applied', {
+            summary: res.report?.summary || res.dream_state.last_summary || 'OK',
+          }),
+          'success',
+        );
+      } else if (res.status === 'skipped_no_signal') {
+        onToast(t('bots.dream_toast_no_signal'), 'info');
+      } else if (res.status === 'preempted') {
+        onToast(t('bots.dream_toast_preempted'), 'info');
+      } else {
+        onToast(
+          t('bots.dream_toast_failed', { error: res.error || res.status }),
+          'error',
+        );
+      }
+      const [freshDream] = await Promise.all([
+        fetchBotDreamStatus(bid, effectiveNodeId).catch(() => null),
+        refreshList(),
+        refreshDetail(bid),
+      ]);
+      if (freshDream) setLiveDreamStatus(freshDream);
+    } catch (err) {
+      onToast(
+        t('bots.dream_toast_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+        'error',
+      );
+    } finally {
+      setDreaming(false);
     }
   };
 
@@ -2726,6 +2806,167 @@ export function BotsView({
                     </pre>
                   </div>
                 </details>
+
+                {/* Idle Dreaming & Auto-Maintenance Status */}
+                {(() => {
+                  const ds = detailDreamStatus;
+                  const st = ds?.dream_state;
+                  const pol = ds?.policy;
+                  const met = ds?.metrics ?? null;
+                  const isRunning = Boolean(dreaming || ds?.running);
+                  const dreamEnabled = pol?.enabled ?? true;
+                  const compactThreshold = pol?.compact_token_threshold ?? 200_000;
+                  const rolloverThreshold = pol?.rollover_token_threshold ?? 380_000;
+                  const ctxTokens = met?.last_context_tokens ?? null;
+                  const ctxPct =
+                    ctxTokens != null && rolloverThreshold > 0
+                      ? Math.min(100, Math.round((ctxTokens / rolloverThreshold) * 100))
+                      : 0;
+                  const ctxTone =
+                    ctxTokens != null && ctxTokens >= rolloverThreshold
+                      ? 'is-danger'
+                      : ctxTokens != null && ctxTokens >= compactThreshold
+                        ? 'is-warn'
+                        : '';
+                  const lastDreamRel =
+                    st && st.last_dream_at_unix > 0
+                      ? fmtRelativeTime(new Date(st.last_dream_at_unix * 1000).toISOString())
+                      : null;
+                  const lastCompactRel =
+                    st && st.last_compact_at_unix > 0
+                      ? fmtRelativeTime(new Date(st.last_compact_at_unix * 1000).toISOString())
+                      : null;
+                  const lastRolloverRel =
+                    st && st.last_rollover_at_unix > 0
+                      ? fmtRelativeTime(new Date(st.last_rollover_at_unix * 1000).toISOString())
+                      : null;
+
+                  return (
+                    <div className="anix-bots-card anix-bot-dream-card" data-testid="bot-dream-card">
+                      <div className="anix-bots-card-top">
+                        <span
+                          className="anix-bots-section-title"
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                        >
+                          <Sparkles size={13} />
+                          <span>{t('bots.dream_section_title')}</span>
+                          <span
+                            className={`anix-bot-dream-pill${
+                              isRunning ? ' is-running' : dreamEnabled ? ' is-auto' : ''
+                            }`}
+                          >
+                            {isRunning
+                              ? t('bots.dream_running')
+                              : dreamEnabled
+                                ? t('bots.dream_status_enabled')
+                                : t('bots.dream_status_disabled')}
+                          </span>
+                        </span>
+                        {detail.can_manage !== false && (
+                          <button
+                            type="button"
+                            className="anix-btn sm"
+                            data-testid="bot-dream-now-btn"
+                            disabled={isRunning}
+                            title={t('bots.dream_now_tip')}
+                            onClick={() => void handleTriggerDream()}
+                          >
+                            <RefreshCw
+                              size={12}
+                              className={isRunning ? 'anix-spin' : undefined}
+                            />
+                            <span>
+                              {isRunning ? t('bots.dream_running') : t('bots.dream_now_btn')}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+
+                      {met && (
+                        <div className="anix-bot-dream-ctx">
+                          <div className="anix-bot-dream-meta-row">
+                            <span className="anix-bot-dream-label">
+                              {t('bots.dream_context_usage')}
+                            </span>
+                            <span className="anix-bot-dream-val">
+                              {ctxTokens != null
+                                ? `${fmtTokens(ctxTokens)} / ${fmtTokens(rolloverThreshold)}`
+                                : '—'}
+                              {' · '}
+                              {t('bots.dream_turns', { count: met.turn_count })}
+                            </span>
+                          </div>
+                          {ctxTokens != null && (
+                            <div className="anix-bot-dream-bar" aria-hidden="true">
+                              <div
+                                className={`anix-bot-dream-bar-fill${ctxTone ? ` ${ctxTone}` : ''}`}
+                                style={{ width: `${ctxPct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="anix-bot-dream-rows">
+                        <div className="anix-bot-dream-meta-row">
+                          <span className="anix-bot-dream-label">{t('bots.dream_last_run')}</span>
+                          <span className="anix-bot-dream-val">
+                            {lastDreamRel ? (
+                              <>
+                                {st?.last_mode && (
+                                  <span className="anix-bot-dream-mode">
+                                    {st.last_mode === 'deep'
+                                      ? t('bots.dream_mode_deep')
+                                      : t('bots.dream_mode_light')}
+                                  </span>
+                                )}
+                                <span>{lastDreamRel}</span>
+                              </>
+                            ) : (
+                              <span className="anix-bot-dream-muted">{t('bots.dream_never')}</span>
+                            )}
+                          </span>
+                        </div>
+
+                        {st?.last_summary && (
+                          <p className="anix-bot-dream-summary">{st.last_summary}</p>
+                        )}
+
+                        {lastCompactRel && (
+                          <div className="anix-bot-dream-meta-row">
+                            <span className="anix-bot-dream-label">
+                              {t('bots.dream_last_compact')}
+                            </span>
+                            <span className="anix-bot-dream-val">
+                              {lastCompactRel}
+                              {st?.last_compact_tokens != null
+                                ? ` · ${fmtTokens(st.last_compact_tokens)}`
+                                : ''}
+                            </span>
+                          </div>
+                        )}
+
+                        {lastRolloverRel && (
+                          <div className="anix-bot-dream-meta-row">
+                            <span className="anix-bot-dream-label">
+                              {t('bots.dream_last_rollover')}
+                            </span>
+                            <span className="anix-bot-dream-val">{lastRolloverRel}</span>
+                          </div>
+                        )}
+
+                        {st && st.consecutive_failures > 0 && st.last_error && (
+                          <div className="anix-bot-dream-error">
+                            <span>
+                              {t('bots.dream_backoff_hint', { count: st.consecutive_failures })}
+                            </span>
+                            <span className="anix-bot-dream-error-detail">{st.last_error}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Seamless Session Roll-over & Underlying Session History */}
                 <div className="anix-bots-card" style={{ gap: 8 }}>

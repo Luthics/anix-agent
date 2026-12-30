@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { fetchBotDetail, recoverBot } from '../src/api';
+import { fetchBotDetail, fetchBotDreamStatus, recoverBot, triggerBotDream } from '../src/api';
 import {
   computeBotWorkingState,
   isBotPureTimelineItem,
@@ -301,6 +301,74 @@ describe('single-track Bot timeline helpers', () => {
           url: '/api/nodes/debian-dev/api/bots/509/recover',
           method: 'POST',
           body: '{"retry_last_prompt":false}',
+        },
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('fetchBotDreamStatus and triggerBotDream route locally and across remote nodes', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          bot_id: 'chief',
+          mode: 'light',
+          status: 'skipped_no_signal',
+          dry_run: false,
+          running: false,
+          dream_state: {
+            last_dream_seq: 12,
+            last_dream_at_unix: 1700000000,
+            last_compact_at_unix: 0,
+            last_rollover_at_unix: 0,
+            consecutive_failures: 0,
+            backoff_until_unix: 0,
+          },
+          policy: {
+            enabled: true,
+            idle_compact_secs: 900,
+            compact_token_threshold: 200000,
+            compact_cooldown_secs: 7200,
+            idle_light_dream_secs: 1800,
+            light_dream_interval_secs: 21600,
+            light_dream_min_turns: 4,
+            light_dream_turn_trigger: 20,
+            idle_deep_dream_secs: 1200,
+            rollover_token_threshold: 380000,
+            rollover_turn_threshold: 250,
+            rollover_max_session_age_secs: 604800,
+            rollover_cooldown_secs: 21600,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const st = await fetchBotDreamStatus('chief', 'debian-dev');
+      expect(st.running).toBe(false);
+      expect(st.policy.rollover_token_threshold).toBe(380000);
+      const run = await triggerBotDream('chief', { mode: 'auto', dry_run: false });
+      expect(run.status).toBe('skipped_no_signal');
+      expect(calls).toEqual([
+        {
+          url: '/api/nodes/debian-dev/api/bots/chief/dream-status',
+          method: undefined,
+          body: undefined,
+        },
+        {
+          url: '/api/bots/chief/dream',
+          method: 'POST',
+          body: '{"mode":"auto","dry_run":false}',
         },
       ]);
     } finally {
