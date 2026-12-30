@@ -124,6 +124,7 @@ impl IsolatedHarness {
                 None,
             )),
             cluster_events: Arc::new(anix_web::server::ClusterEventHub::new()),
+            hive_stream: Arc::new(anix_web::server::HiveStreamHub::new()),
         }
     }
 }
@@ -5805,6 +5806,211 @@ async fn session_approve_and_elicitation_http_fallback_are_idempotent_and_propos
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
     assert!(done, "background propose command did not settle within 4s");
+
+    unsafe { restore_env("ANIX_BOTS_DIR", prev_bots) };
+}
+
+#[tokio::test]
+async fn bots_list_summary_omits_instructions_and_async_questions_emit_sessions_changed() {
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let bots_dir = harness.root.join("bots-summary-test");
+    fs::create_dir_all(&bots_dir).unwrap();
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    unsafe { std::env::set_var("ANIX_BOTS_DIR", &bots_dir) };
+
+    let app = build_router(harness.state(false, true));
+    let long_instructions = "You are a deeply detailed Always-On partner. "
+        .repeat(60)
+        .trim()
+        .to_owned();
+
+    // 1. Create a bot with sizable instructions.
+    let create_bot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "summary-bot",
+                        "name": "Summary Bot",
+                        "instructions": long_instructions,
+                        "binding": { "cwd": harness.root.join("project"), "policy": "auto" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_bot.status(), StatusCode::CREATED);
+
+    // 2. Default `GET /api/bots` retains full instructions (backwards-compatible for CLI/3P).
+    let full_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/bots")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_resp.status(), StatusCode::OK);
+    let full_json: serde_json::Value = serde_json::from_slice(
+        &full_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        full_json["bots"][0]["bot"]["instructions"].as_str(),
+        Some(long_instructions.as_str())
+    );
+
+    // 3. `GET /api/bots?summary=1` and `?summary=true` strip `instructions` to `""`.
+    for qs in ["summary=1", "summary=true"] {
+        let slim_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/bots?{qs}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slim_resp.status(), StatusCode::OK);
+        let slim_json: serde_json::Value = serde_json::from_slice(
+            &slim_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(slim_json["bots"][0]["bot"]["id"], "summary-bot");
+        assert_eq!(slim_json["bots"][0]["bot"]["instructions"], "");
+    }
+
+    // 4. `GET /api/bots/{id}` detail still returns full instructions for editing!
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/bots/summary-bot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json: serde_json::Value = serde_json::from_slice(
+        &detail_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        detail_json["bot"]["instructions"].as_str(),
+        Some(long_instructions.as_str())
+    );
+
+    // 5. Async questions create & respond emit `ServerEvent::SessionsChanged` immediately!
+    let sess_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "cwd": harness.root.join("project") }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_resp.status(), StatusCode::CREATED);
+    let sess_json: serde_json::Value = serde_json::from_slice(
+        &sess_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let sid = sess_json["session_id"].as_str().unwrap().to_owned();
+
+    let mut ev_rx = harness.engine.subscribe_events();
+    let gen_before_create = harness.engine.sessions_generation();
+
+    let q_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/questions"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Proceed with deploy?",
+                        "choices": ["yes", "no"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_create.status(), StatusCode::CREATED);
+    let q_json: serde_json::Value = serde_json::from_slice(
+        &q_create.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let qid = q_json["request_id"].as_str().unwrap().to_owned();
+    assert!(
+        harness.engine.sessions_generation() > gen_before_create,
+        "creating async question must bump sessions_generation"
+    );
+    let mut saw_create_ev = false;
+    while let Ok((_, ev)) = ev_rx.try_recv() {
+        if matches!(ev, workbench_proto::ServerEvent::SessionsChanged) {
+            saw_create_ev = true;
+        }
+    }
+    assert!(
+        saw_create_ev,
+        "creating async question must broadcast ServerEvent::SessionsChanged"
+    );
+
+    let gen_before_respond = harness.engine.sessions_generation();
+    let q_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{sid}/questions/{qid}/respond"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "decision": "cancel" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::OK);
+    assert!(
+        harness.engine.sessions_generation() > gen_before_respond,
+        "responding to async question must bump sessions_generation"
+    );
+    let mut saw_respond_ev = false;
+    while let Ok((_, ev)) = ev_rx.try_recv() {
+        if matches!(ev, workbench_proto::ServerEvent::SessionsChanged) {
+            saw_respond_ev = true;
+        }
+    }
+    assert!(
+        saw_respond_ev,
+        "responding to async question must broadcast ServerEvent::SessionsChanged"
+    );
 
     unsafe { restore_env("ANIX_BOTS_DIR", prev_bots) };
 }

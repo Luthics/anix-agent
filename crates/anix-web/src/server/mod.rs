@@ -89,6 +89,8 @@ pub struct AppState {
     pub plugin_caps: Arc<crate::plugin_caps::PluginCapabilitySync>,
     /// Ref-counted cluster event aggregator (`GET /api/cluster/events` SSE).
     pub cluster_events: Arc<ClusterEventHub>,
+    /// Ref-counted singleton Hive mesh topology stream hub (`GET /api/hive/stream` SSE).
+    pub hive_stream: Arc<HiveStreamHub>,
 }
 
 /// Bounded in-memory loop-prevention and reply-deduplication state for peer `anix.send`.
@@ -758,6 +760,7 @@ use cluster_events::*;
 use config::*;
 use files::*;
 use files_ws::*;
+pub use hive::HiveStreamHub;
 use hive::*;
 use light_node::*;
 use locales::*;

@@ -932,23 +932,43 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct BotListQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
 /// List visible Always-On bots with live runtime status (`GET /api/bots`).
+///
+/// When `?summary=1` / `?summary=true` is passed, `bot.instructions` is cleared to `""` to trim
+/// list payloads by ~60%+ without altering `GET /api/bots/{id}` or default CLI responses.
 pub(super) async fn api_list_bots(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<BotListQuery>,
 ) -> Response {
     let principal = match resolve_principal(&state, &headers, q.token.as_deref()) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    let summary_mode = super::parse_bool_param(q.summary.as_deref());
     let store = BotStore::open_default();
     let cfg = load_workflows_config(&default_triggers_config_path()).unwrap_or_default();
     let (bots, invalid) = store.list_with_errors();
     let items: Vec<serde_json::Value> = bots
         .iter()
         .filter(|b| can_view_bot(&principal, b))
-        .map(|b| compute_bot_runtime_state(&state, b, &store, &cfg, &principal))
+        .map(|b| {
+            if summary_mode {
+                let mut slim = b.clone();
+                slim.instructions.clear();
+                compute_bot_runtime_state(&state, &slim, &store, &cfg, &principal)
+            } else {
+                compute_bot_runtime_state(&state, b, &store, &cfg, &principal)
+            }
+        })
         .collect();
     let mut body = serde_json::Map::new();
     body.insert("bots".to_owned(), serde_json::json!(items));
@@ -1038,7 +1058,7 @@ pub(super) async fn api_list_cluster_bots(
                     &hive_c,
                     &peer,
                     "GET",
-                    "api/bots",
+                    "api/bots?summary=1",
                     &HeaderMap::new(),
                     b"",
                     true,

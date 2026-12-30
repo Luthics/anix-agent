@@ -245,10 +245,15 @@ async fn api_node_http_proxy_inner(
     let clean_rest = raw_rest;
     let query_str = parts.uri.query().map(ToOwned::to_owned);
 
-    // 1. Try direct TCP (+ APQT/1) with HTTP/1.1 keep-alive pooling when a direct address is known;
-    //    fall back cleanly to Relay on connect/handshake failure so mixed Tailscale/NAT topologies never stall.
+    // 1. Try direct TCP (+ APQT/1) with HTTP/1.1 keep-alive pooling when a direct address is known
+    //    and not in short direct-path cooldown; fall back cleanly to Relay on connect/handshake
+    //    failure so mixed Tailscale/NAT topologies never stall.
+    let has_relay = relay_fallback.is_some();
+    let cooldown = direct_path_cooldown();
     let mut direct_err: Option<(StatusCode, String)> = None;
-    if let Some(ref addr) = direct_addr {
+    if let Some(ref addr) = direct_addr
+        && cooldown.should_try_direct(addr, has_relay)
+    {
         let path_and_query = match query_str.as_deref() {
             Some(q) if !q.is_empty() => format!("/v1/workbench/{clean_rest}?{q}"),
             _ => format!("/v1/workbench/{clean_rest}"),
@@ -256,11 +261,7 @@ async fn api_node_http_proxy_inner(
         let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
             return (StatusCode::BAD_REQUEST, "invalid proxy path").into_response();
         };
-        let connect_timeout = if relay_fallback.is_some() {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(6)
-        };
+        let (connect_timeout, pq_timeout) = direct_timeouts(has_relay);
         let pq_cfg = hive.mesh_shared.pq_config();
         let hive_token = hive.mesh_shared.token();
         let pool = direct_http_pool();
@@ -272,9 +273,25 @@ async fn api_node_http_proxy_inner(
         let used_pooled = pooled_sender.is_some();
         let sender_res = match pooled_sender {
             Some(s) => Ok(s),
-            None => {
-                connect_direct_http_sender(node_id, addr, connect_timeout, pq_cfg.clone()).await
-            }
+            None => match connect_direct_http_sender(
+                node_id,
+                addr,
+                connect_timeout,
+                pq_timeout,
+                pq_cfg.clone(),
+            )
+            .await
+            {
+                Ok(s) => {
+                    cooldown.record_direct_success(addr);
+                    Ok(s)
+                }
+                Err(e) => {
+                    cooldown.record_direct_failure(addr);
+                    pool.evict(&pool_key);
+                    Err(e)
+                }
+            },
         };
 
         match sender_res {
@@ -300,11 +317,13 @@ async fn api_node_http_proxy_inner(
                             node_id,
                             addr,
                             connect_timeout,
+                            pq_timeout,
                             pq_cfg.clone(),
                         )
                         .await
                         {
                             Ok(mut fresh) => {
+                                cooldown.record_direct_success(addr);
                                 let Some(retry_req) = build_proxy_upstream_request(
                                     &parts.method,
                                     &upstream_uri,
@@ -324,6 +343,8 @@ async fn api_node_http_proxy_inner(
                                 (fresh, retry_res)
                             }
                             Err(e) => {
+                                cooldown.record_direct_failure(addr);
+                                pool.evict(&pool_key);
                                 if let Some(relay) = relay_fallback {
                                     // Body was empty for GET/HEAD; fall back to relay directly.
                                     return relay_http_fallback(
@@ -571,7 +592,11 @@ pub(super) async fn bridge_remote_node_ws(
 ) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    if let Some(addr) = direct_addr {
+    let has_relay = relay_fallback.is_some();
+    let cooldown = direct_path_cooldown();
+    if let Some(addr) = direct_addr
+        && cooldown.should_try_direct(&addr, has_relay)
+    {
         let ws_url = match forward_query.as_deref() {
             Some(q) => format!("ws://{addr}/v1/workbench/ws?{q}"),
             None => format!("ws://{addr}/v1/workbench/ws"),
@@ -594,11 +619,7 @@ pub(super) async fn bridge_remote_node_ws(
                     req.headers_mut().insert(header::AUTHORIZATION, hv);
                 }
             }
-            let connect_timeout = if relay_fallback.is_some() {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_secs(8)
-            };
+            let (connect_timeout, pq_timeout) = direct_timeouts(has_relay);
             if let Some(ref cfg) = pq_cfg {
                 if let Ok(Ok(tcp)) =
                     tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr))
@@ -606,20 +627,27 @@ pub(super) async fn bridge_remote_node_ws(
                 {
                     let _ = tcp.set_nodelay(true);
                     if let Ok(Ok(pq_stream)) =
-                        tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, cfg))
-                            .await
-                        && let Ok((upstream_ws, _)) =
-                            tokio_tungstenite::client_async(req, pq_stream).await
+                        tokio::time::timeout(pq_timeout, connect_pq_async(tcp, cfg)).await
+                        && let Ok(Ok((upstream_ws, _))) = tokio::time::timeout(
+                            pq_timeout,
+                            tokio_tungstenite::client_async(req, pq_stream),
+                        )
+                        .await
                     {
+                        cooldown.record_direct_success(&addr);
                         pump_remote_ws(client_ws, upstream_ws, client_gz).await;
                         return;
                     }
                 }
+                cooldown.record_direct_failure(&addr);
             } else if let Ok(Ok((upstream_ws, _))) =
                 tokio::time::timeout(connect_timeout, tokio_tungstenite::connect_async(req)).await
             {
+                cooldown.record_direct_success(&addr);
                 pump_remote_ws(client_ws, upstream_ws, client_gz).await;
                 return;
+            } else {
+                cooldown.record_direct_failure(&addr);
             }
         }
     }

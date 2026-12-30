@@ -37,6 +37,69 @@ const REMOTE_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 const LEGACY_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const LEGACY_REPROBE_INTERVAL: Duration = Duration::from_secs(300);
 
+const SSE_NOTIF_MAX_TOTAL: usize = 50;
+const SSE_NOTIF_RECENT_TARGET: usize = 30;
+const SSE_NOTIF_BODY_MAX_CHARS: usize = 320;
+
+fn truncate_utf8_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return text.to_owned(),
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+        out
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Compact a full notification inbox for SSE delivery (`cluster_init` & `notifications` frames):
+/// - Preserves all unread records (up to 50, newest first).
+/// - Backfills recent read records in reverse chronological order up to 30 total items (capped at 50).
+/// - Truncates each SSE preview `body` on a safe UTF-8 char boundary at 320 characters (`…` suffix).
+///
+/// Full untruncated bodies remain available via `GET /api/notifications`.
+pub(super) fn compact_notifications_for_sse(
+    mut list: Vec<anix_hive::notifications::NotificationRecord>,
+) -> Vec<anix_hive::notifications::NotificationRecord> {
+    list.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    let mut unread = Vec::new();
+    let mut read = Vec::new();
+    for rec in list {
+        if !rec.read {
+            unread.push(rec);
+        } else {
+            read.push(rec);
+        }
+    }
+
+    let mut selected: Vec<anix_hive::notifications::NotificationRecord> =
+        unread.into_iter().take(SSE_NOTIF_MAX_TOTAL).collect();
+    if selected.len() < SSE_NOTIF_RECENT_TARGET {
+        let need = SSE_NOTIF_RECENT_TARGET - selected.len();
+        selected.extend(read.into_iter().take(need));
+    }
+    selected.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    for rec in &mut selected {
+        rec.body = truncate_utf8_chars_with_ellipsis(&rec.body, SSE_NOTIF_BODY_MAX_CHARS);
+    }
+    selected
+}
+
 /// Declarative sidebar badge state published by a plugin (via `POST /api/plugins/{id}/events`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginBadgeState {
@@ -333,9 +396,10 @@ impl ClusterEventHub {
         if self.subscribers.load(Ordering::Acquire) == 0 {
             return;
         }
+        let compact = compact_notifications_for_sse(notifications);
         let payload = serde_json::json!({
             "type": "notifications",
-            "notifications": notifications,
+            "notifications": compact,
             "unread_count": unread_count,
         })
         .to_string();
@@ -386,7 +450,7 @@ impl ClusterEventHub {
             let store = hive.mesh_shared.notifications();
             let list = store.list(false);
             let unread = list.iter().filter(|r| !r.read).count();
-            (list, unread)
+            (compact_notifications_for_sse(list), unread)
         } else {
             (Vec::new(), 0)
         };
@@ -775,7 +839,11 @@ async fn connect_and_watch_remote_events_ws(
     let hive_token = hive.mesh_shared.token();
     let pq_cfg = hive.mesh_shared.pq_config();
 
-    if let Some(addr) = direct_addr {
+    let has_relay = relay_fallback.is_some();
+    let cooldown = direct_path_cooldown();
+    if let Some(addr) = direct_addr
+        && cooldown.should_try_direct(&addr, has_relay)
+    {
         let ws_url = format!("ws://{addr}/v1/workbench/ws?mode=events");
         if let Ok(mut req) = ws_url.into_client_request() {
             req.headers_mut().insert(
@@ -793,11 +861,7 @@ async fn connect_and_watch_remote_events_ws(
                     req.headers_mut().insert(header::AUTHORIZATION, hv);
                 }
             }
-            let connect_timeout = if relay_fallback.is_some() {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_secs(6)
-            };
+            let (connect_timeout, pq_timeout) = direct_timeouts(has_relay);
             if let Some(ref cfg) = pq_cfg {
                 if let Ok(Ok(tcp)) =
                     tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr))
@@ -805,39 +869,57 @@ async fn connect_and_watch_remote_events_ws(
                 {
                     let _ = tcp.set_nodelay(true);
                     if let Ok(Ok(pq_stream)) =
-                        tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, cfg))
-                            .await
+                        tokio::time::timeout(pq_timeout, connect_pq_async(tcp, cfg)).await
                     {
-                        match tokio_tungstenite::client_async(req, pq_stream).await {
-                            Ok((ws, _)) => {
+                        match tokio::time::timeout(
+                            pq_timeout,
+                            tokio_tungstenite::client_async(req, pq_stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok((ws, _))) => {
+                                cooldown.record_direct_success(&addr);
                                 return pump_remote_events_ws(hub, peer_id, stop, ws).await;
                             }
-                            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
                                 if matches!(
                                     resp.status(),
                                     StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
                                 ) =>
                             {
+                                cooldown.record_direct_success(&addr);
                                 return RemoteWsOutcome::AuthDenied;
                             }
-                            Err(_) => {}
+                            _ => {
+                                cooldown.record_direct_failure(&addr);
+                            }
                         }
+                    } else {
+                        cooldown.record_direct_failure(&addr);
                     }
+                } else {
+                    cooldown.record_direct_failure(&addr);
                 }
             } else {
-                match tokio_tungstenite::connect_async(req).await {
-                    Ok((ws, _)) => {
+                match tokio::time::timeout(connect_timeout, tokio_tungstenite::connect_async(req))
+                    .await
+                {
+                    Ok(Ok((ws, _))) => {
+                        cooldown.record_direct_success(&addr);
                         return pump_remote_events_ws(hub, peer_id, stop, ws).await;
                     }
-                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                    Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
                         if matches!(
                             resp.status(),
                             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
                         ) =>
                     {
+                        cooldown.record_direct_success(&addr);
                         return RemoteWsOutcome::AuthDenied;
                     }
-                    Err(_) => {}
+                    _ => {
+                        cooldown.record_direct_failure(&addr);
+                    }
                 }
             }
         }
@@ -1177,5 +1259,108 @@ mod tests {
         assert_eq!(parsed["ns"], "ui_prefs");
         assert_eq!(parsed["key"], "bot_order");
         assert_eq!(parsed["keys"], serde_json::json!(["bot_order"]));
+    }
+
+    fn sample_notification(
+        id: &str,
+        created_at_ms: u64,
+        read: bool,
+        body: String,
+    ) -> anix_hive::notifications::NotificationRecord {
+        anix_hive::notifications::NotificationRecord {
+            id: id.to_owned(),
+            created_at_ms,
+            from_node: "debian-dev".to_owned(),
+            from_role: "admin".to_owned(),
+            from_tags: Vec::new(),
+            trust: "peer_report".to_owned(),
+            severity: "info".to_owned(),
+            level: "ambient".to_owned(),
+            bot_id: Some("anix-agent".to_owned()),
+            request_id: None,
+            title: format!("Title {id}"),
+            body,
+            read,
+        }
+    }
+
+    #[test]
+    fn compact_notifications_for_sse_preserves_unread_caps_size_and_truncates_utf8_cleanly() {
+        // 1. 12 unread + 40 read records -> keeps all 12 unread + 18 newest read = 30 total.
+        let mut records = Vec::new();
+        for i in 0..40u64 {
+            records.push(sample_notification(
+                &format!("read-{i:02}"),
+                1_000 + i * 10,
+                true,
+                "x".repeat(4_000),
+            ));
+        }
+        // Include older unread items and a multi-byte UTF-8 body right above 320 chars.
+        let cjk_long = "你好世界🚀".repeat(80); // 400 chars (> 320)
+        let exact_320 = "a".repeat(320);
+        for i in 0..12u64 {
+            let body = if i == 0 {
+                cjk_long.clone()
+            } else if i == 1 {
+                exact_320.clone()
+            } else {
+                format!("unread-{i}")
+            };
+            records.push(sample_notification(
+                &format!("unread-{i:02}"),
+                100 + i,
+                false,
+                body,
+            ));
+        }
+
+        let compact = compact_notifications_for_sse(records);
+        assert_eq!(compact.len(), 30);
+        assert_eq!(compact.iter().filter(|r| !r.read).count(), 12);
+        assert_eq!(compact.iter().filter(|r| r.read).count(), 18);
+        // Sorted newest-first.
+        assert!(compact.windows(2).all(|w| w[0].created_at_ms >= w[1].created_at_ms));
+
+        let cjk_rec = compact.iter().find(|r| r.id == "unread-00").unwrap();
+        assert_eq!(cjk_rec.body.chars().count(), 321); // 320 chars + '…'
+        assert!(cjk_rec.body.ends_with('…'));
+
+        let exact_rec = compact.iter().find(|r| r.id == "unread-01").unwrap();
+        assert_eq!(exact_rec.body, exact_320);
+        assert!(!exact_rec.body.ends_with('…'));
+
+        // 2. 65 unread + 10 read -> caps total at 50 (all unread, newest first), while broadcast
+        //    still carries the true full `unread_count = 65`!
+        let mut many_unread = Vec::new();
+        for i in 0..65u64 {
+            many_unread.push(sample_notification(
+                &format!("u-{i:02}"),
+                5_000 + i,
+                false,
+                "z".repeat(500),
+            ));
+        }
+        for i in 0..10u64 {
+            many_unread.push(sample_notification(
+                &format!("r-{i:02}"),
+                9_000 + i,
+                true,
+                "read".to_owned(),
+            ));
+        }
+        let hub = ClusterEventHub::new();
+        let mut rx = hub.broadcast_tx.subscribe();
+        hub.subscribers.store(1, Ordering::Release);
+        let true_unread = many_unread.iter().filter(|r| !r.read).count();
+        hub.broadcast_notifications(many_unread, true_unread);
+        let raw = rx.try_recv().expect("notifications SSE payload");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["type"], "notifications");
+        assert_eq!(parsed["unread_count"], 65);
+        let sent_list = parsed["notifications"].as_array().unwrap();
+        assert_eq!(sent_list.len(), 50);
+        assert!(sent_list.iter().all(|item| item["read"] == false));
+        assert!(sent_list[0]["id"] == "u-64");
     }
 }

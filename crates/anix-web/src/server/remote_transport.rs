@@ -7,6 +7,87 @@ use super::*;
 
 pub(super) const DIRECT_POOL_IDLE_TTL: Duration = Duration::from_secs(50);
 pub(super) const DIRECT_POOL_MAX_PER_ADDR: usize = 4;
+pub(super) const DIRECT_COOLDOWN_DURATION: Duration = Duration::from_secs(45);
+pub(super) const DIRECT_CONNECT_TIMEOUT_WITH_RELAY: Duration = Duration::from_millis(1200);
+pub(super) const DIRECT_CONNECT_TIMEOUT_NO_RELAY: Duration = Duration::from_secs(6);
+pub(super) const DIRECT_PQ_TIMEOUT_WITH_RELAY: Duration = Duration::from_millis(1800);
+pub(super) const DIRECT_PQ_TIMEOUT_NO_RELAY: Duration = Duration::from_secs(8);
+
+/// Lightweight process-wide cooldown state machine for unreachable direct TCP / `APQT/1`
+/// addresses when a warm Blind-E2E Relay fallback exists.
+///
+/// - When `has_relay == false`, direct dialing is NEVER skipped (and full 6s/8s timeouts apply).
+/// - When `has_relay == true`, tighter 1.2s TCP / 1.8s PQ budgets prevent multi-second blackholes,
+///   and any direct connect/handshake failure puts that `addr` into a 45s cooldown so subsequent
+///   requests route over Relay instantaneously; after 45s, direct dialing is re-probed once and
+///   restored immediately upon success.
+pub(super) struct DirectPathCooldown {
+    cooldown: Duration,
+    failed_until: StdMutex<HashMap<String, Instant>>,
+}
+
+impl DirectPathCooldown {
+    pub(super) fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            failed_until: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn should_try_direct(&self, addr: &str, has_relay: bool) -> bool {
+        self.should_try_direct_at(addr, has_relay, Instant::now())
+    }
+
+    pub(super) fn should_try_direct_at(&self, addr: &str, has_relay: bool, now: Instant) -> bool {
+        if !has_relay {
+            return true;
+        }
+        let Ok(mut map) = self.failed_until.lock() else {
+            return true;
+        };
+        match map.get(addr).copied() {
+            Some(until) if now < until => false,
+            Some(_) => {
+                map.remove(addr);
+                true
+            }
+            None => true,
+        }
+    }
+
+    pub(super) fn record_direct_failure(&self, addr: &str) {
+        self.record_direct_failure_at(addr, Instant::now());
+    }
+
+    pub(super) fn record_direct_failure_at(&self, addr: &str, now: Instant) {
+        if let Ok(mut map) = self.failed_until.lock() {
+            if map.len() >= 64 {
+                map.retain(|_, until| now < *until);
+            }
+            map.insert(addr.to_owned(), now + self.cooldown);
+        }
+    }
+
+    pub(super) fn record_direct_success(&self, addr: &str) {
+        if let Ok(mut map) = self.failed_until.lock() {
+            map.remove(addr);
+        }
+    }
+}
+
+pub(super) fn direct_path_cooldown() -> &'static DirectPathCooldown {
+    static COOLDOWN: OnceLock<DirectPathCooldown> = OnceLock::new();
+    COOLDOWN.get_or_init(|| DirectPathCooldown::new(DIRECT_COOLDOWN_DURATION))
+}
+
+/// Return `(tcp_connect_timeout, pq_handshake_timeout)` for direct dialing.
+pub(super) fn direct_timeouts(has_relay: bool) -> (Duration, Duration) {
+    if has_relay {
+        (DIRECT_CONNECT_TIMEOUT_WITH_RELAY, DIRECT_PQ_TIMEOUT_WITH_RELAY)
+    } else {
+        (DIRECT_CONNECT_TIMEOUT_NO_RELAY, DIRECT_PQ_TIMEOUT_NO_RELAY)
+    }
+}
 
 pub(super) type Http1Sender = hyper::client::conn::http1::SendRequest<Body>;
 
@@ -181,15 +262,14 @@ pub(super) async fn connect_direct_http_sender(
     node_id: &str,
     addr: &str,
     connect_timeout: Duration,
+    pq_timeout: Duration,
     pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
 ) -> Result<Http1Sender, (StatusCode, String)> {
     match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
         Ok(Ok(tcp)) => {
             let _ = tcp.set_nodelay(true);
             if let Some(pq_cfg) = pq_cfg {
-                match tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, &pq_cfg))
-                    .await
-                {
+                match tokio::time::timeout(pq_timeout, connect_pq_async(tcp, &pq_cfg)).await {
                     Ok(Ok(pq_stream)) => {
                         let io = hyper_util::rt::TokioIo::new(pq_stream);
                         match hyper::client::conn::http1::handshake(io).await {
@@ -421,12 +501,12 @@ pub(super) async fn call_remote_node_http(
         .map_err(|e| format!("invalid HTTP method `{method}`: {e}"))?;
     let is_idempotent = is_idempotent_http_method(&hyper_method);
 
-    if let Some(ref addr) = direct_addr {
-        let connect_timeout = if relay_fallback.is_some() {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(6)
-        };
+    let has_relay = relay_fallback.is_some();
+    let cooldown = direct_path_cooldown();
+    if let Some(ref addr) = direct_addr
+        && cooldown.should_try_direct(addr, has_relay)
+    {
+        let (connect_timeout, pq_timeout) = direct_timeouts(has_relay);
         let uri = format!("/v1/workbench/{clean_path}")
             .parse::<Uri>()
             .map_err(|e| format!("invalid URI: {e}"))?;
@@ -440,7 +520,25 @@ pub(super) async fn call_remote_node_http(
             &pool_key,
             is_idempotent,
             max_body_bytes,
-            || connect_direct_http_sender(node_id, addr, connect_timeout, pq_cfg.clone()),
+            || {
+                let pq = pq_cfg.clone();
+                let pk = pool_key.clone();
+                async move {
+                    match connect_direct_http_sender(node_id, addr, connect_timeout, pq_timeout, pq)
+                        .await
+                    {
+                        Ok(sender) => {
+                            cooldown.record_direct_success(addr);
+                            Ok(sender)
+                        }
+                        Err(err) => {
+                            cooldown.record_direct_failure(addr);
+                            pool.evict(&pk);
+                            Err(err)
+                        }
+                    }
+                }
+            },
             || {
                 build_proxy_upstream_request(
                     &hyper_method,
@@ -553,6 +651,48 @@ mod tests {
         assert!(!is_idempotent_http_method(&hyper::Method::DELETE));
     }
 
+    #[test]
+    fn direct_timeouts_tighten_with_relay_and_preserve_full_budget_without_relay() {
+        assert_eq!(
+            direct_timeouts(true),
+            (Duration::from_millis(1200), Duration::from_millis(1800))
+        );
+        assert_eq!(
+            direct_timeouts(false),
+            (Duration::from_secs(6), Duration::from_secs(8))
+        );
+    }
+
+    #[test]
+    fn direct_path_cooldown_skips_when_relay_present_never_skips_without_relay_and_recovers() {
+        let cd = DirectPathCooldown::new(Duration::from_secs(45));
+        let t0 = Instant::now();
+        let addr = "100.64.0.9:19001";
+
+        // Initially direct dialing is always allowed.
+        assert!(cd.should_try_direct_at(addr, true, t0));
+        assert!(cd.should_try_direct_at(addr, false, t0));
+
+        // After direct connect/PQ failure, relay-capable calls skip straight to Relay for 45s.
+        cd.record_direct_failure_at(addr, t0);
+        assert!(!cd.should_try_direct_at(addr, true, t0 + Duration::from_secs(1)));
+        assert!(!cd.should_try_direct_at(addr, true, t0 + Duration::from_secs(44)));
+        // Without a relay fallback, direct dialing is NEVER skipped even during cooldown.
+        assert!(cd.should_try_direct_at(addr, false, t0 + Duration::from_secs(10)));
+        // Unrelated addresses are unaffected.
+        assert!(cd.should_try_direct_at("100.64.0.4:19001", true, t0 + Duration::from_secs(1)));
+
+        // Once 45s expires, direct probing resumes automatically.
+        assert!(cd.should_try_direct_at(addr, true, t0 + Duration::from_secs(45)));
+
+        // A new failure followed by an explicit success clears cooldown immediately.
+        let t1 = t0 + Duration::from_secs(50);
+        cd.record_direct_failure_at(addr, t1);
+        assert!(!cd.should_try_direct_at(addr, true, t1 + Duration::from_secs(5)));
+        cd.record_direct_success(addr);
+        assert!(cd.should_try_direct_at(addr, true, t1 + Duration::from_secs(6)));
+    }
+
     #[tokio::test]
     async fn pooled_retry_runs_for_get_and_never_retries_post() {
         // Spawn a mock TCP server that serves 1 OK response on a keep-alive connection,
@@ -606,7 +746,7 @@ mod tests {
             &key,
             true,
             1024,
-            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), None),
+            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), Duration::from_secs(2), None),
             || {
                 build_proxy_upstream_request(
                     &hyper::Method::GET,
@@ -631,7 +771,7 @@ mod tests {
             &key,
             true,
             1024,
-            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), None),
+            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), Duration::from_secs(2), None),
             || {
                 build_proxy_upstream_request(
                     &hyper::Method::GET,
@@ -657,7 +797,7 @@ mod tests {
             &key,
             false,
             1024,
-            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), None),
+            || connect_direct_http_sender("test", &addr, Duration::from_secs(2), Duration::from_secs(2), None),
             || {
                 build_proxy_upstream_request(
                     &hyper::Method::POST,

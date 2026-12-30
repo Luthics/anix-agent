@@ -833,6 +833,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
 
         // 1. Direct local IPC (`host.web.sock`, MCP/CLI) without `x-anix-ingress: human` -> Agent.
@@ -1086,6 +1087,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
 
         let bot_store = BotStore::open(tmp.join("bots"));
@@ -1542,6 +1544,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
         let app = build_router(state);
 
@@ -1767,6 +1770,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
 
         let store = BotStore::open(tmp.join("bots"));
@@ -2181,6 +2185,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
         let app = build_router(state.clone());
 
@@ -2397,6 +2402,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
 
         // 1. Verify `filter_server_event_for_view(..., BotPure)` forwards Error notices while
@@ -2595,6 +2601,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
 
         let bot_store = workbench_core::bots::BotStore::open(tmp.join("bots"));
@@ -2835,6 +2842,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
 
         let resp = super::plugins::api_list_plugins_in_dir(
@@ -3116,6 +3124,7 @@ mod light_node_tests {
                 None,
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
         };
 
         let store = BotStore::open(bots_dir.clone());

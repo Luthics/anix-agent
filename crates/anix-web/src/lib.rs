@@ -1139,6 +1139,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 plugin_services: Arc::new(crate::server::PluginServiceManager::new()),
                 plugin_caps,
                 cluster_events: Arc::new(crate::server::ClusterEventHub::new()),
+                hive_stream: Arc::new(crate::server::HiveStreamHub::new()),
             };
             {
                 let wakeup_state = internal_state.clone();

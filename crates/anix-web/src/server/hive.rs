@@ -1023,6 +1023,471 @@ pub(super) async fn api_hive_exec(
     }
 }
 
+const HIVE_STREAM_IDLE_GRACE: Duration = Duration::from_secs(10);
+const HIVE_STREAM_LOCAL_DEBOUNCE: Duration = Duration::from_millis(1500);
+const HIVE_STREAM_REMOTE_DEBOUNCE: Duration = Duration::from_millis(1500);
+const HIVE_STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(45);
+const HIVE_WATCHER_BACKOFF_INITIAL_SECS: u64 = 4;
+const HIVE_WATCHER_BACKOFF_MAX_SECS: u64 = 30;
+
+fn bucket_latency_50ms(ms: f64) -> u64 {
+    if !ms.is_finite() || ms <= 0.0 {
+        0
+    } else {
+        (ms / 50.0).round() as u64
+    }
+}
+
+/// Deterministic deduplication signature for a [`anix_hive::GlobalMeshView`].
+///
+/// Deliberately ignores `crawled_at_ms`, per-node `uptime_ms`, raw float pheromone decay, and
+/// sub-50ms RTT micro-jitter (`ewma_latency_ms` is bucketed at 50ms) so idle mesh crawls never
+/// re-broadcast identical 30 KB snapshots, while any real change to node membership, online state,
+/// labels, capabilities, edges, inflight counters, errors, or routing `events` triggers an
+/// immediate SSE broadcast.
+pub(super) fn canonical_mesh_signature(view: &anix_hive::GlobalMeshView) -> String {
+    let mut errors = view.errors.clone();
+    errors.sort();
+
+    let mut nodes: Vec<serde_json::Value> = view
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut caps = n.capabilities.clone();
+            caps.sort();
+            let mut taints = n.taints.clone();
+            taints.sort();
+            serde_json::json!({
+                "id": n.id,
+                "kind": n.kind,
+                "online": n.online,
+                "is_local": n.is_local,
+                "workbench_available": n.workbench_available,
+                "relay_connected": n.relay_connected,
+                "legacy_health_only": n.legacy_health_only,
+                "host_gateway": n.host_gateway,
+                "advertise": n.advertise,
+                "endpoint": n.endpoint,
+                "os": n.os,
+                "arch": n.arch,
+                "inflight": n.inflight,
+                "capabilities": caps,
+                "labels": n.labels,
+                "taints": taints,
+                "cost_tier": n.cost_tier,
+                "ewma_latency_bucket_50ms": n.ewma_latency_ms.map(bucket_latency_50ms),
+            })
+        })
+        .collect();
+    nodes.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+
+    let mut edges: Vec<serde_json::Value> = view
+        .edges
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "from": e.from,
+                "to": e.to,
+                "kind": e.kind,
+                "scheme": e.scheme,
+                "is_relay": e.is_relay,
+                "dynamic": e.dynamic,
+                "enabled": e.enabled,
+                "inflight": e.inflight,
+                "ewma_latency_bucket_50ms": bucket_latency_50ms(e.ewma_latency_ms),
+            })
+        })
+        .collect();
+    edges.sort_by(|a, b| {
+        (
+            a["from"].as_str(),
+            a["to"].as_str(),
+            a["kind"].as_str(),
+            a["scheme"].as_str(),
+        )
+            .cmp(&(
+                b["from"].as_str(),
+                b["to"].as_str(),
+                b["kind"].as_str(),
+                b["scheme"].as_str(),
+            ))
+    });
+
+    let events: Vec<serde_json::Value> = view
+        .events
+        .iter()
+        .map(|ev| {
+            serde_json::json!({
+                "seq": ev.seq,
+                "ts_ms": ev.ts_ms,
+                "kind": ev.kind,
+                "node_id": ev.node_id,
+                "target": ev.target,
+                "peer_id": ev.peer_id,
+                "exit_code": ev.exit_code,
+                "detail": ev.detail,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "ok": view.ok,
+        "entry": view.entry,
+        "local_node_id": view.local_node_id,
+        "gateways_crawled": view.gateways_crawled,
+        "errors": errors,
+        "nodes": nodes,
+        "edges": edges,
+        "events": events,
+    })
+    .to_string()
+}
+
+fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(250)));
+    }
+}
+
+fn spawn_remote_mesh_watchers(
+    view: &anix_hive::GlobalMeshView,
+    watched: &mut BTreeSet<String>,
+    local_adv_norm: Option<&str>,
+    rtx: &tokio::sync::mpsc::UnboundedSender<()>,
+    tok: Option<String>,
+    pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    for node in &view.nodes {
+        if node.kind != "gateway" || node.is_local {
+            continue;
+        }
+        let Some(ref adv) = node.advertise else {
+            continue;
+        };
+        let Ok(addr) = anix_hive::normalize_host_port(adv) else {
+            continue;
+        };
+        if local_adv_norm == Some(addr.as_str()) {
+            continue;
+        }
+        if !watched.insert(addr.clone()) {
+            continue;
+        }
+        let rtx = rtx.clone();
+        let tok = tok.clone();
+        let pq_cfg = pq_cfg.clone();
+        let stop_flag = Arc::clone(stop_flag);
+        std::thread::spawn(move || {
+            let mut connected_once = false;
+            let mut backoff_secs = HIVE_WATCHER_BACKOFF_INITIAL_SECS;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let mut skip_first = !connected_once;
+                let mut stream_received_event = false;
+                let res = anix_hive::subscribe_upstream_sse_pq(
+                    &addr,
+                    tok.as_deref(),
+                    pq_cfg.as_deref(),
+                    || {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        stream_received_event = true;
+                        connected_once = true;
+                        if skip_first {
+                            skip_first = false;
+                            return true;
+                        }
+                        rtx.send(()).is_ok()
+                    },
+                );
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if res.is_ok() || stream_received_event {
+                    backoff_secs = HIVE_WATCHER_BACKOFF_INITIAL_SECS;
+                    if connected_once {
+                        let _ = rtx.send(());
+                    }
+                    sleep_interruptible(Duration::from_secs(2), &stop_flag);
+                } else {
+                    if connected_once {
+                        connected_once = false;
+                        let _ = rtx.send(());
+                    }
+                    sleep_interruptible(Duration::from_secs(backoff_secs), &stop_flag);
+                    backoff_secs = (backoff_secs * 2).min(HIVE_WATCHER_BACKOFF_MAX_SECS);
+                }
+            }
+        });
+    }
+}
+
+/// Process-wide ref-counted singleton hub for `GET /api/hive/stream` SSE.
+///
+/// Shares a single mesh crawl loop and a single set of upstream peer watchers across 1..N open
+/// browser tabs, immediately delivers the cached latest snapshot to newly connected tabs, and
+/// tears down all background tasks + watcher threads after `idle_grace` (default `10s`) once
+/// the last subscriber disconnects.
+#[derive(Debug)]
+pub struct HiveStreamHub {
+    broadcast_tx: tokio::sync::broadcast::Sender<String>,
+    subscribers: std::sync::atomic::AtomicUsize,
+    supervisor_running: AtomicBool,
+    wake_supervisor: tokio::sync::Notify,
+    idle_grace: Duration,
+    /// `(canonical_signature, raw_json)`
+    latest_snapshot: std::sync::RwLock<Option<(String, String)>>,
+}
+
+impl Default for HiveStreamHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HiveStreamHub {
+    pub fn new() -> Self {
+        Self::with_idle_grace(HIVE_STREAM_IDLE_GRACE)
+    }
+
+    pub fn with_idle_grace(idle_grace: Duration) -> Self {
+        let (broadcast_tx, _) = tokio::sync::broadcast::channel(32);
+        Self {
+            broadcast_tx,
+            subscribers: std::sync::atomic::AtomicUsize::new(0),
+            supervisor_running: AtomicBool::new(false),
+            wake_supervisor: tokio::sync::Notify::new(),
+            idle_grace,
+            latest_snapshot: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.load(Ordering::Acquire)
+    }
+
+    pub fn is_supervisor_running(&self) -> bool {
+        self.supervisor_running.load(Ordering::Acquire)
+    }
+
+    pub fn latest_json(&self) -> Option<String> {
+        self.latest_snapshot
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, json)| json.clone()))
+    }
+
+    /// Deduplicate `view` via [`canonical_mesh_signature`] and broadcast to active SSE clients
+    /// ONLY when topology/status/events actually changed.
+    pub(super) fn publish_if_changed(&self, view: &anix_hive::GlobalMeshView) -> bool {
+        let sig = canonical_mesh_signature(view);
+        let Ok(json) = serde_json::to_string(view) else {
+            return false;
+        };
+        let changed = {
+            let mut guard = self
+                .latest_snapshot
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let same = guard.as_ref().is_some_and(|(prev_sig, _)| prev_sig == &sig);
+            if same {
+                false
+            } else {
+                *guard = Some((sig, json.clone()));
+                true
+            }
+        };
+        if changed && self.subscribers.load(Ordering::Acquire) > 0 {
+            let _ = self.broadcast_tx.send(json);
+        }
+        changed
+    }
+
+    fn clear_cache(&self) {
+        if let Ok(mut guard) = self.latest_snapshot.write() {
+            *guard = None;
+        }
+    }
+
+    fn subscribe(
+        self: &Arc<Self>,
+        shared: Option<Arc<MeshSharedState>>,
+    ) -> (
+        tokio::sync::broadcast::Receiver<String>,
+        HiveStreamSseGuard,
+        Option<String>,
+    ) {
+        let rx = self.broadcast_tx.subscribe();
+        let initial = self.latest_json();
+        self.subscribers.fetch_add(1, Ordering::AcqRel);
+        self.ensure_supervisor_running(shared);
+        self.wake_supervisor.notify_one();
+        let guard = HiveStreamSseGuard {
+            hub: Arc::clone(self),
+        };
+        (rx, guard, initial)
+    }
+
+    fn ensure_supervisor_running(self: &Arc<Self>, shared: Option<Arc<MeshSharedState>>) {
+        if self
+            .supervisor_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let hub = Arc::clone(self);
+        tokio::spawn(async move {
+            run_hive_stream_supervisor(hub, shared).await;
+        });
+    }
+}
+
+struct HiveStreamSseGuard {
+    hub: Arc<HiveStreamHub>,
+}
+
+impl Drop for HiveStreamSseGuard {
+    fn drop(&mut self) {
+        let prev = self.hub.subscribers.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            self.hub.wake_supervisor.notify_one();
+        }
+    }
+}
+
+async fn run_hive_stream_supervisor(hub: Arc<HiveStreamHub>, shared: Option<Arc<MeshSharedState>>) {
+    loop {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut local_rx = shared.as_ref().map(|s| s.sse_tx.subscribe());
+        let (remote_tx, mut remote_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut watched_addrs: BTreeSet<String> = BTreeSet::new();
+        let local_adv_norm = shared
+            .as_ref()
+            .and_then(|s| anix_hive::normalize_host_port(&s.advertise()).ok());
+
+        let mut heartbeat = tokio::time::interval(HIVE_STREAM_HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let _ = heartbeat.tick().await;
+
+        let mut need_immediate_crawl = shared.is_some();
+        let mut idle_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            if hub.subscribers.load(Ordering::Acquire) == 0 {
+                let deadline = *idle_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + hub.idle_grace);
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    _ = hub.wake_supervisor.notified() => {
+                        if hub.subscribers.load(Ordering::Acquire) > 0 {
+                            idle_deadline = None;
+                        }
+                    }
+                    _ = &mut sleep => {
+                        if hub.subscribers.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        idle_deadline = None;
+                    }
+                }
+                continue;
+            }
+            idle_deadline = None;
+
+            let should_crawl = if need_immediate_crawl {
+                need_immediate_crawl = false;
+                true
+            } else if let Some(ref mut lrx) = local_rx {
+                tokio::select! {
+                    _ = hub.wake_supervisor.notified() => false,
+                    res = lrx.recv() => {
+                        match res {
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                tokio::time::sleep(HIVE_STREAM_LOCAL_DEBOUNCE).await;
+                                while lrx.try_recv().is_ok() {}
+                                while remote_rx.try_recv().is_ok() {}
+                                true
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                local_rx = None;
+                                false
+                            }
+                        }
+                    }
+                    maybe = remote_rx.recv() => {
+                        if maybe.is_none() {
+                            false
+                        } else {
+                            tokio::time::sleep(HIVE_STREAM_REMOTE_DEBOUNCE).await;
+                            while lrx.try_recv().is_ok() {}
+                            while remote_rx.try_recv().is_ok() {}
+                            true
+                        }
+                    }
+                    _ = heartbeat.tick() => true,
+                }
+            } else {
+                tokio::select! {
+                    _ = hub.wake_supervisor.notified() => false,
+                    _ = heartbeat.tick() => false,
+                }
+            };
+
+            if !should_crawl || hub.subscribers.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+
+            let Some(ref s) = shared else {
+                continue;
+            };
+            let s_clone = Arc::clone(s);
+            let Ok(view) =
+                tokio::task::spawn_blocking(move || anix_hive::crawl_mesh_from_shared(&s_clone, None))
+                    .await
+            else {
+                continue;
+            };
+            if hub.subscribers.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            spawn_remote_mesh_watchers(
+                &view,
+                &mut watched_addrs,
+                local_adv_norm.as_deref(),
+                &remote_tx,
+                s.token(),
+                s.pq_config(),
+                &stop_flag,
+            );
+            let _ = hub.publish_if_changed(&view);
+        }
+
+        // Zero active subscribers beyond `idle_grace`: stop all watcher threads and release cache.
+        stop_flag.store(true, Ordering::Relaxed);
+        watched_addrs.clear();
+        hub.clear_cache();
+
+        hub.supervisor_running.store(false, Ordering::Release);
+        if hub.subscribers.load(Ordering::Acquire) > 0
+            && hub
+                .supervisor_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            continue;
+        }
+        break;
+    }
+}
+
 pub(super) struct DropCancelGuard(Arc<AtomicBool>);
 
 impl Drop for DropCancelGuard {
@@ -1051,7 +1516,67 @@ pub(super) async fn api_hive_stream(
     };
 
     let shared = Arc::clone(&hive.mesh_shared);
-    let entry = q.entry;
+    let custom_entry = q
+        .entry
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // Default mesh stream (99.9% of browser tabs): share the process-wide singleton `HiveStreamHub`.
+    if custom_entry.is_none() {
+        let hub = Arc::clone(&state.hive_stream);
+        let (rx, guard, initial_json) = hub.subscribe(Some(shared));
+
+        struct HubStreamState {
+            initial: Option<String>,
+            rx: tokio::sync::broadcast::Receiver<String>,
+            hub: Arc<HiveStreamHub>,
+            _guard: HiveStreamSseGuard,
+        }
+
+        let st = HubStreamState {
+            initial: initial_json,
+            rx,
+            hub,
+            _guard: guard,
+        };
+
+        let sse_stream = stream::unfold(st, |mut st| async move {
+            if let Some(first) = st.initial.take() {
+                return Some((
+                    Ok::<SseEvent, Infallible>(SseEvent::default().data(first)),
+                    st,
+                ));
+            }
+            loop {
+                match st.rx.recv().await {
+                    Ok(data) => {
+                        return Some((
+                            Ok::<SseEvent, Infallible>(SseEvent::default().data(data)),
+                            st,
+                        ));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(latest) = st.hub.latest_json() {
+                            return Some((
+                                Ok::<SseEvent, Infallible>(SseEvent::default().data(latest)),
+                                st,
+                            ));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        });
+
+        return Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response();
+    }
+
+    // Explicit custom `?entry=` stream: still uses `canonical_mesh_signature` dedup, 1500ms
+    // debounce, 45s heartbeat, and exponential watcher backoff.
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bg = Arc::clone(&cancel);
@@ -1062,70 +1587,8 @@ pub(super) async fn api_hive_stream(
         let mut watched_addrs: BTreeSet<String> = BTreeSet::new();
         let local_adv_norm = anix_hive::normalize_host_port(&shared.advertise()).ok();
 
-        let spawn_remote_watchers =
-            |view: &anix_hive::GlobalMeshView,
-             watched: &mut BTreeSet<String>,
-             rtx: &tokio::sync::mpsc::UnboundedSender<()>,
-             tok: Option<String>,
-             pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
-             stop_flag: &Arc<AtomicBool>| {
-                for node in &view.nodes {
-                    if node.kind != "gateway" || node.is_local {
-                        continue;
-                    }
-                    let Some(ref adv) = node.advertise else {
-                        continue;
-                    };
-                    let Ok(addr) = anix_hive::normalize_host_port(adv) else {
-                        continue;
-                    };
-                    if local_adv_norm.as_deref() == Some(addr.as_str()) {
-                        continue;
-                    }
-                    if !watched.insert(addr.clone()) {
-                        continue;
-                    }
-                    let rtx = rtx.clone();
-                    let tok = tok.clone();
-                    let pq_cfg = pq_cfg.clone();
-                    let stop_flag = Arc::clone(stop_flag);
-                    std::thread::spawn(move || {
-                        let mut connected_once = false;
-                        while !stop_flag.load(Ordering::Relaxed) {
-                            let mut skip_first = !connected_once;
-                            let res = anix_hive::subscribe_upstream_sse_pq(
-                                &addr,
-                                tok.as_deref(),
-                                pq_cfg.as_deref(),
-                                || {
-                                    if stop_flag.load(Ordering::Relaxed) {
-                                        return false;
-                                    }
-                                    connected_once = true;
-                                    if skip_first {
-                                        skip_first = false;
-                                        return true;
-                                    }
-                                    rtx.send(()).is_ok()
-                                },
-                            );
-                            if stop_flag.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let _ = rtx.send(());
-                            let wait = if res.is_ok() {
-                                Duration::from_secs(1)
-                            } else {
-                                Duration::from_secs(4)
-                            };
-                            std::thread::sleep(wait);
-                        }
-                    });
-                }
-            };
-
-        let mut last_payload = String::new();
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        let mut last_sig = String::new();
+        let mut heartbeat = tokio::time::interval(HIVE_STREAM_HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let _ = heartbeat.tick().await;
 
@@ -1138,7 +1601,7 @@ pub(super) async fn api_hive_stream(
                         if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tokio::time::sleep(HIVE_STREAM_LOCAL_DEBOUNCE).await;
                         while local_rx.try_recv().is_ok() {}
                         while remote_rx.try_recv().is_ok() {}
                     }
@@ -1146,7 +1609,7 @@ pub(super) async fn api_hive_stream(
                         if maybe.is_none() {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        tokio::time::sleep(HIVE_STREAM_REMOTE_DEBOUNCE).await;
                         while local_rx.try_recv().is_ok() {}
                         while remote_rx.try_recv().is_ok() {}
                     }
@@ -1158,7 +1621,7 @@ pub(super) async fn api_hive_stream(
                 break;
             }
             let s = Arc::clone(&shared);
-            let e = entry.clone();
+            let e = custom_entry.clone();
             let Ok(view) = tokio::task::spawn_blocking(move || {
                 anix_hive::crawl_mesh_from_shared(&s, e.as_deref())
             })
@@ -1166,18 +1629,20 @@ pub(super) async fn api_hive_stream(
             else {
                 continue;
             };
-            spawn_remote_watchers(
+            spawn_remote_mesh_watchers(
                 &view,
                 &mut watched_addrs,
+                local_adv_norm.as_deref(),
                 &remote_tx,
                 shared.token(),
                 shared.pq_config(),
                 &cancel_bg,
             );
-            if let Ok(json) = serde_json::to_string(&view)
-                && json != last_payload
+            let sig = canonical_mesh_signature(&view);
+            if sig != last_sig
+                && let Ok(json) = serde_json::to_string(&view)
             {
-                last_payload = json.clone();
+                last_sig = sig;
                 if tx.send(json).await.is_err() {
                     break;
                 }
@@ -1198,4 +1663,153 @@ pub(super) async fn api_hive_stream(
     Sse::new(sse_stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_mesh_view(crawled_at_ms: u64, uptime_ms: u64, rtt_ms: f64) -> anix_hive::GlobalMeshView {
+        anix_hive::GlobalMeshView {
+            ok: true,
+            entry: "anixh://100.64.0.1:19001".to_owned(),
+            local_node_id: Some("mb3".to_owned()),
+            crawled_at_ms,
+            gateways_crawled: 2,
+            errors: Vec::new(),
+            nodes: vec![anix_hive::MeshNode {
+                id: "debian-dev".to_owned(),
+                kind: "gateway".to_owned(),
+                online: true,
+                is_local: false,
+                workbench_available: true,
+                relay_connected: true,
+                legacy_health_only: false,
+                host_gateway: Some("debian-dev".to_owned()),
+                advertise: Some("anixh://100.64.0.9:19001".to_owned()),
+                endpoint: Some("anixh://100.64.0.9:19001".to_owned()),
+                os: Some("linux".to_owned()),
+                arch: Some("x86_64".to_owned()),
+                uptime_ms: Some(uptime_ms),
+                inflight: 0,
+                capabilities: vec!["exec.debian-dev".to_owned(), "spawn.agent".to_owned()],
+                labels: BTreeMap::from([("os".to_owned(), "linux".to_owned())]),
+                taints: Vec::new(),
+                cost_tier: Some(1),
+                successes: 10,
+                failures: 0,
+                ewma_latency_ms: Some(rtt_ms),
+                pheromones: BTreeMap::from([("spawn.agent".to_owned(), 0.91)]),
+            }],
+            edges: vec![anix_hive::MeshEdge {
+                from: "mb3".to_owned(),
+                to: "debian-dev".to_owned(),
+                kind: "mesh".to_owned(),
+                scheme: "http".to_owned(),
+                is_relay: false,
+                dynamic: true,
+                enabled: true,
+                inflight: 0,
+                ewma_latency_ms: rtt_ms,
+                successes: 10,
+                failures: 0,
+                pheromone_avg: 0.91,
+            }],
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn canonical_mesh_signature_ignores_timestamps_uptime_and_sub_50ms_rtt_jitter() {
+        let v1 = sample_mesh_view(1_700_000_000_000, 10_000, 12.2);
+        let mut v2 = sample_mesh_view(1_700_000_045_000, 55_000, 19.7);
+        v2.nodes[0].successes = 999;
+        v2.edges[0].pheromone_avg = 0.42;
+
+        // Identical topology despite different crawled_at_ms, uptime_ms, and sub-50ms RTT jitter.
+        assert_eq!(canonical_mesh_signature(&v1), canonical_mesh_signature(&v2));
+
+        // Real changes MUST change the signature immediately:
+        // 1. Online state flip
+        let mut v_offline = v1.clone();
+        v_offline.nodes[0].online = false;
+        assert_ne!(canonical_mesh_signature(&v1), canonical_mesh_signature(&v_offline));
+
+        // 2. Label/capability change
+        let mut v_label = v1.clone();
+        v_label.nodes[0].labels.insert("gpu".to_owned(), "rtx".to_owned());
+        assert_ne!(canonical_mesh_signature(&v1), canonical_mesh_signature(&v_label));
+
+        // 3. Edge enabled flip
+        let mut v_edge = v1.clone();
+        v_edge.edges[0].enabled = false;
+        assert_ne!(canonical_mesh_signature(&v1), canonical_mesh_signature(&v_edge));
+
+        // 4. Coarse latency jump across 50ms bucket (12ms -> 120ms)
+        let mut v_slow = v1.clone();
+        v_slow.edges[0].ewma_latency_ms = 120.0;
+        assert_ne!(canonical_mesh_signature(&v1), canonical_mesh_signature(&v_slow));
+
+        // 5. New routing event
+        let mut v_event = v1.clone();
+        v_event.events.push(anix_hive::MeshEvent {
+            seq: 1,
+            ts_ms: 1_700_000_050_000,
+            kind: "route".to_owned(),
+            node_id: "mb3".to_owned(),
+            target: "cap://exec.debian-dev".to_owned(),
+            peer_id: Some("debian-dev".to_owned()),
+            exit_code: Some(0),
+            detail: "ok".to_owned(),
+        });
+        assert_ne!(canonical_mesh_signature(&v1), canonical_mesh_signature(&v_event));
+    }
+
+    #[tokio::test]
+    async fn hive_stream_hub_shares_subscription_dedups_and_reclaims_on_zero_subscribers() {
+        let hub = Arc::new(HiveStreamHub::with_idle_grace(Duration::from_millis(60)));
+        assert_eq!(hub.subscriber_count(), 0);
+        assert!(!hub.is_supervisor_running());
+
+        let (mut rx1, guard1, init1) = hub.subscribe(None);
+        assert!(init1.is_none());
+        assert_eq!(hub.subscriber_count(), 1);
+        assert!(hub.is_supervisor_running());
+
+        // First publish broadcasts to subscriber 1 and caches snapshot.
+        let v1 = sample_mesh_view(1_000, 100, 10.0);
+        assert!(hub.publish_if_changed(&v1));
+        let frame1 = rx1.try_recv().expect("first mesh frame");
+        assert!(frame1.contains("\"debian-dev\""));
+
+        // Second subscriber gets the cached snapshot instantaneously (0ms wait!).
+        let (mut rx2, guard2, init2) = hub.subscribe(None);
+        assert_eq!(hub.subscriber_count(), 2);
+        assert_eq!(init2.as_deref(), Some(frame1.as_str()));
+
+        // Re-publishing with only crawled_at_ms / uptime_ms / minor RTT jitter is strictly suppressed!
+        let v2_same = sample_mesh_view(9_999, 50_000, 18.0);
+        assert!(!hub.publish_if_changed(&v2_same));
+        assert!(rx1.try_recv().is_err());
+        assert!(rx2.try_recv().is_err());
+
+        // Meaningful change broadcasts ONCE to both shared subscribers.
+        let mut v3_changed = v2_same;
+        v3_changed.nodes[0].online = false;
+        assert!(hub.publish_if_changed(&v3_changed));
+        assert!(rx1.try_recv().is_ok());
+        assert!(rx2.try_recv().is_ok());
+
+        // Dropping 1st subscriber keeps supervisor alive; dropping 2nd reclaims after idle_grace.
+        drop(guard1);
+        assert_eq!(hub.subscriber_count(), 1);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(hub.is_supervisor_running());
+
+        drop(guard2);
+        assert_eq!(hub.subscriber_count(), 0);
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert!(!hub.is_supervisor_running());
+        assert!(hub.latest_json().is_none());
+    }
 }

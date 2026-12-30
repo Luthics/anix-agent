@@ -777,6 +777,12 @@ impl WorkbenchEngine {
         next
     }
 
+    /// Notify live UI/cluster streams that session metadata or sidecar state (such as async
+    /// questions) changed, bumping `sessions_gen` and broadcasting `ServerEvent::SessionsChanged`.
+    pub fn notify_sessions_changed(&self) {
+        self.emit(ServerEvent::SessionsChanged);
+    }
+
     /// Broadcast an external host event (used by the daemon workflow supervisor to publish
     /// `ServerEvent::ApprovalRequested` / `ApprovalResolved` for `wf:<run_id>` HITL gates).
     pub fn emit_external_event(&self, event: ServerEvent) {

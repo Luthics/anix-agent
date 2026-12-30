@@ -143,6 +143,7 @@ pub(super) async fn api_create_session_question(
         Ok(r) => r,
         Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
     };
+    state.engine.notify_sessions_changed();
 
     // Also notify the passive Outbox when a bot/background session asks the user.
     if let Some(ref bid) = bot_id {
@@ -234,6 +235,7 @@ pub(super) async fn api_respond_session_question(
     if let Some(ref hs) = state.hive {
         let _ = hs.mesh_shared.notifications().ack_by_request_id(&rec.id);
     }
+    state.engine.notify_sessions_changed();
 
     // Deliver the user's answer asynchronously back into the session (steer if busy, wake if idle).
     let mut delivered = false;
