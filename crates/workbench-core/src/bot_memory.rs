@@ -367,10 +367,23 @@ pub fn list_memory_topic_files(store: &BotStore, bot_id: &str) -> Vec<(String, P
 }
 
 /// Build the 0-LLM `< 800 B` meta-memory pointer index injected into Tier 3:
-/// - Most recent 8 `dag.jsonl` retired session nodes (1-line title summary).
+/// - Most recent 8 `dag.jsonl` retired session nodes (1-line title summary; never lists the
+///   bot's currently active `session_id`).
 /// - `memory/*.md` filenames and first heading.
 pub fn build_meta_memory_index(store: &BotStore, bot_id: &str) -> String {
-    let nodes = read_dag_nodes(store, bot_id);
+    let active_sid = store
+        .load(bot_id)
+        .ok()
+        .and_then(|spec| spec.session_id)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let nodes: Vec<MemoryDagNode> = read_dag_nodes(store, bot_id)
+        .into_iter()
+        .filter(|n| match (&active_sid, n.session_id.as_deref()) {
+            (Some(cur), Some(sid)) => sid != cur.as_str(),
+            _ => true,
+        })
+        .collect();
     let topics = list_memory_topic_files(store, bot_id);
     if nodes.is_empty() && topics.is_empty() {
         return String::new();
@@ -1586,10 +1599,19 @@ mod tests {
             "duplicate rollover DAG node must be idempotent"
         );
 
-        // Meta-memory index stays < 800 B and mentions both retired session & topic file.
+        // Meta-memory index stays < 800 B and mentions both retired session & topic file,
+        // while always excluding any node whose `session_id` equals the active `spec.session_id`.
+        let mut active_node = dag1.clone();
+        active_node.id = "dag_active_guard".to_owned();
+        active_node.session_id = Some("s-active".to_owned());
+        append_dag_node(&store, "ops-v2", &active_node).unwrap();
         let meta_idx = build_meta_memory_index(&store, "ops-v2");
         assert!(meta_idx.len() <= MAX_META_MEMORY_INDEX_BYTES);
         assert!(meta_idx.contains(&dag1.id));
+        assert!(
+            !meta_idx.contains("dag_active_guard") && !meta_idx.contains("s-active"),
+            "build_meta_memory_index must never list active session_id under Retired sessions"
+        );
         assert!(meta_idx.contains("memory/feishu-auth.md"));
 
         // Chinese BM25 recall hits both L3 topic & L1 timeline & stays <= 3 KB!

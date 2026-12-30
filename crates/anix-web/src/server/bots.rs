@@ -996,7 +996,7 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                         .as_ref()
                         .map(|p| p.display().to_string());
                     tokio::spawn(async move {
-                        let _guard = guard;
+                        let guard = guard;
                         let effective_cwd = cwd_opt.as_deref().or(fallback_cwd.as_deref());
                         let (exit_code, tail, probe_timed_out) =
                             execute_watch_cmd_probe(&cmd_str, effective_cwd).await;
@@ -1016,10 +1016,14 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                             broadcast_bot_sse(
                                 &st_w,
                                 "bot_goals_changed",
-                                serde_json::json!({ "bot_id": _guard.key.0, "goal_id": _guard.key.1 }),
+                                serde_json::json!({ "bot_id": guard.key.0, "goal_id": guard.key.1 }),
                             );
-                            bot_supervisor_notify().notify_one();
                         }
+                        // Release the in-flight slot BEFORE waking the supervisor so it immediately
+                        // recomputes the updated next interval (for SilentPoll) or claims the
+                        // newly enqueued GoalWatch wakeup (for Triggered) without busy-spinning.
+                        drop(guard);
+                        bot_supervisor_notify().notify_one();
                     });
                 }
             }
@@ -1148,13 +1152,24 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                     None => ts,
                 });
             }
-            if bot.enabled
-                && let Some(ts) = store.earliest_goal_fire_at(&bot.id)
-            {
-                earliest_fire_at = Some(match earliest_fire_at {
-                    Some(prev) => prev.min(ts),
-                    None => ts,
-                });
+            if bot.enabled {
+                let excluded_owned: Vec<String> = in_flight_watches
+                    .lock()
+                    .map(|g| {
+                        g.iter()
+                            .filter(|(bid, _)| bid == &bot.id)
+                            .map(|(_, gid)| gid.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let excluded_refs: std::collections::HashSet<&str> =
+                    excluded_owned.iter().map(String::as_str).collect();
+                if let Some(ts) = store.earliest_goal_fire_at_excluding(&bot.id, &excluded_refs) {
+                    earliest_fire_at = Some(match earliest_fire_at {
+                        Some(prev) => prev.min(ts),
+                        None => ts,
+                    });
+                }
             }
         }
 

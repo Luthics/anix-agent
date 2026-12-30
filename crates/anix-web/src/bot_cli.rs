@@ -2675,25 +2675,26 @@ pub(crate) fn migrate_single_bot_v2(
         .unwrap_or(memory_bytes_before);
     let memory_split_to_legacy = split_plan.is_some();
 
-    // 4. Plan idempotent `dag.jsonl` backfill across `previous_session_ids` + current `session_id`.
+    // 4. Plan idempotent `dag.jsonl` backfill across retired `previous_session_ids` ONLY
+    //    (never prematurely seal the currently active `spec.session_id`, which `memory_grep`
+    //    already searches directly and which gets its final complete DAG node on `rollover`).
     let existing_dag_sids: std::collections::HashSet<String> =
         workbench_core::bot_memory::read_dag_nodes(store, &clean_id)
             .into_iter()
             .filter(|n| n.level == 0)
             .filter_map(|n| n.session_id)
             .collect();
+    let active_sid = spec
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut candidate_sids: Vec<String> = Vec::new();
     let mut seen_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for prev in &spec.previous_session_ids {
         let p = prev.trim();
-        if !p.is_empty() && seen_sids.insert(p.to_owned()) {
+        if !p.is_empty() && active_sid != Some(p) && seen_sids.insert(p.to_owned()) {
             candidate_sids.push(p.to_owned());
-        }
-    }
-    if let Some(ref cur) = spec.session_id {
-        let c = cur.trim();
-        if !c.is_empty() && seen_sids.insert(c.to_owned()) {
-            candidate_sids.push(c.to_owned());
         }
     }
 
@@ -4099,7 +4100,10 @@ mod tests {
         assert_eq!(dry.preserved_legacy_timers, 1);
         assert!(dry.memory_split_to_legacy);
         assert!(dry.memory_bytes_after <= 8 * 1024);
-        assert_eq!(dry.dag_nodes_added, 2);
+        assert_eq!(
+            dry.dag_nodes_added, 1,
+            "migrate-v2 must only backfill retired previous_session_ids, not active session_id"
+        );
         assert!(dry.snapshot_dir.is_none());
         assert!(!store.memory_topics_dir("legacy-chief").is_dir());
         assert_eq!(store.read_memory("legacy-chief").len(), big_mem.len());
@@ -4115,7 +4119,7 @@ mod tests {
         assert_eq!(rep.preserved_legacy_timers, 1);
         assert!(rep.memory_split_to_legacy);
         assert!(rep.memory_bytes_after <= 8 * 1024);
-        assert_eq!(rep.dag_nodes_added, 2);
+        assert_eq!(rep.dag_nodes_added, 1);
 
         // Snapshot backup contains exact pre-migration MEMORY.md and goals.json.
         let snap_path = PathBuf::from(rep.snapshot_dir.expect("snapshot dir"));
@@ -4160,9 +4164,18 @@ mod tests {
             );
         }
 
-        // DAG populated with both historical sessions.
+        // DAG populated ONLY with truly retired session (`s-old-1`), never prematurely sealing
+        // the active session (`s-cur-2`).
         let dag_after = workbench_core::bot_memory::read_dag_nodes(&store, "legacy-chief");
-        assert_eq!(dag_after.len(), 2);
+        assert_eq!(dag_after.len(), 1);
+        assert_eq!(dag_after[0].session_id.as_deref(), Some("s-old-1"));
+
+        let meta_idx = workbench_core::bot_memory::build_meta_memory_index(&store, "legacy-chief");
+        assert!(meta_idx.contains("s-old-1"));
+        assert!(
+            !meta_idx.contains("s-cur-2"),
+            "active session must never appear under Retired sessions"
+        );
 
         // Pass 3: second run is 100% idempotent (zero changes, zero duplicates)!
         let rep2 =
@@ -4178,8 +4191,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_after);
         assert_eq!(
             workbench_core::bot_memory::read_dag_nodes(&store, "legacy-chief").len(),
+            1
+        );
+
+        // Pass 4: when `s-cur-2` later rolls over, its final complete DAG node is appended cleanly!
+        let mut rolled_bot = store.load("legacy-chief").unwrap();
+        BotStore::record_retired_session(&mut rolled_bot, "s-cur-2".to_owned());
+        rolled_bot.session_id = Some("s-new-3".to_owned());
+        store.save(&rolled_bot).unwrap();
+        let rolled_node = workbench_core::bot_memory::record_retired_session_dag_node(
+            &store,
+            &sessions_dir,
+            "legacy-chief",
+            "s-cur-2",
+            Some("Final rollover handoff"),
+        )
+        .unwrap();
+        assert!(
+            rolled_node.is_some(),
+            "active session must be able to write its final DAG node upon rollover"
+        );
+        assert_eq!(
+            workbench_core::bot_memory::read_dag_nodes(&store, "legacy-chief").len(),
             2
         );
+        let meta_idx_after =
+            workbench_core::bot_memory::build_meta_memory_index(&store, "legacy-chief");
+        assert!(meta_idx_after.contains("s-cur-2"));
+        assert!(!meta_idx_after.contains("s-new-3"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -2271,13 +2271,30 @@ impl BotStore {
     /// Earliest unix timestamp at which an open goal requires supervisor attention
     /// (`WatchCmd` probe/timeout, `NextCheckAt` due check, or 48h headless `Active` auto-park).
     pub fn earliest_goal_fire_at(&self, bot_id: &str) -> Option<i64> {
+        let empty = std::collections::HashSet::new();
+        self.earliest_goal_fire_at_excluding(bot_id, &empty)
+    }
+
+    /// Same as [`Self::earliest_goal_fire_at`], skipping any `WatchCmd` goal whose ID is in
+    /// `excluded_watch_goal_ids` (e.g. currently running an async shell probe in the supervisor)
+    /// so the supervisor loop never busy-spins while waiting for an in-flight probe to finish.
+    pub fn earliest_goal_fire_at_excluding(
+        &self,
+        bot_id: &str,
+        excluded_watch_goal_ids: &std::collections::HashSet<&str>,
+    ) -> Option<i64> {
         let goals = self.list_goals(bot_id, true);
         let mut earliest: Option<i64> = None;
         for g in goals {
             let candidate = match &g.wake_contract {
-                GoalWakeContract::WatchCmd { .. } | GoalWakeContract::NextCheckAt { .. } => {
-                    g.wake_contract.next_due_unix()
+                GoalWakeContract::WatchCmd { .. } => {
+                    if excluded_watch_goal_ids.contains(g.id.as_str()) {
+                        None
+                    } else {
+                        g.wake_contract.next_due_unix()
+                    }
                 }
+                GoalWakeContract::NextCheckAt { .. } => g.wake_contract.next_due_unix(),
                 GoalWakeContract::None if g.status == BotGoalStatus::Active => {
                     Some(g.updated_at_unix.saturating_add(48 * 3600))
                 }
@@ -3421,6 +3438,81 @@ mod tests {
             .record_watch_cmd_outcome("watcher", &saved.id, t0 + 61, Some(0), "READY", false)
             .unwrap();
         assert_eq!(out3, WatchCmdOutcome::SkippedStale);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn earliest_goal_fire_at_excluding_skips_inflight_watch_cmd_without_affecting_other_goals() {
+        let (dir, store) = temp_store("watch_exclude");
+        let bot = BotSpec::new("watcher2", "Watcher 2").unwrap();
+        store.save(&bot).unwrap();
+
+        let t0 = 1_770_000_000i64;
+        // Due-now in-flight WatchCmd (last_checked_unix = 0 -> due at 0)
+        let mut g_inflight = BotGoal::new("Slow shell probe").unwrap();
+        g_inflight.created_at_unix = t0;
+        g_inflight.updated_at_unix = t0;
+        g_inflight.wake_contract = GoalWakeContract::WatchCmd {
+            cmd: "sleep 5".into(),
+            cwd: None,
+            interval_secs: 60,
+            timeout_at_unix: t0 + 3600,
+            last_checked_unix: 0,
+            last_exit_code: None,
+            last_output_hash: None,
+            trigger: WatchTrigger::ExitZero,
+        };
+        let g_inflight = store.create_goal("watcher2", g_inflight).unwrap();
+
+        // Future NextCheckAt goal (due at t0 + 900)
+        let mut g_check = BotGoal::new("Future periodic check").unwrap();
+        g_check.created_at_unix = t0;
+        g_check.updated_at_unix = t0;
+        g_check.wake_contract = GoalWakeContract::NextCheckAt {
+            fire_at_unix: t0 + 900,
+            backoff_secs: 900,
+            max_stale_checks: 3,
+            stale_checks: 0,
+        };
+        let g_check = store.create_goal("watcher2", g_check).unwrap();
+
+        // Future WatchCmd goal (due at t0 + 300)
+        let mut g_other_watch = BotGoal::new("Other watch").unwrap();
+        g_other_watch.created_at_unix = t0;
+        g_other_watch.updated_at_unix = t0;
+        g_other_watch.wake_contract = GoalWakeContract::WatchCmd {
+            cmd: "true".into(),
+            cwd: None,
+            interval_secs: 300,
+            timeout_at_unix: t0 + 3600,
+            last_checked_unix: t0,
+            last_exit_code: Some(1),
+            last_output_hash: None,
+            trigger: WatchTrigger::ExitZero,
+        };
+        let _ = store.create_goal("watcher2", g_other_watch).unwrap();
+
+        // Without exclusion, due-now `g_inflight` dominates (`Some(0)`).
+        assert_eq!(store.earliest_goal_fire_at("watcher2"), Some(0));
+
+        // Excluding `g_inflight` skips ONLY that WatchCmd; other WatchCmd (t0 + 300) still drives sleep!
+        let mut excl = std::collections::HashSet::new();
+        excl.insert(g_inflight.id.as_str());
+        assert_eq!(
+            store.earliest_goal_fire_at_excluding("watcher2", &excl),
+            Some(t0 + 300)
+        );
+
+        // Passing a NextCheckAt goal ID in `excluded_watch_goal_ids` MUST NOT skip non-WatchCmd goals.
+        let mut excl_check = std::collections::HashSet::new();
+        excl_check.insert(g_inflight.id.as_str());
+        excl_check.insert(g_check.id.as_str());
+        store.delete_goal("watcher2", &store.list_goals("watcher2", true).into_iter().find(|g| g.title == "Other watch").unwrap().id).unwrap();
+        assert_eq!(
+            store.earliest_goal_fire_at_excluding("watcher2", &excl_check),
+            Some(t0 + 900)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
