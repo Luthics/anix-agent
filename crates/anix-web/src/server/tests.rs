@@ -838,6 +838,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1095,6 +1096,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1555,6 +1557,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1784,6 +1787,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2202,6 +2206,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2422,6 +2427,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2624,6 +2630,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2868,6 +2875,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -3153,6 +3161,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -3570,6 +3579,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -3808,6 +3818,7 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -4213,6 +4224,140 @@ mod light_node_tests {
         assert_eq!(prof.as_deref(), Some("agy"));
         assert_eq!(mdl.as_deref(), Some("gemini-4-neon"));
         assert_eq!(prov.as_deref(), Some("acp:agy"));
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn hive_fs_upload_registry_ttl_eviction_deletes_abandoned_part_files() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let tmp = std::env::temp_dir().join(format!("anix-hive-fs-ttl-{}", uuid::Uuid::new_v4()));
+        let cwd = tmp.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        #[cfg(unix)]
+        let stub_bin = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = tmp.join("anix-stub");
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        #[cfg(windows)]
+        let stub_bin = {
+            let p = tmp.join("anix-stub.cmd");
+            std::fs::write(&p, "@exit /b 0\r\n").unwrap();
+            p
+        };
+        let engine = WorkbenchEngine::start(crate::engine::EngineConfig {
+            cwd: cwd.clone(),
+            anix_bin: Some(stub_bin),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(workbench_proto::ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+
+        let uploads = Arc::new(HiveFsUploadRegistry::new());
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
+            hive_fs_uploads: Arc::clone(&uploads),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_compacts: Arc::new(StdMutex::new(HashSet::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let app = build_router(state);
+
+        // Start one upload and leave it abandoned.
+        let stale_dst = cwd.join("stale.bin");
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/hive/fs/upload/init")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": stale_dst.display().to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let j1: serde_json::Value =
+            serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let stale_id = j1["upload_id"].as_str().unwrap().to_owned();
+        let stale_part = cwd.join(format!(".anix-cp-{stale_id}.part"));
+        assert!(stale_part.is_file());
+        assert_eq!(uploads.active_count(), 1);
+
+        // Backdate last_activity past the 15-minute TTL, then trigger another init -> must reap stale `.part`.
+        uploads.backdate_last_activity(
+            &stale_id,
+            super::hive_fs::HIVE_FS_UPLOAD_TTL + Duration::from_secs(5),
+        );
+        let fresh_dst = cwd.join("fresh.bin");
+        let resp2 = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/hive/fs/upload/init")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": fresh_dst.display().to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let j2: serde_json::Value =
+            serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let fresh_id = j2["upload_id"].as_str().unwrap().to_owned();
+        let fresh_part = cwd.join(format!(".anix-cp-{fresh_id}.part"));
+
+        assert!(
+            !stale_part.exists(),
+            "expired upload .part file must be automatically deleted on subsequent init"
+        );
+        assert!(fresh_part.is_file());
+        assert_eq!(
+            uploads.active_count(),
+            1,
+            "only the fresh upload should remain registered"
+        );
+
+        // Dropping registry cleans remaining active `.part`.
+        drop(uploads);
+        assert!(!fresh_part.exists());
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

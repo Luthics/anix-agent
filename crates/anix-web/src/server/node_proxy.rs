@@ -460,6 +460,8 @@ pub(super) async fn relay_http_fallback(
         || clean_rest.ends_with("/send")
     {
         Duration::from_secs(145)
+    } else if clean_rest == "api/hive/fs/sha256" || clean_rest == "api/hive/fs/upload/finish" {
+        Duration::from_secs(60)
     } else {
         Duration::from_secs(30)
     };

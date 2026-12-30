@@ -153,6 +153,8 @@ impl Action {
         }
         if clean == "api/config"
             || clean.starts_with("api/config/")
+            || clean == "api/hive/fs"
+            || clean.starts_with("api/hive/fs/")
             || clean == "api/acp/install"
             || (clean == "api/bots" && !method.eq_ignore_ascii_case("GET"))
             || (clean.starts_with("api/bots/")
@@ -607,6 +609,23 @@ mod tests {
             Action::for_workbench_http("POST", "/api/acp/install"),
             Action::ConfigAdmin
         );
+        // Cross-node streaming file transfer endpoints require ConfigAdmin (Admin only, never Worker/Readonly).
+        for (m, p) in [
+            ("GET", "/api/hive/fs/stat"),
+            ("GET", "api/hive/fs/read"),
+            ("GET", "/api/hive/fs/sha256"),
+            ("POST", "/api/hive/fs/mkdir"),
+            ("POST", "/api/hive/fs/upload/init"),
+            ("POST", "/api/hive/fs/upload/chunk"),
+            ("POST", "/api/hive/fs/upload/finish"),
+            ("DELETE", "/api/hive/fs/upload/up_123"),
+        ] {
+            assert_eq!(
+                Action::for_workbench_http(m, p),
+                Action::ConfigAdmin,
+                "expected ConfigAdmin for {m} {p}"
+            );
+        }
         let engine = AclEngine::new(vec![AclRule {
             src: vec!["*".into()],
             dst: vec![],
@@ -614,8 +633,10 @@ mod tests {
             deny: vec![],
         }]);
         let worker = remote("win-worker", NodeRole::Worker, &["dev"]);
+        let ro = remote("ipad-ro", NodeRole::Readonly, &["dev"]);
         let admin = remote("mac-admin", NodeRole::Admin, &["dev"]);
         assert!(!engine.check(&worker, &Action::ConfigAdmin).allowed);
+        assert!(!engine.check(&ro, &Action::ConfigAdmin).allowed);
         assert!(engine.check(&admin, &Action::ConfigAdmin).allowed);
         assert!(
             engine

@@ -125,6 +125,7 @@ impl IsolatedHarness {
             )),
             cluster_events: Arc::new(anix_web::server::ClusterEventHub::new()),
             hive_stream: Arc::new(anix_web::server::HiveStreamHub::new()),
+            hive_fs_uploads: Arc::new(anix_web::server::HiveFsUploadRegistry::new()),
             in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_compacts: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -263,6 +264,14 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/hive/notifications/{id}/ack", Method::POST, true),
     ("/api/hive/notifications/{id}", Method::DELETE, true),
     ("/api/hive/policy", Method::GET, true),
+    ("/api/hive/fs/stat", Method::GET, true),
+    ("/api/hive/fs/read", Method::GET, true),
+    ("/api/hive/fs/sha256", Method::GET, true),
+    ("/api/hive/fs/mkdir", Method::POST, false),
+    ("/api/hive/fs/upload/init", Method::POST, false),
+    ("/api/hive/fs/upload/chunk", Method::POST, true),
+    ("/api/hive/fs/upload/finish", Method::POST, false),
+    ("/api/hive/fs/upload/{id}", Method::DELETE, true),
     ("/api/nodes/{node_id}/{*rest}", Method::GET, true),
     ("/api/config/node", Method::GET, true),
     ("/api/config/anix", Method::PUT, false),
@@ -3940,7 +3949,7 @@ strict = true
             org: Some("acme".into()),
             trust_domain: Some("org:acme".into()),
         };
-        sign_proxy_principal(secret, &claim, now_unix_secs()).unwrap()
+        sign_proxy_principal(secret, &claim, now_unix_secs() as u64).unwrap()
     };
 
     // 1. Unsigned request rejected (401), tampered HMAC rejected (401).
@@ -6420,4 +6429,677 @@ async fn memory_recall_endpoints_cover_bot_dag_rollover_plain_sessions_and_authz
     assert_eq!(forbidden_expand.status(), StatusCode::FORBIDDEN);
 
     unsafe { restore_env("ANIX_BOTS_DIR", prev_bots) };
+}
+
+#[tokio::test]
+async fn hive_fs_endpoints_enforce_admin_streaming_chunk_retry_tamper_and_zero_byte() {
+    use hive_auth::{
+        HEADER_PROXY_PRINCIPAL, HEADER_PROXY_PRINCIPAL_SIG, ProxyPrincipalClaim,
+        sign_proxy_principal,
+    };
+    use sha2::{Digest, Sha256};
+    use workbench_proto::time::now_unix_secs;
+
+    let hex_sha = |bytes: &[u8]| -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for &b in digest.as_slice() {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    };
+
+    let harness = IsolatedHarness::new();
+    let auth_cfg = harness
+        .engine
+        .plugin_permissions_path()
+        .parent()
+        .unwrap()
+        .join("auth.toml");
+    fs::create_dir_all(auth_cfg.parent().unwrap()).unwrap();
+    let secret = b"hive-fs-test-hmac-secret-key-01";
+    fs::write(
+        &auth_cfg,
+        r#"
+local_pairing = false
+
+[signed_proxy]
+enabled = true
+secret = "hive-fs-test-hmac-secret-key-01"
+trust_domain = "org:acme"
+allowed_roles = ["member", "admin"]
+strict = true
+"#,
+    )
+    .unwrap();
+
+    let app = build_router(harness.state(false, false));
+
+    let signed_headers = |sub: &str, roles: &[&str]| {
+        let claim = ProxyPrincipalClaim {
+            issuer: "https://eidren.acme.io".into(),
+            subject: sub.into(),
+            display_name: sub.into(),
+            email: Some(format!("{sub}@acme.io")),
+            roles: roles.iter().map(|s| (*s).to_owned()).collect(),
+            org: Some("acme".into()),
+            trust_domain: Some("org:acme".into()),
+        };
+        sign_proxy_principal(secret, &claim, now_unix_secs() as u64).unwrap()
+    };
+
+    let (p_member, s_member) = signed_headers("bob", &["member"]);
+    let (p_admin, s_admin) = signed_headers("root-admin", &["admin"]);
+
+    let test_dir = harness.root.join("hive-fs-work");
+    fs::create_dir_all(&test_dir).unwrap();
+    let sample_file = test_dir.join("seed.txt");
+    fs::write(&sample_file, b"hello").unwrap();
+
+    // 1. Non-admin member MUST receive 403 Forbidden across all 8 `/api/hive/fs/*` endpoints.
+    for (method, uri, body, ct) in [
+        (
+            Method::GET,
+            format!("/api/hive/fs/stat?path={}", sample_file.display()),
+            Body::empty(),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/hive/fs/read?path={}&offset=0&len=16", sample_file.display()),
+            Body::empty(),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/hive/fs/sha256?path={}", sample_file.display()),
+            Body::empty(),
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/hive/fs/mkdir".to_owned(),
+            Body::from(
+                serde_json::json!({ "path": test_dir.join("nope").display().to_string() })
+                    .to_string(),
+            ),
+            Some("application/json"),
+        ),
+        (
+            Method::POST,
+            "/api/hive/fs/upload/init".to_owned(),
+            Body::from(
+                serde_json::json!({ "path": test_dir.join("nope.bin").display().to_string() })
+                    .to_string(),
+            ),
+            Some("application/json"),
+        ),
+        (
+            Method::POST,
+            "/api/hive/fs/upload/chunk?id=up_fake&offset=0".to_owned(),
+            Body::from(&b"abc"[..]),
+            Some("application/octet-stream"),
+        ),
+        (
+            Method::POST,
+            "/api/hive/fs/upload/finish".to_owned(),
+            Body::from(
+                serde_json::json!({
+                    "id": "up_fake",
+                    "expected_sha256": hex_sha(b""),
+                    "expected_size": 0
+                })
+                .to_string(),
+            ),
+            Some("application/json"),
+        ),
+        (
+            Method::DELETE,
+            "/api/hive/fs/upload/up_fake".to_owned(),
+            Body::empty(),
+            None,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method(method.clone())
+            .uri(&uri)
+            .header(HEADER_PROXY_PRINCIPAL, &p_member)
+            .header(HEADER_PROXY_PRINCIPAL_SIG, &s_member);
+        if let Some(c) = ct {
+            req = req.header(header::CONTENT_TYPE, c);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "non-admin must receive 403 on {method} {uri}"
+        );
+    }
+
+    // 2. Multi-chunk streaming upload (3.2 MiB in 512 KiB chunks) with:
+    //    - idempotent duplicate chunk retry (200 + deduplicated=true)
+    //    - mismatched chunk sha256 (422)
+    //    - out-of-order offset (409 + written_bytes)
+    //    - atomic finish + Unix mode + streaming /sha256 match
+    let payload_len = (3 * 1024 * 1024) + (200 * 1024); // ~3.2 MiB
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i: usize| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    let expected_full_sha = hex_sha(&payload);
+    let dst_file = test_dir.join("nested").join("streamed.bin");
+
+    let init_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/upload/init")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": dst_file.display().to_string(),
+                        "total_size": payload.len() as u64,
+                        "mode": 0o755u32,
+                        "mkdir_parents": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let init_json: serde_json::Value =
+        serde_json::from_slice(&init_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let upload_id = init_json["upload_id"].as_str().unwrap().to_owned();
+    assert_eq!(init_json["chunk_max_bytes"], 1024 * 1024);
+    let expected_part = dst_file
+        .parent()
+        .unwrap()
+        .join(format!(".anix-cp-{upload_id}.part"));
+    assert!(
+        expected_part.is_file(),
+        "staging .part file must be created in destination directory"
+    );
+    assert!(
+        !dst_file.exists(),
+        "target file must not exist before upload/finish"
+    );
+
+    let chunk_size = 512 * 1024;
+    let mut offset = 0usize;
+    let mut chunk_idx = 0usize;
+    while offset < payload.len() {
+        let end = (offset + chunk_size).min(payload.len());
+        let slice = &payload[offset..end];
+        let csha = hex_sha(slice);
+
+        if chunk_idx == 1 {
+            // Bad chunk SHA must fail with 422 and NOT advance written_bytes.
+            let bad_sha = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!(
+                            "/api/hive/fs/upload/chunk?id={upload_id}&offset={offset}"
+                        ))
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header("X-Anix-Chunk-Sha256", "0".repeat(64))
+                        .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                        .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                        .body(Body::from(slice.to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_sha.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+            // Out-of-order offset must return 409 Conflict with current written_bytes.
+            let ooo = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!(
+                            "/api/hive/fs/upload/chunk?id={upload_id}&offset={}",
+                            offset + 4096
+                        ))
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header("X-Anix-Chunk-Sha256", &csha)
+                        .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                        .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                        .body(Body::from(slice.to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ooo.status(), StatusCode::CONFLICT);
+            let ooo_json: serde_json::Value =
+                serde_json::from_slice(&ooo.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(ooo_json["written_bytes"], offset as u64);
+        }
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/hive/fs/upload/chunk?id={upload_id}&offset={offset}"
+                    ))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header("X-Anix-Chunk-Sha256", &csha)
+                    .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                    .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                    .body(Body::from(slice.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r_json: serde_json::Value =
+            serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(r_json["written_bytes"], end as u64);
+
+        // Idempotent retry of the exact same chunk must succeed with deduplicated=true.
+        if chunk_idx == 2 {
+            let dup = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!(
+                            "/api/hive/fs/upload/chunk?id={upload_id}&offset={offset}"
+                        ))
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header("X-Anix-Chunk-Sha256", &csha)
+                        .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                        .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                        .body(Body::from(slice.to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(dup.status(), StatusCode::OK);
+            let dup_json: serde_json::Value =
+                serde_json::from_slice(&dup.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(dup_json["deduplicated"], true);
+            assert_eq!(dup_json["written_bytes"], end as u64);
+        }
+
+        offset = end;
+        chunk_idx += 1;
+    }
+
+    let fin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/upload/finish")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": upload_id,
+                        "expected_sha256": expected_full_sha,
+                        "expected_size": payload.len() as u64,
+                        "mode": 0o755u32
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fin.status(), StatusCode::OK);
+    let fin_json: serde_json::Value =
+        serde_json::from_slice(&fin.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(fin_json["bytes"], payload.len() as u64);
+    assert_eq!(fin_json["sha256"], expected_full_sha);
+    assert!(!expected_part.exists(), ".part must be gone after atomic rename");
+    assert_eq!(fs::read(&dst_file).unwrap(), payload);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = fs::metadata(&dst_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m, 0o755);
+    }
+
+    // Verify GET /api/hive/fs/sha256 matches.
+    let sha_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/hive/fs/sha256?path={}", dst_file.display()))
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sha_resp.status(), StatusCode::OK);
+    let sha_json: serde_json::Value =
+        serde_json::from_slice(&sha_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(sha_json["size"], payload.len() as u64);
+    assert_eq!(sha_json["sha256"], expected_full_sha);
+
+    // 3. Tampered expected_sha256 on finish over an EXISTING file -> 422, original intact, `.part` deleted.
+    let init2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/upload/init")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({ "path": sample_file.display().to_string() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init2.status(), StatusCode::OK);
+    let up2 = serde_json::from_slice::<serde_json::Value>(
+        &init2.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let part2 = test_dir.join(format!(".anix-cp-{up2}.part"));
+    assert!(part2.is_file());
+    let c2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/hive/fs/upload/chunk?id={up2}&offset=0"))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(&b"corrupted-replacement"[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c2.status(), StatusCode::OK);
+    let fin2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/upload/finish")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": up2,
+                        "expected_sha256": "f".repeat(64),
+                        "expected_size": 21u64
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fin2.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        !part2.exists(),
+        "tampered finish must delete staging .part file"
+    );
+    assert_eq!(
+        fs::read(&sample_file).unwrap(),
+        b"hello",
+        "pre-existing destination file MUST remain untouched on finish mismatch"
+    );
+
+    // 4. 0-byte empty file upload & read (`X-Anix-Eof: 1`, empty body, empty sha256).
+    let empty_file = test_dir.join("empty.dat");
+    let init0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/upload/init")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({ "path": empty_file.display().to_string() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init0.status(), StatusCode::OK);
+    let up0 = serde_json::from_slice::<serde_json::Value>(
+        &init0.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fin0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/upload/finish")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": up0,
+                        "expected_sha256": hex_sha(b""),
+                        "expected_size": 0u64
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fin0.status(), StatusCode::OK);
+    assert_eq!(fs::metadata(&empty_file).unwrap().len(), 0);
+
+    let read0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/hive/fs/read?path={}&offset=0&len=65536",
+                    empty_file.display()
+                ))
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read0.status(), StatusCode::OK);
+    assert_eq!(read0.headers().get("X-Anix-File-Size").unwrap(), "0");
+    assert_eq!(read0.headers().get("X-Anix-Chunk-Offset").unwrap(), "0");
+    assert_eq!(read0.headers().get("X-Anix-Chunk-Len").unwrap(), "0");
+    assert_eq!(
+        read0.headers().get("X-Anix-Chunk-Sha256").unwrap(),
+        hex_sha(b"").as_str()
+    );
+    assert_eq!(read0.headers().get("X-Anix-Eof").unwrap(), "1");
+    assert!(read0.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+    // 5. GET /api/hive/fs/read slice headers & GET /api/hive/fs/stat?recursive=true (with empty dir + symlink loop guard).
+    let read_slice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/hive/fs/read?path={}&offset=0&len=1024",
+                    dst_file.display()
+                ))
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_slice.status(), StatusCode::OK);
+    assert_eq!(
+        read_slice.headers().get("X-Anix-File-Size").unwrap(),
+        &payload.len().to_string()
+    );
+    assert_eq!(read_slice.headers().get("X-Anix-Chunk-Offset").unwrap(), "0");
+    assert_eq!(read_slice.headers().get("X-Anix-Chunk-Len").unwrap(), "1024");
+    assert_eq!(
+        read_slice.headers().get("X-Anix-Chunk-Sha256").unwrap(),
+        hex_sha(&payload[..1024]).as_str()
+    );
+    assert_eq!(read_slice.headers().get("X-Anix-Eof").unwrap(), "0");
+    #[cfg(unix)]
+    assert_eq!(read_slice.headers().get("X-Anix-File-Mode").unwrap(), "0755");
+    assert_eq!(
+        read_slice.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        &payload[..1024]
+    );
+
+    let mkdir_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/mkdir")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": test_dir.join("empty-sub").display().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mkdir_resp.status(), StatusCode::OK);
+
+    #[cfg(unix)]
+    {
+        // Create a symlink loop back to `test_dir` and verify recursive stat terminates safely.
+        let _ = std::os::unix::fs::symlink(&test_dir, test_dir.join("loop-self"));
+    }
+
+    let stat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/hive/fs/stat?path={}&recursive=true",
+                    test_dir.display()
+                ))
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stat_resp.status(), StatusCode::OK);
+    let stat_json: serde_json::Value =
+        serde_json::from_slice(&stat_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(stat_json["exists"], true);
+    assert_eq!(stat_json["kind"], "dir");
+    let entries = stat_json["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["rel_path"] == "nested/streamed.bin" && e["kind"] == "file"),
+        "recursive stat must include nested/streamed.bin: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["rel_path"] == "empty-sub" && e["kind"] == "dir"),
+        "recursive stat must include empty-sub dir: {entries:?}"
+    );
+
+    // 6. DELETE /api/hive/fs/upload/{id} cleans up staging .part idempotently.
+    let init3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/hive/fs/upload/init")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({ "path": test_dir.join("aborted.bin").display().to_string() })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let up3 = serde_json::from_slice::<serde_json::Value>(
+        &init3.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let part3 = test_dir.join(format!(".anix-cp-{up3}.part"));
+    assert!(part3.is_file());
+    let del1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/hive/fs/upload/{up3}"))
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del1.status(), StatusCode::OK);
+    assert!(!part3.exists(), "DELETE upload must unlink .part file");
+    let del2 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/hive/fs/upload/{up3}"))
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del2.status(), StatusCode::OK);
 }

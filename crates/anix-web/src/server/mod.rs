@@ -97,6 +97,8 @@ pub struct AppState {
     pub in_flight_compacts: Arc<StdMutex<HashSet<String>>>,
     /// Global concurrency gate (`permits = 1`) ensuring at most one Bot Dreamer runs at a time.
     pub dream_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Process-wide staging registry for streaming cross-node `/api/hive/fs/upload/*` transfers.
+    pub hive_fs_uploads: Arc<HiveFsUploadRegistry>,
 }
 
 /// Bounded in-memory loop-prevention and reply-deduplication state for peer `anix.send`.
@@ -321,6 +323,17 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/daemon/inflight", get(api_daemon_inflight))
         .route("/api/hive/status", get(api_hive_status))
+        .route("/api/hive/fs/stat", get(api_hive_fs_stat))
+        .route("/api/hive/fs/read", get(api_hive_fs_read))
+        .route("/api/hive/fs/sha256", get(api_hive_fs_sha256))
+        .route("/api/hive/fs/mkdir", post(api_hive_fs_mkdir))
+        .route("/api/hive/fs/upload/init", post(api_hive_fs_upload_init))
+        .route(
+            "/api/hive/fs/upload/chunk",
+            post(api_hive_fs_upload_chunk).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route("/api/hive/fs/upload/finish", post(api_hive_fs_upload_finish))
+        .route("/api/hive/fs/upload/{id}", delete(api_hive_fs_upload_abort))
         .route("/api/hive/find", get(api_hive_find))
         .route("/api/hive/mesh", get(api_hive_mesh))
         .route("/api/hive/stream", get(api_hive_stream))
@@ -740,6 +753,7 @@ mod config;
 mod files;
 mod files_ws;
 mod hive;
+mod hive_fs;
 mod light_node;
 mod locales;
 mod memory;
@@ -777,6 +791,8 @@ use files::*;
 use files_ws::*;
 pub use hive::HiveStreamHub;
 use hive::*;
+pub use hive_fs::HiveFsUploadRegistry;
+use hive_fs::*;
 use light_node::*;
 use locales::*;
 use memory::*;

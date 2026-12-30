@@ -195,16 +195,34 @@ pub fn decode_chunked_body(raw: &str) -> String {
     String::from_utf8_lossy(&decode_chunked_bytes(raw.as_bytes())).into_owned()
 }
 
+/// Raw binary HTTP/1.1 response returned by [`local_http_ipc_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHttpBytesResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl LocalHttpBytesResponse {
+    /// Case-insensitive lookup returning the first matching response header value.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// Send a single synchronous HTTP/1.1 (`Connection: close`) request over any `Read + Write`
-/// stream, parse the status code, and transparently decode `Transfer-Encoding: chunked` bodies.
-pub fn send_http1_close_request<S: Read + Write>(
+/// stream, returning status code, parsed headers, and decoded raw body bytes.
+pub fn send_http1_close_request_full<S: Read + Write>(
     stream: &mut S,
     method: &str,
     host_header: &str,
     path: &str,
     extra_headers: &[(&str, &str)],
     body: Option<&[u8]>,
-) -> Result<(u16, Vec<u8>), LocalIpcError> {
+) -> Result<LocalHttpBytesResponse, LocalIpcError> {
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n");
     for (k, v) in extra_headers {
         head.push_str(k);
@@ -236,34 +254,73 @@ pub fn send_http1_close_request<S: Read + Write>(
         ));
     };
     let resp_head = String::from_utf8_lossy(&raw[..split_pos]);
-    let status = resp_head
-        .lines()
+    let mut lines = resp_head.lines();
+    let status = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| LocalIpcError::Protocol("missing HTTP status".to_owned()))?;
+    let mut headers = Vec::new();
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_owned();
+            let val = v.trim().to_owned();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length")
+                && let Ok(n) = val.parse::<usize>()
+            {
+                content_length = Some(n);
+            }
+            headers.push((key, val));
+        }
+    }
     let resp_body = &raw[split_pos + 4..];
-    let is_chunked = resp_head.lines().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
     let decoded = if is_chunked {
         decode_chunked_bytes(resp_body)
+    } else if let Some(cl) = content_length
+        && resp_body.len() >= cl
+    {
+        resp_body[..cl].to_vec()
     } else {
         resp_body.to_vec()
     };
-    Ok((status, decoded))
+    Ok(LocalHttpBytesResponse {
+        status,
+        headers,
+        body: decoded,
+    })
 }
 
-/// Perform a single synchronous HTTP/1.1 JSON request over the daemon's internal `host.web.sock`
-/// (Unix domain socket on Unix; Bearer-authenticated loopback TCP descriptor on Windows).
-pub fn local_http_ipc_json(
+/// Send a single synchronous HTTP/1.1 (`Connection: close`) request over any `Read + Write`
+/// stream, parse the status code, and transparently decode `Transfer-Encoding: chunked` bodies.
+pub fn send_http1_close_request<S: Read + Write>(
+    stream: &mut S,
+    method: &str,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), LocalIpcError> {
+    let resp =
+        send_http1_close_request_full(stream, method, host_header, path, extra_headers, body)?;
+    Ok((resp.status, resp.body))
+}
+
+/// Perform a single synchronous raw-bytes HTTP/1.1 request over the daemon's internal
+/// `host.web.sock` (Unix domain socket on Unix; Bearer-authenticated loopback TCP on Windows).
+pub fn local_http_ipc_bytes(
     web_sock: &Path,
     method: &str,
     path: &str,
-    body: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
     timeout: Duration,
-) -> Result<(u16, String), LocalIpcError> {
+) -> Result<LocalHttpBytesResponse, LocalIpcError> {
     #[cfg(unix)]
     let (mut stream, bearer): (std::os::unix::net::UnixStream, Option<String>) = {
         let s = std::os::unix::net::UnixStream::connect(web_sock).map_err(|e| {
@@ -273,6 +330,7 @@ pub fn local_http_ipc_json(
             ))
         })?;
         let _ = s.set_read_timeout(Some(timeout));
+        let _ = s.set_write_timeout(Some(timeout));
         (s, None)
     };
     #[cfg(not(unix))]
@@ -286,23 +344,40 @@ pub fn local_http_ipc_json(
         let s = std::net::TcpStream::connect(&addr).map_err(|e| {
             LocalIpcError::Connect(format!("cannot connect to local daemon `{addr}` ({e})"))
         })?;
+        let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(timeout));
+        let _ = s.set_write_timeout(Some(timeout));
         (s, Some(format!("Bearer {tok}")))
     };
 
-    let mut hdrs = vec![("Content-Type", "application/json")];
-    if let Some(ref auth) = bearer {
+    let mut hdrs: Vec<(&str, &str)> = headers.to_vec();
+    let has_auth = hdrs
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    if !has_auth && let Some(ref auth) = bearer {
         hdrs.push(("Authorization", auth.as_str()));
     }
-    let (status, decoded) = send_http1_close_request(
-        &mut stream,
+    send_http1_close_request_full(&mut stream, method, "localhost", path, &hdrs, body)
+}
+
+/// Perform a single synchronous HTTP/1.1 JSON request over the daemon's internal `host.web.sock`
+/// (Unix domain socket on Unix; Bearer-authenticated loopback TCP descriptor on Windows).
+pub fn local_http_ipc_json(
+    web_sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String), LocalIpcError> {
+    let resp = local_http_ipc_bytes(
+        web_sock,
         method,
-        "localhost",
         path,
-        &hdrs,
+        &[("Content-Type", "application/json")],
         Some(body.unwrap_or("").as_bytes()),
+        timeout,
     )?;
-    Ok((status, String::from_utf8_lossy(&decoded).into_owned()))
+    Ok((resp.status, String::from_utf8_lossy(&resp.body).into_owned()))
 }
 
 #[cfg(test)]
@@ -396,5 +471,72 @@ mod tests {
         assert_eq!(decode_chunked_body("zzzz\r\nhello\r\n"), "");
         assert_eq!(decode_chunked_body("10\r\nshort"), "");
         assert_eq!(decode_chunked_body("0\r\n\r\n"), "");
+    }
+
+    #[test]
+    fn send_http1_close_request_full_parses_headers_and_binary_body() {
+        struct MockStream {
+            written: Vec<u8>,
+            response: io::Cursor<Vec<u8>>,
+        }
+        impl Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.response.read(buf)
+            }
+        }
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bin_payload: Vec<u8> = (0u8..=255).collect();
+        let mut resp_wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Anix-File-Size: 256\r\nX-Anix-Eof: 1\r\nContent-Length: {}\r\n\r\n",
+            bin_payload.len()
+        )
+        .into_bytes();
+        resp_wire.extend_from_slice(&bin_payload);
+
+        let mut mock = MockStream {
+            written: Vec::new(),
+            response: io::Cursor::new(resp_wire),
+        };
+        let resp = send_http1_close_request_full(
+            &mut mock,
+            "GET",
+            "localhost",
+            "/api/hive/fs/read?path=%2Ftmp%2Fa",
+            &[("X-Anix-Chunk-Sha256", "abc")],
+            None,
+        )
+        .expect("parse binary response");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("x-anix-file-size"), Some("256"));
+        assert_eq!(resp.header("X-ANIX-EOF"), Some("1"));
+        assert_eq!(resp.body, bin_payload);
+
+        // Chunked binary payload.
+        let mut chunked_wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: ok\r\n\r\n3\r\n\x00\xff\x7f\r\n0\r\n\r\n".to_vec();
+        let mut mock2 = MockStream {
+            written: Vec::new(),
+            response: io::Cursor::new(std::mem::take(&mut chunked_wire)),
+        };
+        let resp2 = send_http1_close_request_full(
+            &mut mock2,
+            "POST",
+            "localhost",
+            "/api/hive/fs/upload/chunk?id=u1&offset=0",
+            &[("Content-Type", "application/octet-stream")],
+            Some(&[1, 2, 3]),
+        )
+        .expect("parse chunked response");
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.header("x-test"), Some("ok"));
+        assert_eq!(resp2.body, vec![0x00, 0xff, 0x7f]);
     }
 }

@@ -26,10 +26,11 @@ pub use context_inject::{
     format_context_ref, prepend_context_blocks, strip_anix_injected_prefixes,
 };
 pub use local_ipc::{
-    ENV_HOST_SOCKET, LocalIpcError, LocalStream, append_query_param,
+    ENV_HOST_SOCKET, LocalHttpBytesResponse, LocalIpcError, LocalStream, append_query_param,
     connect_authenticated_local_stream, decode_chunked_body, decode_chunked_bytes,
-    default_host_socket_path, host_web_socket_path, local_http_ipc_json, read_loopback_descriptor,
-    replace_query_param, send_http1_close_request, verify_loopback_auth_line,
+    default_host_socket_path, host_web_socket_path, local_http_ipc_bytes, local_http_ipc_json,
+    read_loopback_descriptor, replace_query_param, send_http1_close_request,
+    send_http1_close_request_full, verify_loopback_auth_line,
 };
 pub use paths::{
     anix_agent_cache_dir, anix_agent_config_dir, anix_agent_state_dir, claim_maildir_file,
