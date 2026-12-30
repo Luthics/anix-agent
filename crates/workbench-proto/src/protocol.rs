@@ -1187,6 +1187,13 @@ pub struct CreateSessionRequest {
     pub parent_session_id: Option<String>,
     #[serde(default)]
     pub parent_node: Option<String>,
+    /// Owning Always-On Bot ID when delegated by a Bot session (`source == "bot:<id>"`),
+    /// enabling cross-rollover wakeup routing back to the Bot's latest active session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bot_id: Option<String>,
+    /// Optional Bot Goal ID associated with this delegated subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
     #[serde(default)]
     pub delegated_by: Option<String>,
     #[serde(default)]

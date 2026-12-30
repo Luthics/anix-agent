@@ -137,6 +137,12 @@ pub struct SessionMeta {
     /// Hive node ID hosting the parent session when delegated across machines (`None` = local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_node: Option<String>,
+    /// Owning Always-On Bot ID when delegated by a Bot session, enabling cross-rollover wakeup routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bot_id: Option<String>,
+    /// Optional Bot Goal ID associated with this delegated subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
     /// Originator label (e.g. `"mcp:anix"` or `"cli:session"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
@@ -897,6 +903,8 @@ impl SessionStore {
             last_preview: None,
             parent_session_id: None,
             parent_node: None,
+            parent_bot_id: None,
+            goal_id: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,
@@ -2298,6 +2306,8 @@ mod tests {
             last_preview: None,
             parent_session_id: None,
             parent_node: None,
+            parent_bot_id: None,
+            goal_id: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,

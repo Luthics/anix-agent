@@ -140,6 +140,8 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         last_preview: None,
         parent_session_id: None,
         parent_node: None,
+        parent_bot_id: None,
+        goal_id: None,
         delegated_by: None,
         workspace_mode: Some("direct".into()),
         worktree_branch: None,

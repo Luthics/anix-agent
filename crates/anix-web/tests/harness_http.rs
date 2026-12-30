@@ -4190,6 +4190,118 @@ strict = true
         "non-admin timer requests must not persist any timer"
     );
 
+    // Non-admin (Alice) MUST receive 403 Forbidden on POST and PUT /api/bots/{id}/goals
+    // whenever `wake_contract` contains `watch_cmd` (same privilege boundary as SayFile).
+    let alice_watch_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/team-bot/goals")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_alice)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_alice)
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Unauth shell watch",
+                        "wake_contract": {
+                            "kind": "watch_cmd",
+                            "cmd": "id",
+                            "interval_secs": 60,
+                            "timeout_at_unix": workbench_proto::now_unix_secs() + 3600,
+                            "trigger": "exit_zero"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_watch_post.status(), StatusCode::FORBIDDEN);
+
+    // Alice can create a normal goal without `watch_cmd`, then attempting to escalate it to
+    // `watch_cmd` via PUT MUST also return 403 Forbidden!
+    let alice_plain_goal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/team-bot/goals")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_alice)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_alice)
+                .body(Body::from(
+                    serde_json::json!({ "title": "Plain member goal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_plain_goal.status(), StatusCode::CREATED);
+    let alice_goal_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(alice_plain_goal.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let alice_gid = alice_goal_json["goal"]["id"].as_str().unwrap().to_owned();
+
+    let alice_watch_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/bots/team-bot/goals/{alice_gid}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_alice)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_alice)
+                .body(Body::from(
+                    serde_json::json!({
+                        "wake_contract": {
+                            "kind": "watch_cmd",
+                            "cmd": "cat /etc/passwd",
+                            "interval_secs": 60,
+                            "timeout_at_unix": workbench_proto::now_unix_secs() + 3600,
+                            "trigger": "exit_zero"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_watch_put.status(), StatusCode::FORBIDDEN);
+
+    let admin_watch_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/team-bot/goals")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PROXY_PRINCIPAL, &p_admin)
+                .header(HEADER_PROXY_PRINCIPAL_SIG, &s_admin)
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Admin watch goal",
+                        "wake_contract": {
+                            "kind": "watch_cmd",
+                            "cmd": "true",
+                            "interval_secs": 60,
+                            "timeout_at_unix": workbench_proto::now_unix_secs() + 3600,
+                            "trigger": "exit_zero"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_watch_post.status(), StatusCode::CREATED);
+
     let admin_timer = app
         .clone()
         .oneshot(
@@ -4730,6 +4842,8 @@ strict = true
             title: Some("Owner Secret Session".into()),
             parent_session_id: None,
             parent_node: None,
+            parent_bot_id: None,
+            goal_id: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,
@@ -5276,7 +5390,13 @@ async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
                         "title": "Ship release 0.0.21",
                         "desired_state": "CI green and tag published",
                         "status": "waiting",
-                        "linked_timer_id": timer_id,
+                        "wake_contract": {
+                            "kind": "next_check_at",
+                            "fire_at_unix": workbench_proto::now_unix_secs() + 3600,
+                            "backoff_secs": 3600,
+                            "max_stale_checks": 3,
+                            "stale_checks": 2
+                        }
                     })
                     .to_string(),
                 ))
@@ -5293,7 +5413,20 @@ async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
     .unwrap();
     let goal_id = goal_json["goal"]["id"].as_str().unwrap().to_owned();
 
-    // 3. Explicit proactive message (`bot say` -> POST /api/bots/{id}/messages)
+    // Cancel the earlier scheduled test timer directly so detail check expects 0 timers.
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/bots/anix-partner/timers/{timer_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 3. Explicit proactive message (`bot say --done-goal` -> POST /api/bots/{id}/messages)
     let say = app
         .clone()
         .oneshot(
@@ -5304,9 +5437,9 @@ async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
                 .body(Body::from(
                     serde_json::json!({
                         "title": "CI passed",
-                        "text": "All integration checks passed; ready to close the goal.",
+                        "text": "All integration checks passed; release 0.0.21 tagged and verified.",
                         "level": "ambient",
-                        "goal_id": goal_id,
+                        "done_goal_id": goal_id,
                     })
                     .to_string(),
                 ))
@@ -5315,8 +5448,26 @@ async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
         .await
         .unwrap();
     assert_eq!(say.status(), StatusCode::CREATED);
+    let say_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(say.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(say_json["completed_goal"]["status"], "done");
+    assert_eq!(say_json["completed_goal"]["closed_by"], "bot");
+    assert!(
+        say_json["completed_goal"]["evidence"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CI passed")
+    );
+    assert!(
+        say_json["completed_goal"].get("wake_contract").is_none(),
+        "closing goal via --done-goal must clear wake_contract"
+    );
 
-    // 4. Mark goal done -> linked timer is automatically cancelled.
+    // 4. Verify PUT /api/bots/{id}/goals/{goal_id} updates note cleanly on closed goal.
     let close_goal = app
         .clone()
         .oneshot(
@@ -5343,7 +5494,6 @@ async fn bots_goals_say_rollover_and_promote_http_lifecycle() {
     )
     .unwrap();
     assert_eq!(close_json["goal"]["status"], "done");
-    assert_eq!(close_json["cancelled_timer_id"], timer_id);
 
     // 5. Rollover to a fresh working session; previous session is archived and messages keep continuity.
     let rollover = app
@@ -5477,6 +5627,8 @@ async fn sessions_api_hot_trims_old_human_tail_while_include_archived_and_direct
         last_preview: None,
         parent_session_id: None,
         parent_node: None,
+        parent_bot_id: None,
+        goal_id: None,
         delegated_by: None,
         workspace_mode: Some("direct".into()),
         worktree_branch: None,

@@ -12,6 +12,10 @@ pub(super) struct DelegateSessionApiRequest {
     parent_session_id: Option<String>,
     #[serde(default)]
     parent_node: Option<String>,
+    #[serde(default)]
+    parent_bot_id: Option<String>,
+    #[serde(default)]
+    goal_id: Option<String>,
     /// Explicitly create an isolated root session without inheriting or inferring any parent session.
     #[serde(default)]
     no_parent: bool,
@@ -161,6 +165,7 @@ pub(super) fn build_delegated_prompt(
     cwd: &std::path::Path,
     parent_session_id: Option<&str>,
     parent_node: Option<&str>,
+    goal_id: Option<&str>,
     context_files: &[String],
 ) -> String {
     let mut out = String::new();
@@ -171,6 +176,9 @@ pub(super) fn build_delegated_prompt(
         } else {
             out.push_str(&format!("- parent_session: {pid}\n"));
         }
+    }
+    if let Some(gid) = goal_id.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("- goal_id: {gid}\n"));
     }
     out.push_str(&format!("- workspace_mode: {workspace_mode}\n"));
     out.push_str(&format!("- permission_policy: {}\n", policy.as_str()));
@@ -492,6 +500,32 @@ pub(super) async fn api_delegate_session(
             }
         });
 
+    let parent_bot_id = req
+        .parent_bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if parent_node.is_some() || is_remote_mesh_caller {
+                return None;
+            }
+            let pid = parent_sid.as_deref()?;
+            let (_, meta) = state.engine.session_meta_on_disk_or_open(pid)?;
+            meta.source
+                .as_deref()
+                .and_then(|src| src.trim().strip_prefix("bot:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let clean_goal_id = req
+        .goal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let owner_source = (!principal.is_admin())
         .then(|| format!("principal:{}", principal.canonical_id()));
 
@@ -507,6 +541,8 @@ pub(super) async fn api_delegate_session(
         title: Some(short_title),
         parent_session_id: parent_sid.clone(),
         parent_node: parent_node.clone(),
+        parent_bot_id,
+        goal_id: clean_goal_id.clone(),
         delegated_by: Some(
             req.delegated_by
                 .clone()
@@ -557,6 +593,7 @@ pub(super) async fn api_delegate_session(
         &exec_cwd,
         parent_sid.as_deref(),
         parent_node.as_deref(),
+        clean_goal_id.as_deref(),
         &req.context_files,
     );
     let eng_send = state.engine.clone();

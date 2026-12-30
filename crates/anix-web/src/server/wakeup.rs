@@ -7,11 +7,18 @@ use super::*;
 pub(super) fn format_parent_approval_wakeup(
     child_ref: &str,
     title: &str,
+    goal_id: Option<&str>,
     approval: &workbench_proto::ApprovalSummary,
 ) -> String {
+    let goal_line = goal_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|g| format!("- goal_id: {g}\n"))
+        .unwrap_or_default();
     format!(
         "[Subagent Approval Required]\n\
          - child_id: {child_ref}\n\
+         {goal_line}\
          - title: {title}\n\
          - approval_id: {}\n\
          - cwd: {}\n\
@@ -34,9 +41,17 @@ pub(super) fn format_parent_completion_wakeup(child_ref: &str, snap: &serde_json
         .get("turns")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let goal_line = snap
+        .get("goal_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|g| format!("- goal_id: {g}\n"))
+        .unwrap_or_default();
     let mut msg = format!(
         "[Subagent Turn Completed]\n\
          - child_id: {child_ref}\n\
+         {goal_line}\
          - title: {title}\n\
          - status: {status}\n\
          - turns: {turns}\n"
@@ -79,10 +94,65 @@ pub(super) fn remote_completion_seq(snap: &serde_json::Value) -> u64 {
 pub(super) async fn deliver_local_parent_wakeup(
     state: AppState,
     parent_session_id: String,
+    parent_bot_id: Option<String>,
     origin: workbench_proto::PromptOrigin,
     text: String,
 ) -> Result<(), String> {
     let eng = state.engine.clone();
+    // Cross-rollover Bot routing: if the parent is an Always-On Bot (`parent_bot_id` or parent
+    // session `source == "bot:<id>"`), route through the Bot Front Door (`deliver_bot_send_in_store`)
+    // so completion/approval wakeups ALWAYS land on the Bot's latest active session even after
+    // one or more session rollovers!
+    let resolved_bot_id = parent_bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let (_, meta) = eng.session_meta_on_disk_or_open(&parent_session_id)?;
+            meta.source
+                .as_deref()
+                .and_then(|src| src.trim().strip_prefix("bot:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    if let Some(bot_id) = resolved_bot_id {
+        let store = workbench_core::bots::BotStore::open_default();
+        if store.load(&bot_id).is_ok() {
+            let resp = deliver_bot_send_in_store(
+                state,
+                store,
+                HeaderMap::new(),
+                hive_auth::Principal::LocalOwner,
+                bot_id,
+                BotSendRequest {
+                    target: None,
+                    node: None,
+                    text,
+                    from_session: None,
+                    delivery: Some(workbench_proto::PromptDelivery::Steer),
+                    wait_s: Some(0),
+                    message_id: None,
+                    dedup_key: None,
+                    intent: Some(workbench_proto::AgentMessageIntent::Notice),
+                    in_reply_to: None,
+                    hop: 0,
+                    source: Some("subagent:wakeup".to_owned()),
+                },
+            )
+            .await;
+            return if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "bot parent wakeup delivery failed with HTTP {}",
+                    resp.status()
+                ))
+            };
+        }
+    }
+
     tokio::task::spawn_blocking(move || {
         eng.submit_prompt(
             workbench_host::PromptSubmission {
@@ -272,7 +342,14 @@ pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicB
                     .get("title")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(&session_id);
-                let msg = format_parent_approval_wakeup(&session_id, title, &approval);
+                let goal_id = snap
+                    .get("goal_id")
+                    .and_then(serde_json::Value::as_str);
+                let parent_bot_id = snap
+                    .get("parent_bot_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let msg = format_parent_approval_wakeup(&session_id, title, goal_id, &approval);
                 let origin = workbench_proto::PromptOrigin::Subagent {
                     node_id: None,
                     session_id: session_id.clone(),
@@ -282,7 +359,7 @@ pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicB
                 let notified_ref = Arc::clone(&notified_approvals);
                 let apr_id = approval.approval_id.clone();
                 tokio::spawn(async move {
-                    if deliver_local_parent_wakeup(st_send, parent_sid, origin, msg)
+                    if deliver_local_parent_wakeup(st_send, parent_sid, parent_bot_id, origin, msg)
                         .await
                         .is_ok()
                         && let Ok(mut g) = notified_ref.lock()
@@ -352,6 +429,10 @@ pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicB
                 }) else {
                     continue;
                 };
+                let parent_bot_id = snap
+                    .get("parent_bot_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
                 let msg = format_parent_completion_wakeup(&session_id, &snap);
                 let origin = workbench_proto::PromptOrigin::Subagent {
                     node_id: None,
@@ -361,7 +442,13 @@ pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicB
                 let st_send = state.clone();
                 let child_sid = session_id.clone();
                 tokio::spawn(async move {
-                    if deliver_local_parent_wakeup(st_send.clone(), parent_sid, origin, msg)
+                    if deliver_local_parent_wakeup(
+                        st_send.clone(),
+                        parent_sid,
+                        parent_bot_id,
+                        origin,
+                        msg,
+                    )
                         .await
                         .is_ok()
                         && let Ok(mut guard) = st_send.delivered_wakeup_keys.lock()
@@ -475,7 +562,17 @@ pub async fn run_remote_subagent_pull_loop(state: AppState, stop: Arc<AtomicBool
                             && child.last_approval_id.as_deref()
                                 != Some(first_apr.approval_id.as_str())
                         {
-                            let msg = format_parent_approval_wakeup(&child_ref, title, &first_apr);
+                            let goal_id = snap.get("goal_id").and_then(serde_json::Value::as_str);
+                            let parent_bot_id = snap
+                                .get("parent_bot_id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            let msg = format_parent_approval_wakeup(
+                                &child_ref,
+                                title,
+                                goal_id,
+                                &first_apr,
+                            );
                             let origin = workbench_proto::PromptOrigin::Subagent {
                                 node_id: Some(child.node_id.clone()),
                                 session_id: child.session_id.clone(),
@@ -484,6 +581,7 @@ pub async fn run_remote_subagent_pull_loop(state: AppState, stop: Arc<AtomicBool
                             if deliver_local_parent_wakeup(
                                 state.clone(),
                                 parent_sid.clone(),
+                                parent_bot_id,
                                 origin,
                                 msg,
                             )
@@ -543,6 +641,10 @@ pub async fn run_remote_subagent_pull_loop(state: AppState, stop: Arc<AtomicBool
 
                     let seq = remote_completion_seq(&snap);
                     if seq > child.last_completion_seq {
+                        let parent_bot_id = snap
+                            .get("parent_bot_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
                         let msg = format_parent_completion_wakeup(&child_ref, &snap);
                         let origin = workbench_proto::PromptOrigin::Subagent {
                             node_id: Some(child.node_id.clone()),
@@ -552,6 +654,7 @@ pub async fn run_remote_subagent_pull_loop(state: AppState, stop: Arc<AtomicBool
                         if deliver_local_parent_wakeup(
                             state.clone(),
                             parent_sid.clone(),
+                            parent_bot_id,
                             origin,
                             msg,
                         )

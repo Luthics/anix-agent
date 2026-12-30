@@ -3497,6 +3497,18 @@ impl WorkbenchEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        meta.parent_bot_id = req
+            .parent_bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.goal_id = req
+            .goal_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         meta.delegated_by = req
             .delegated_by
             .as_deref()

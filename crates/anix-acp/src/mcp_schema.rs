@@ -82,6 +82,10 @@ pub(crate) fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Optional relevant file paths for the subagent to inspect."
                     },
+                    "goal_id": {
+                        "type": "string",
+                        "description": "Optional Bot Goal ID (`g_...`) linked to this delegated subagent (returned in completion wakeups and preserved across Bot session rollovers)."
+                    },
                     "wait_s": {
                         "type": "integer",
                         "description": "Max seconds to wait synchronously before returning a handle (default 45, max 120)."

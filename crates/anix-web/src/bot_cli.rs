@@ -21,7 +21,7 @@ use clap::{Args, Subcommand};
 use workbench_core::bots::{
     BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotGoal, BotGoalPatch, BotGoalStatus,
     BotMessage, BotMessageKind, BotRequest, BotRequestAction, BotRequestKind, BotSessionMode,
-    BotSpec, BotStore, BotTimerAction, validate_bot_id,
+    BotSpec, BotStore, BotTimerAction, GoalWakeContract, WatchTrigger, validate_bot_id,
 };
 use workbench_proto::{
     AgentMessageIntent, ApprovalPolicy, default_host_socket_path, host_web_socket_path,
@@ -247,6 +247,9 @@ pub enum BotAction {
         title: Option<String>,
         #[arg(long)]
         goal: Option<String>,
+        /// Immediately mark this Goal `done` (`closed_by = "bot"`, `evidence` = summary) after sending.
+        #[arg(long = "done-goal", value_name = "GOAL_ID")]
+        done_goal: Option<String>,
         /// Record in the bot chat stream without pushing a host notification.
         #[arg(long)]
         silent: bool,
@@ -385,12 +388,34 @@ pub enum BotGoalAction {
         status: String,
         #[arg(long, default_value = "")]
         note: String,
-        #[arg(long)]
-        timer: Option<String>,
+        /// Zero-LLM shell watch command (`sh -lc` / `cmd /C`) polled by the supervisor.
+        #[arg(long = "watch-cmd", value_name = "CMD", conflicts_with_all = ["next_check", "wait_for"])]
+        watch_cmd: Option<String>,
+        /// Poll interval for `--watch-cmd` (e.g. `30s`, `60s`, `5m`; default `60s`).
+        #[arg(long = "every", default_value = "60s")]
+        every: String,
+        /// Total timeout duration for `--watch-cmd` (e.g. `30m`, `6h`, `1d`; default `6h`).
+        #[arg(long = "timeout", default_value = "6h")]
+        timeout: String,
+        /// Trigger rule for `--watch-cmd`: `exit0` (default) | `exit_nonzero` | `change` | `match:<str>`.
+        #[arg(long = "trigger", default_value = "exit0")]
+        trigger: String,
+        /// Optional working directory for `--watch-cmd`.
+        #[arg(long = "cwd")]
+        cwd: Option<PathBuf>,
+        /// Periodic check-in duration with exponential backoff (e.g. `30m`, `2h`).
+        #[arg(long = "next-check", value_name = "DUR", conflicts_with_all = ["watch_cmd", "wait_for"])]
+        next_check: Option<String>,
+        /// Max stale checks before `--next-check` auto-parks silently (default `3`).
+        #[arg(long = "max-checks", default_value_t = 3)]
+        max_checks: u8,
+        /// External dependency wait marker (`<kind>[:<ref>]`, e.g. `subagent:s-123` or `human`).
+        #[arg(long = "wait-for", value_name = "KIND[:REF]", conflicts_with_all = ["watch_cmd", "next_check"])]
+        wait_for: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Update an existing bot goal's status, note, criteria, or linked timer.
+    /// Update an existing bot goal's status, note, criteria, or wake contract.
     Update {
         id: String,
         goal_id: String,
@@ -402,12 +427,37 @@ pub enum BotGoalAction {
         status: Option<String>,
         #[arg(long)]
         note: Option<String>,
-        #[arg(long)]
-        timer: Option<String>,
+        /// Zero-LLM shell watch command (`sh -lc` / `cmd /C`) polled by the supervisor.
+        #[arg(long = "watch-cmd", value_name = "CMD", conflicts_with_all = ["next_check", "wait_for", "clear_wake"])]
+        watch_cmd: Option<String>,
+        /// Poll interval for `--watch-cmd` (default `60s`).
+        #[arg(long = "every", default_value = "60s")]
+        every: String,
+        /// Total timeout duration for `--watch-cmd` (default `6h`).
+        #[arg(long = "timeout", default_value = "6h")]
+        timeout: String,
+        /// Trigger rule for `--watch-cmd`: `exit0` | `exit_nonzero` | `change` | `match:<str>`.
+        #[arg(long = "trigger", default_value = "exit0")]
+        trigger: String,
+        /// Optional working directory for `--watch-cmd`.
+        #[arg(long = "cwd")]
+        cwd: Option<PathBuf>,
+        /// Periodic check-in duration with exponential backoff (e.g. `30m`, `2h`).
+        #[arg(long = "next-check", value_name = "DUR", conflicts_with_all = ["watch_cmd", "wait_for", "clear_wake"])]
+        next_check: Option<String>,
+        /// Max stale checks before `--next-check` auto-parks silently (default `3`).
+        #[arg(long = "max-checks", default_value_t = 3)]
+        max_checks: u8,
+        /// External dependency wait marker (`<kind>[:<ref>]`).
+        #[arg(long = "wait-for", value_name = "KIND[:REF]", conflicts_with_all = ["watch_cmd", "next_check", "clear_wake"])]
+        wait_for: Option<String>,
+        /// Clear any attached wake contract (`wake_contract = None`).
+        #[arg(long = "clear-wake", conflicts_with_all = ["watch_cmd", "next_check", "wait_for"])]
+        clear_wake: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Mark a bot goal as done (automatically cancels its linked self-timer if any).
+    /// Mark a bot goal as done (automatically clears any attached wake contract).
     Done {
         id: String,
         goal_id: String,
@@ -416,7 +466,7 @@ pub enum BotGoalAction {
         #[arg(long)]
         json: bool,
     },
-    /// Delete a bot goal (and cancel its linked self-timer if any).
+    /// Delete a bot goal.
     #[command(alias = "delete")]
     Rm {
         id: String,
@@ -525,15 +575,22 @@ pub enum TriggerAction {
     },
 }
 
-fn try_local_ipc_post(path: &str, body: &serde_json::Value) -> Option<serde_json::Value> {
+fn try_local_ipc_request(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
     let host_sock = default_host_socket_path();
     let web_sock = host_web_socket_path(&host_sock);
-    let payload = serde_json::to_string(body).ok()?;
+    let payload = match body {
+        Some(v) => Some(serde_json::to_string(v).ok()?),
+        None => None,
+    };
     let (status, resp_str) = local_http_ipc_json(
         &web_sock,
-        "POST",
+        method,
         path,
-        Some(&payload),
+        payload.as_deref(),
         std::time::Duration::from_secs(5),
     )
     .ok()?;
@@ -542,6 +599,77 @@ fn try_local_ipc_post(path: &str, body: &serde_json::Value) -> Option<serde_json
     } else {
         None
     }
+}
+
+fn try_local_ipc_post(path: &str, body: &serde_json::Value) -> Option<serde_json::Value> {
+    try_local_ipc_request("POST", path, Some(body))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_wake_contract(
+    watch_cmd: Option<String>,
+    every: &str,
+    timeout: &str,
+    trigger: &str,
+    cwd: Option<PathBuf>,
+    next_check: Option<String>,
+    max_checks: u8,
+    wait_for: Option<String>,
+    clear_wake: bool,
+) -> Result<Option<GoalWakeContract>, String> {
+    if clear_wake {
+        return Ok(Some(GoalWakeContract::None));
+    }
+    if let Some(cmd) = watch_cmd
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let interval_secs = parse_duration_secs(every)?.clamp(5, 86_400);
+        let timeout_secs = parse_duration_secs(timeout)?.max(interval_secs);
+        let parsed_trigger = WatchTrigger::parse_cli(trigger)?;
+        let now = now_unix_secs();
+        return Ok(Some(GoalWakeContract::WatchCmd {
+            cmd,
+            cwd: cwd.map(|p| p.display().to_string()),
+            interval_secs,
+            timeout_at_unix: now.saturating_add(timeout_secs as i64),
+            last_checked_unix: 0,
+            last_exit_code: None,
+            last_output_hash: None,
+            trigger: parsed_trigger,
+        }));
+    }
+    if let Some(dur) = next_check
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let secs = parse_duration_secs(&dur)?.clamp(60, 86_400);
+        let now = now_unix_secs();
+        return Ok(Some(GoalWakeContract::NextCheckAt {
+            fire_at_unix: now.saturating_add(secs as i64),
+            backoff_secs: secs,
+            max_stale_checks: max_checks.max(1),
+            stale_checks: 0,
+        }));
+    }
+    if let Some(spec) = wait_for
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let (wait_kind, ref_id) = match spec.split_once(':') {
+            Some((k, r)) if !k.trim().is_empty() => (
+                k.trim().to_owned(),
+                (!r.trim().is_empty()).then(|| r.trim().to_owned()),
+            ),
+            _ => (spec, None),
+        };
+        return Ok(Some(GoalWakeContract::WaitFor {
+            wait_kind,
+            ref_id,
+            summary: String::new(),
+        }));
+    }
+    Ok(None)
 }
 
 /// Default upper bound (512 KiB) for CLI piped/file message inputs (`bot say/send/notify/schedule`).
@@ -1188,6 +1316,7 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             let norm_if_goal = normalize_opt_str(if_goal_open);
             let norm_also_wake = normalize_opt_str(also_wake);
 
+            let wake_goal_id = norm_goal.clone();
             let (resolved_prompt, action) = if let Some(sf_path) = say_file {
                 if stdin || file.is_some() || prompt.is_some() {
                     eprintln!(
@@ -1263,6 +1392,7 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 "prompt": resolved_prompt,
                 "source": "bot:schedule",
                 "action": action,
+                "goal_id": wake_goal_id,
             });
             if let Some(resp) =
                 try_local_ipc_post(&format!("/api/bots/{clean_id}/timers"), &ipc_body)
@@ -1282,12 +1412,13 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
 
-            match store.schedule_timer_with_action(
+            match store.schedule_timer_with_action_and_goal(
                 &clean_id,
                 fire_at,
                 resolved_prompt,
                 "bot:schedule".to_owned(),
                 action,
+                wake_goal_id,
             ) {
                 Ok(env) => {
                     if json {
@@ -1414,6 +1545,7 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             level,
             title,
             goal,
+            done_goal,
             silent,
             stdin,
             file,
@@ -1440,11 +1572,14 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 }
             };
             let norm_level = normalize_outbox_level(&level);
+            let done_goal_norm = normalize_opt_str(done_goal);
+            let effective_goal = normalize_opt_str(goal).or_else(|| done_goal_norm.clone());
             let body = serde_json::json!({
                 "text": resolved_message,
                 "title": title,
                 "level": norm_level,
-                "goal_id": goal,
+                "goal_id": effective_goal,
+                "done_goal_id": done_goal_norm,
                 "silent": silent,
             });
             if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/messages"), &body)
@@ -1452,20 +1587,38 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
                 } else {
+                    let done_suffix = done_goal_norm
+                        .as_deref()
+                        .map(|g| format!(" · marked goal `{g}` done"))
+                        .unwrap_or_default();
                     println!(
-                        "Sent message `{}` to human from bot `{clean_id}` (level={norm_level}).",
+                        "Sent message `{}` to human from bot `{clean_id}` (level={norm_level}){done_suffix}.",
                         resp["message"]["id"].as_str().unwrap_or("")
                     );
                 }
                 return ExitCode::SUCCESS;
             }
-            let mut msg =
-                BotMessage::new(clean_id.clone(), BotMessageKind::Proactive, resolved_message);
-            msg.title = title;
+            let mut msg = BotMessage::new(
+                clean_id.clone(),
+                BotMessageKind::Proactive,
+                resolved_message.clone(),
+            );
+            msg.title = title.clone();
             msg.level = Some(norm_level.to_owned());
-            msg.goal_id = goal;
+            msg.goal_id = effective_goal.clone();
             match store.append_message(&msg) {
                 Ok(saved) => {
+                    let now = now_unix_secs();
+                    if let Some(ref dgid) = done_goal_norm {
+                        let summary = title
+                            .as_deref()
+                            .filter(|t| !t.trim().is_empty())
+                            .map(|t| format!("{t}: {}", resolved_message.lines().next().unwrap_or("")))
+                            .unwrap_or_else(|| resolved_message.lines().next().unwrap_or("").to_owned());
+                        let _ = store.complete_goal_from_say(&clean_id, dgid, &summary, now);
+                    } else if let Some(ref gid) = effective_goal {
+                        let _ = store.touch_goal_progress(&clean_id, gid, now);
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&saved).unwrap_or_default());
                     } else {
@@ -1492,12 +1645,24 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     println!("No {}goals for bot `{id}`.", if all { "" } else { "open " });
                 } else {
                     for g in goals {
+                        let wake_part = g
+                            .wake_contract
+                            .compact_label()
+                            .map(|w| format!("  [{w}]"))
+                            .unwrap_or_default();
                         let note_part = if g.note.is_empty() {
                             String::new()
                         } else {
                             format!("  — {}", g.note)
                         };
-                        println!("{}  [{:<9}] {}{}", g.id, g.status.as_str(), g.title, note_part);
+                        println!(
+                            "{}  [{:<9}] {}{}{}",
+                            g.id,
+                            g.status.as_str(),
+                            g.title,
+                            wake_part,
+                            note_part
+                        );
                     }
                 }
                 ExitCode::SUCCESS
@@ -1508,7 +1673,14 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 desired,
                 status,
                 note,
-                timer,
+                watch_cmd,
+                every,
+                timeout,
+                trigger,
+                cwd,
+                next_check,
+                max_checks,
+                wait_for,
                 json,
             } => {
                 let clean_id = match validate_bot_id(&id) {
@@ -1525,6 +1697,44 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+                let wake_contract = match build_cli_wake_contract(
+                    watch_cmd,
+                    &every,
+                    &timeout,
+                    &trigger,
+                    cwd,
+                    next_check,
+                    max_checks,
+                    wait_for,
+                    false,
+                ) {
+                    Ok(Some(wc)) => wc,
+                    Ok(None) => GoalWakeContract::None,
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal add: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let ipc_body = serde_json::json!({
+                    "title": title,
+                    "desired_state": desired,
+                    "status": parsed_status.as_str(),
+                    "note": note,
+                    "wake_contract": wake_contract,
+                });
+                if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/goals"), &ipc_body) {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp["goal"]).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Added goal `{}` [{}]: {}",
+                            resp["goal"]["id"].as_str().unwrap_or(""),
+                            resp["goal"]["status"].as_str().unwrap_or(""),
+                            resp["goal"]["title"].as_str().unwrap_or("")
+                        );
+                    }
+                    return ExitCode::SUCCESS;
+                }
                 let mut g = match BotGoal::new(title) {
                     Ok(v) => v,
                     Err(err) => {
@@ -1535,13 +1745,18 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 g.desired_state = desired;
                 g.status = parsed_status;
                 g.note = note;
-                g.linked_timer_id = timer;
+                g.wake_contract = wake_contract;
                 match store.create_goal(&clean_id, g) {
                     Ok(saved) => {
                         if json {
                             println!("{}", serde_json::to_string_pretty(&saved).unwrap_or_default());
                         } else {
-                            println!("Added goal `{}` [{}]: {}", saved.id, saved.status.as_str(), saved.title);
+                            println!(
+                                "Added goal `{}` [{}]: {}",
+                                saved.id,
+                                saved.status.as_str(),
+                                saved.title
+                            );
                         }
                         ExitCode::SUCCESS
                     }
@@ -1558,9 +1773,24 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 desired,
                 status,
                 note,
-                timer,
+                watch_cmd,
+                every,
+                timeout,
+                trigger,
+                cwd,
+                next_check,
+                max_checks,
+                wait_for,
+                clear_wake,
                 json,
             } => {
+                let clean_id = match validate_bot_id(&id) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal update: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
                 let parsed_status = match status {
                     Some(ref s) => match BotGoalStatus::parse_str(s) {
                         Ok(v) => Some(v),
@@ -1571,33 +1801,70 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     },
                     None => None,
                 };
+                let wake_contract = match build_cli_wake_contract(
+                    watch_cmd,
+                    &every,
+                    &timeout,
+                    &trigger,
+                    cwd,
+                    next_check,
+                    max_checks,
+                    wait_for,
+                    clear_wake,
+                ) {
+                    Ok(wc) => wc,
+                    Err(err) => {
+                        eprintln!("anix-agent bot goal update: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let ipc_body = serde_json::json!({
+                    "title": title,
+                    "desired_state": desired,
+                    "status": parsed_status.map(|s| s.as_str()),
+                    "note": note,
+                    "wake_contract": wake_contract,
+                    "clear_wake": clear_wake,
+                });
+                if let Some(resp) = try_local_ipc_request(
+                    "PUT",
+                    &format!("/api/bots/{clean_id}/goals/{goal_id}"),
+                    Some(&ipc_body),
+                ) {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Updated goal `{}` [{}]",
+                            resp["goal"]["id"].as_str().unwrap_or(&goal_id),
+                            resp["goal"]["status"].as_str().unwrap_or("")
+                        );
+                    }
+                    return ExitCode::SUCCESS;
+                }
                 let patch = BotGoalPatch {
                     title,
                     desired_state: desired,
                     status: parsed_status,
                     note,
-                    linked_timer_id: timer.map(Some),
+                    wake_contract,
+                    ..Default::default()
                 };
-                match store.update_goal(&id, &goal_id, patch) {
-                    Ok((updated, cancelled_timer)) => {
+                match store.update_goal(&clean_id, &goal_id, patch) {
+                    Ok(updated) => {
                         if json {
                             println!(
                                 "{}",
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "goal": updated,
-                                    "cancelled_timer_id": cancelled_timer,
                                 }))
                                 .unwrap_or_default()
                             );
                         } else {
                             println!(
-                                "Updated goal `{}` [{}]{}",
+                                "Updated goal `{}` [{}]",
                                 updated.id,
-                                updated.status.as_str(),
-                                cancelled_timer
-                                    .as_deref()
-                                    .map(|t| format!(" (auto-cancelled timer {t})"))
-                                    .unwrap_or_default()
+                                updated.status.as_str()
                             );
                         }
                         ExitCode::SUCCESS
@@ -1617,29 +1884,21 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 let patch = BotGoalPatch {
                     status: Some(BotGoalStatus::Done),
                     note,
+                    closed_by: Some(Some("bot".to_owned())),
                     ..Default::default()
                 };
                 match store.update_goal(&id, &goal_id, patch) {
-                    Ok((updated, cancelled_timer)) => {
+                    Ok(updated) => {
                         if json {
                             println!(
                                 "{}",
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "goal": updated,
-                                    "cancelled_timer_id": cancelled_timer,
                                 }))
                                 .unwrap_or_default()
                             );
                         } else {
-                            println!(
-                                "Completed goal `{}` ({}){}",
-                                updated.id,
-                                updated.title,
-                                cancelled_timer
-                                    .as_deref()
-                                    .map(|t| format!(" · cancelled timer {t}"))
-                                    .unwrap_or_default()
-                            );
+                            println!("Completed goal `{}` ({})", updated.id, updated.title);
                         }
                         ExitCode::SUCCESS
                     }
@@ -1650,7 +1909,7 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 }
             }
             BotGoalAction::Rm { id, goal_id, json } => match store.delete_goal(&id, &goal_id) {
-                Ok((true, cancelled_timer)) => {
+                Ok(true) => {
                     if json {
                         println!(
                             "{}",
@@ -1658,7 +1917,6 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                                 "ok": true,
                                 "goal_id": goal_id,
                                 "deleted": true,
-                                "cancelled_timer_id": cancelled_timer,
                             })
                         );
                     } else {
@@ -1666,7 +1924,7 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Ok((false, _)) => {
+                Ok(false) => {
                     eprintln!("anix-agent bot goal rm: goal `{goal_id}` not found");
                     ExitCode::FAILURE
                 }
@@ -3120,5 +3378,111 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn bot_v2_goal_say_and_recall_cli_flags_parse_cleanly() {
+        use clap::Parser;
+        #[derive(Debug, Parser)]
+        struct TestBotCli {
+            #[command(flatten)]
+            bot: BotCliArgs,
+        }
+
+        let say_done = TestBotCli::try_parse_from([
+            "bot",
+            "say",
+            "chief",
+            "--done-goal",
+            "g_abc123",
+            "Shipped v2!",
+        ])
+        .expect("say --done-goal");
+        assert!(matches!(
+            say_done.bot.action,
+            BotAction::Say {
+                ref done_goal,
+                ref message,
+                ..
+            } if done_goal.as_deref() == Some("g_abc123") && message.as_deref() == Some("Shipped v2!")
+        ));
+
+        let g_watch = TestBotCli::try_parse_from([
+            "bot",
+            "goal",
+            "add",
+            "chief",
+            "Watch CI",
+            "--watch-cmd",
+            "gh run view 1",
+            "--every",
+            "30s",
+            "--timeout",
+            "2h",
+            "--trigger",
+            "match:PASS",
+        ])
+        .expect("goal add --watch-cmd");
+        match g_watch.bot.action {
+            BotAction::Goal {
+                action:
+                    BotGoalAction::Add {
+                        watch_cmd,
+                        every,
+                        timeout,
+                        trigger,
+                        ..
+                    },
+            } => {
+                assert_eq!(watch_cmd.as_deref(), Some("gh run view 1"));
+                assert_eq!(every, "30s");
+                assert_eq!(timeout, "2h");
+                assert_eq!(trigger, "match:PASS");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let g_upd = TestBotCli::try_parse_from([
+            "bot",
+            "goal",
+            "update",
+            "chief",
+            "g_abc123",
+            "--clear-wake",
+            "--status",
+            "parked",
+        ])
+        .expect("goal update --clear-wake --status parked");
+        assert!(matches!(
+            g_upd.bot.action,
+            BotAction::Goal {
+                action: BotGoalAction::Update {
+                    clear_wake: true,
+                    ref status,
+                    ..
+                }
+            } if status.as_deref() == Some("parked")
+        ));
+
+        let recall = TestBotCli::try_parse_from([
+            "bot",
+            "recall",
+            "chief",
+            "feishu key",
+            "--scope",
+            "timeline",
+            "--days",
+            "7",
+        ])
+        .expect("bot recall");
+        assert!(matches!(
+            recall.bot.action,
+            BotAction::Recall {
+                ref query,
+                ref scope,
+                days: Some(7),
+                ..
+            } if query.as_deref() == Some("feishu key") && scope.as_deref() == Some("timeline")
+        ));
     }
 }

@@ -573,9 +573,14 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
                         session_id: meta.run_id.clone(),
                         event: ev,
                     };
-                    let _ =
-                        deliver_local_parent_wakeup(state.clone(), parent_sid.clone(), origin, msg)
-                            .await;
+                    let _ = deliver_local_parent_wakeup(
+                        state.clone(),
+                        parent_sid.clone(),
+                        None,
+                        origin,
+                        msg,
+                    )
+                    .await;
                 }
             }
         }

@@ -16981,12 +16981,26 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
   line-height: 1.35;
 }
 
-.anix-bot-goal-timer {
+.anix-bot-goal-wake {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
   font-family: var(--anix-font-family-code);
   font-size: 10.5px;
+  color: var(--anix-alias-label-secondary);
+  background: color-mix(in srgb, var(--anix-alias-label-secondary) 10%, transparent);
+}
+
+.anix-bot-goal-wake.is-watch {
+  color: var(--anix-alias-state-business-primary);
+  background: color-mix(in srgb, var(--anix-alias-state-business-primary) 11%, transparent);
+}
+
+.anix-bot-goal-wake.is-check {
+  color: var(--anix-alias-state-warn-primary);
+  background: color-mix(in srgb, var(--anix-alias-state-warn-primary) 11%, transparent);
 }
 
 .anix-bot-goal-status {
@@ -17017,6 +17031,12 @@ body[data-anix-dark] .anix-lark-overflow-active .anix-lark-btn.active {
 .anix-bot-goal-status.is-blocked {
   color: var(--anix-alias-state-error-primary);
   background: color-mix(in srgb, var(--anix-alias-state-error-primary) 13%, transparent);
+}
+
+.anix-bot-goal-status.is-parked,
+.anix-bot-goal-status.is-abandoned {
+  color: var(--anix-alias-label-tertiary);
+  background: color-mix(in srgb, var(--anix-alias-label-tertiary) 13%, transparent);
 }
 
 .anix-bot-goal-del {

@@ -633,9 +633,11 @@ mod light_node_tests {
             std::path::Path::new("/tmp/vms"),
             Some("s-parent"),
             Some("luthicszhao-mb3"),
+            Some("g_vm1"),
             &[],
         );
         assert!(prompt.contains("parent_session: luthicszhao-mb3:s-parent"));
+        assert!(prompt.contains("goal_id: g_vm1"));
         assert!(prompt.contains("workspace_mode: direct"));
         assert!(prompt.contains("permission_policy: auto"));
         assert!(prompt.contains("Running directly in target directory"));
@@ -651,7 +653,9 @@ mod light_node_tests {
             editable: true,
             remote: false,
         };
-        let apr_msg = format_parent_approval_wakeup("luthics-yii:s-child", "Phase 1", &apr);
+        let apr_msg =
+            format_parent_approval_wakeup("luthics-yii:s-child", "Phase 1", Some("g_vm1"), &apr);
+        assert!(apr_msg.contains("goal_id: g_vm1"));
         assert!(apr_msg.contains("approval_id: apr-42"));
         assert!(apr_msg.contains("approve(id=\"luthics-yii:s-child\", approval_id=\"apr-42\""));
 
@@ -3464,6 +3468,205 @@ mod light_node_tests {
             match prev_trig_env {
                 Some(v) => std::env::set_var("ANIX_TRIGGERS_CONFIG", v),
                 None => std::env::remove_var("ANIX_TRIGGERS_CONFIG"),
+            }
+        }
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn watch_cmd_shell_probe_and_cross_rollover_delegate_wakeup_routing_work_end_to_end() {
+        use workbench_core::bots::{
+            BotGoal, BotSpec, BotStore, GoalWakeContract, WatchCmdOutcome, WatchTrigger,
+        };
+        use workbench_host::EngineConfig;
+        use workbench_proto::{ApprovalPolicy, SnapshotOptions, TimelineItemKind};
+
+        static V2_BOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _env_guard = V2_BOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-v2-watch-delegate-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bots_dir = tmp.join("bots");
+        let work_dir = tmp.join("work");
+        std::fs::create_dir_all(&bots_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let dummy_anix = tmp.join("dummy-anix.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &dummy_anix,
+                "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 2\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&dummy_anix).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&dummy_anix, perms).unwrap();
+        }
+
+        let prev_bots_env = std::env::var_os("ANIX_BOTS_DIR");
+        unsafe { std::env::set_var("ANIX_BOTS_DIR", &bots_dir) };
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: work_dir.clone(),
+            anix_bin: Some(dummy_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
+        };
+        let store = BotStore::open(bots_dir.clone());
+
+        let mut bot = BotSpec::new("devbot", "Dev Bot").unwrap();
+        bot.binding.cwd = Some(work_dir.clone());
+        store.save(&bot).unwrap();
+
+        // 1. Real shell WatchCmd probe: fails first -> 0-LLM SilentPoll, then sentinel file appears -> Triggered!
+        let sentinel = work_dir.join("build.ready");
+        let now = workbench_proto::now_unix_secs();
+        let mut goal = BotGoal::new("Wait for build sentinel").unwrap();
+        goal.wake_contract = GoalWakeContract::WatchCmd {
+            cmd: format!("test -f '{}'", sentinel.display()),
+            cwd: Some(work_dir.display().to_string()),
+            interval_secs: 30,
+            timeout_at_unix: now + 3600,
+            last_checked_unix: 0,
+            last_exit_code: None,
+            last_output_hash: None,
+            trigger: WatchTrigger::ExitZero,
+        };
+        let saved_goal = store.create_goal("devbot", goal).unwrap();
+
+        let (code1, tail1, to1) =
+            super::bots::execute_watch_cmd_probe(&format!("test -f '{}'", sentinel.display()), None)
+                .await;
+        assert_ne!(code1, Some(0));
+        assert!(!to1);
+        let out1 = store
+            .record_watch_cmd_outcome("devbot", &saved_goal.id, now, code1, &tail1, to1)
+            .unwrap();
+        assert_eq!(out1, WatchCmdOutcome::SilentPoll);
+        assert_eq!(store.pending_inbox_count("devbot"), 0);
+
+        std::fs::write(&sentinel, "ok").unwrap();
+        let (code2, tail2, to2) =
+            super::bots::execute_watch_cmd_probe(&format!("test -f '{}'", sentinel.display()), None)
+                .await;
+        assert_eq!(code2, Some(0));
+        let out2 = store
+            .record_watch_cmd_outcome("devbot", &saved_goal.id, now + 30, code2, &tail2, to2)
+            .unwrap();
+        assert!(matches!(out2, WatchCmdOutcome::Triggered { .. }));
+        assert_eq!(store.pending_inbox_count("devbot"), 1);
+        let _ = store.claim_next_event("devbot");
+
+        // 2. Cross-rollover `delegate` routing:
+        //    Create Bot session `s1`, roll over to `s2`, and deliver a subagent completion wakeup
+        //    whose `parent_session_id` was the RETIRED `s1` (with `goal_id = saved_goal.id`).
+        let s1 = engine
+            .create_session(workbench_proto::CreateSessionRequest {
+                cwd: Some(work_dir.display().to_string()),
+                source: Some("bot:devbot".to_owned()),
+                title: Some("Dev Bot s1".to_owned()),
+                background: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let s2 = engine
+            .create_session(workbench_proto::CreateSessionRequest {
+                cwd: Some(work_dir.display().to_string()),
+                source: Some("bot:devbot".to_owned()),
+                title: Some("Dev Bot s2".to_owned()),
+                background: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut updated_bot = store.load("devbot").unwrap();
+        updated_bot.previous_session_ids.push(s1.session_id.clone());
+        updated_bot.session_id = Some(s2.session_id.clone());
+        store.save(&updated_bot).unwrap();
+
+        let child_snap = serde_json::json!({
+            "id": "s-child99",
+            "title": "Build worker",
+            "status": "done",
+            "turns": 2,
+            "goal_id": saved_goal.id,
+            "parent_bot_id": "devbot",
+            "summary": "All crates compiled cleanly."
+        });
+        let wakeup_msg =
+            super::wakeup::format_parent_completion_wakeup("s-child99", &child_snap);
+        assert!(wakeup_msg.contains(&format!("- goal_id: {}", saved_goal.id)));
+
+        // Deliver wakeup referencing the RETIRED `s1.session_id` — must auto-route to `s2` via `bot:devbot`!
+        let _ = super::wakeup::deliver_local_parent_wakeup(
+            state.clone(),
+            s1.session_id.clone(),
+            Some("devbot".to_owned()),
+            workbench_proto::PromptOrigin::Subagent {
+                node_id: None,
+                session_id: "s-child99".to_owned(),
+                event: workbench_proto::SubagentEvent::Completed,
+            },
+            wakeup_msg,
+        )
+        .await;
+
+        let s1_snap = engine
+            .get_session_snapshot_no_focus(&s1.session_id, SnapshotOptions::default())
+            .unwrap();
+        let s2_snap = engine
+            .get_session_snapshot_no_focus(&s2.session_id, SnapshotOptions::default())
+            .unwrap();
+        assert!(
+            s1_snap.timeline.items.is_empty(),
+            "retired Bot session s1 must NOT receive post-rollover delegate wakeup"
+        );
+        assert!(
+            s2_snap.timeline.items.iter().any(|it| match &it.kind {
+                TimelineItemKind::UserMessage { text, .. } => {
+                    text.contains("All crates compiled cleanly.")
+                        && text.contains(&saved_goal.id)
+                }
+                _ => false,
+            }),
+            "active post-rollover Bot session s2 must receive delegate wakeup with goal_id"
+        );
+
+        unsafe {
+            match prev_bots_env {
+                Some(v) => std::env::set_var("ANIX_BOTS_DIR", v),
+                None => std::env::remove_var("ANIX_BOTS_DIR"),
             }
         }
         engine.shutdown();

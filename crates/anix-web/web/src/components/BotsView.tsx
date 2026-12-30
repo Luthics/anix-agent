@@ -110,6 +110,7 @@ import type {
   BotDetailDto,
   BotGoalDto,
   BotGoalStatus,
+  GoalWakeContractDto,
   BotRequestDto,
   BotRuntimeState,
   GlobalMeshNode,
@@ -616,7 +617,10 @@ export function BotsView({
     [botGoals],
   );
   const closedGoals = useMemo(
-    () => botGoals.filter((g) => g.status === 'done' || g.status === 'abandoned'),
+    () =>
+      botGoals.filter(
+        (g) => g.status === 'done' || g.status === 'parked' || g.status === 'abandoned',
+      ),
     [botGoals],
   );
   const latestProactiveMessageId = useMemo(() => {
@@ -693,25 +697,43 @@ export function BotsView({
     latestProactiveMessageId,
     onMarkBotRead,
   ]);
-  const timerById = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const tm of detail?.timers ?? []) {
-      if (tm.fire_at_unix) map.set(tm.id, tm.fire_at_unix);
-    }
-    return map;
-  }, [detail?.timers]);
+  const fmtCompactDuration = (secs: number): string => {
+    const s = Math.max(1, Math.round(secs));
+    if (s >= 86400 && s % 86400 === 0) return `${s / 86400}d`;
+    if (s >= 3600 && s % 3600 === 0) return `${s / 3600}h`;
+    if (s >= 60 && s % 60 === 0) return `${s / 60}m`;
+    return `${s}s`;
+  };
 
-  const fmtTimerChip = (timerId: string): string => {
-    const fireAt = timerById.get(timerId);
-    if (!fireAt) return timerId;
-    try {
-      return new Date(fireAt * 1000).toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-    } catch {
-      return timerId;
+  const fmtWakeContractChip = (
+    wc: GoalWakeContractDto | null | undefined,
+  ): { label: string; title: string; kind: 'watch' | 'check' | 'wait' } | null => {
+    if (!wc || wc.kind === 'none') return null;
+    if (wc.kind === 'watch_cmd') {
+      const dur = fmtCompactDuration(wc.interval_secs);
+      return {
+        kind: 'watch',
+        label: t('bots.goal_wake_watch', { interval: dur }),
+        title: wc.cmd,
+      };
     }
+    if (wc.kind === 'next_check_at') {
+      const dur = fmtCompactDuration(wc.backoff_secs);
+      return {
+        kind: 'check',
+        label: t('bots.goal_wake_check', { interval: dur }),
+        title: fmtUnix(wc.fire_at_unix) || dur,
+      };
+    }
+    if (wc.kind === 'wait_for') {
+      const detailText = wc.summary?.trim() || (wc.ref_id ? `${wc.wait_kind}:${wc.ref_id}` : wc.wait_kind);
+      return {
+        kind: 'wait',
+        label: t('bots.goal_wake_wait'),
+        title: detailText,
+      };
+    }
+    return null;
   };
 
   const activeBotNodeDisplayId =
@@ -845,6 +867,8 @@ export function BotsView({
         return t('bots.goal_status_blocked');
       case 'done':
         return t('bots.goal_status_done');
+      case 'parked':
+        return t('bots.goal_status_parked');
       case 'abandoned':
         return t('bots.goal_status_abandoned');
     }
@@ -877,14 +901,14 @@ export function BotsView({
 
   const handleToggleGoalDone = async (goal: BotGoalDto) => {
     if (!detail) return;
-    const nextStatus: BotGoalStatus = goal.status === 'done' ? 'active' : 'done';
+    const nextStatus: BotGoalStatus =
+      goal.status === 'done' || goal.status === 'parked' || goal.status === 'abandoned'
+        ? 'active'
+        : 'done';
     try {
-      const res = await updateBotGoal(detail.bot.id, goal.id, { status: nextStatus }, effectiveNodeId);
+      await updateBotGoal(detail.bot.id, goal.id, { status: nextStatus }, effectiveNodeId);
       if (nextStatus === 'done') {
-        onToast(
-          res.cancelled_timer_id ? t('bots.goal_done_timer_toast') : t('bots.goal_done_toast'),
-          'success',
-        );
+        onToast(t('bots.goal_done_toast'), 'success');
       }
       await Promise.all([refreshList(), refreshDetail(detail.bot.id)]);
     } catch (err) {
@@ -2212,51 +2236,54 @@ export function BotsView({
                     <div className="anix-bot-goals-empty">{t('bots.goals_empty')}</div>
                   ) : (
                     <div className="anix-bot-goals-list">
-                      {openGoals.map((g) => (
-                        <div key={g.id} className="anix-bot-goal-row">
-                          <button
-                            type="button"
-                            className="anix-bot-goal-check"
-                            title={t('bots.goal_status_done')}
-                            onClick={() => void handleToggleGoalDone(g)}
-                          >
-                            <Circle size={15} strokeWidth={1.7} />
-                          </button>
-                          <div className="anix-bot-goal-copy">
-                            <div className="anix-bot-goal-title">{g.title}</div>
-                            {(g.desired_state || g.note || g.linked_timer_id) && (
-                              <div className="anix-bot-goal-sub">
-                                {g.desired_state && <span>{g.desired_state}</span>}
-                                {g.note && <span>{g.note}</span>}
-                                {g.linked_timer_id && (
-                                  <span
-                                    className="anix-bot-goal-timer"
-                                    title={fmtUnix(timerById.get(g.linked_timer_id)) || g.linked_timer_id}
-                                  >
-                                    <Clock size={10.5} />
-                                    <span>{fmtTimerChip(g.linked_timer_id)}</span>
-                                  </span>
-                                )}
-                              </div>
-                            )}
+                      {openGoals.map((g) => {
+                        const wakeChip = fmtWakeContractChip(g.wake_contract);
+                        return (
+                          <div key={g.id} className="anix-bot-goal-row">
+                            <button
+                              type="button"
+                              className="anix-bot-goal-check"
+                              title={t('bots.goal_status_done')}
+                              onClick={() => void handleToggleGoalDone(g)}
+                            >
+                              <Circle size={15} strokeWidth={1.7} />
+                            </button>
+                            <div className="anix-bot-goal-copy">
+                              <div className="anix-bot-goal-title">{g.title}</div>
+                              {(g.desired_state || g.note || wakeChip) && (
+                                <div className="anix-bot-goal-sub">
+                                  {g.desired_state && <span>{g.desired_state}</span>}
+                                  {g.note && <span>{g.note}</span>}
+                                  {wakeChip && (
+                                    <span
+                                      className={`anix-bot-goal-wake is-${wakeChip.kind}`}
+                                      title={wakeChip.title}
+                                    >
+                                      <Clock size={10.5} />
+                                      <span>{wakeChip.label}</span>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              className={`anix-bot-goal-status is-${g.status}`}
+                              onClick={() => void handleCycleGoalStatus(g)}
+                            >
+                              {goalStatusLabel(g.status)}
+                            </button>
+                            <button
+                              type="button"
+                              className="anix-bot-goal-del"
+                              onClick={() => void handleDeleteGoal(g.id)}
+                              aria-label={t('common.delete')}
+                            >
+                              <Trash2 size={12.5} />
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            className={`anix-bot-goal-status is-${g.status}`}
-                            onClick={() => void handleCycleGoalStatus(g)}
-                          >
-                            {goalStatusLabel(g.status)}
-                          </button>
-                          <button
-                            type="button"
-                            className="anix-bot-goal-del"
-                            onClick={() => void handleDeleteGoal(g.id)}
-                            aria-label={t('common.delete')}
-                          >
-                            <Trash2 size={12.5} />
-                          </button>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -2274,7 +2301,7 @@ export function BotsView({
                       {showClosedGoals && (
                         <div className="anix-bot-goals-list is-closed">
                           {closedGoals.slice(0, 12).map((g) => (
-                            <div key={g.id} className="anix-bot-goal-row is-done">
+                            <div key={g.id} className={`anix-bot-goal-row is-${g.status}`}>
                               <button
                                 type="button"
                                 className="anix-bot-goal-check is-done"
@@ -2285,6 +2312,11 @@ export function BotsView({
                               <div className="anix-bot-goal-copy">
                                 <div className="anix-bot-goal-title">{g.title}</div>
                               </div>
+                              {g.status !== 'done' && (
+                                <span className={`anix-bot-goal-status is-${g.status}`}>
+                                  {goalStatusLabel(g.status)}
+                                </span>
+                              )}
                               <button
                                 type="button"
                                 className="anix-bot-goal-del"
@@ -2820,40 +2852,52 @@ export function BotsView({
                   </div>
                 ) : (
                   <div className="anix-bot-goals-list">
-                    {openGoals.map((g) => (
-                      <div key={g.id} className="anix-bot-goal-row">
-                        <button
-                          type="button"
-                          className="anix-bot-goal-check"
-                          onClick={() => void handleToggleGoalDone(g)}
-                        >
-                          <Circle size={15} strokeWidth={1.7} />
-                        </button>
-                        <div className="anix-bot-goal-copy">
-                          <div className="anix-bot-goal-title">{g.title}</div>
-                          {(g.desired_state || g.note) && (
-                            <div className="anix-bot-goal-sub">
-                              {g.desired_state && <span>{g.desired_state}</span>}
-                              {g.note && <span>{g.note}</span>}
-                            </div>
-                          )}
+                    {openGoals.map((g) => {
+                      const wakeChip = fmtWakeContractChip(g.wake_contract);
+                      return (
+                        <div key={g.id} className="anix-bot-goal-row">
+                          <button
+                            type="button"
+                            className="anix-bot-goal-check"
+                            onClick={() => void handleToggleGoalDone(g)}
+                          >
+                            <Circle size={15} strokeWidth={1.7} />
+                          </button>
+                          <div className="anix-bot-goal-copy">
+                            <div className="anix-bot-goal-title">{g.title}</div>
+                            {(g.desired_state || g.note || wakeChip) && (
+                              <div className="anix-bot-goal-sub">
+                                {g.desired_state && <span>{g.desired_state}</span>}
+                                {g.note && <span>{g.note}</span>}
+                                {wakeChip && (
+                                  <span
+                                    className={`anix-bot-goal-wake is-${wakeChip.kind}`}
+                                    title={wakeChip.title}
+                                  >
+                                    <Clock size={10.5} />
+                                    <span>{wakeChip.label}</span>
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className={`anix-bot-goal-status is-${g.status}`}
+                            onClick={() => void handleCycleGoalStatus(g)}
+                          >
+                            {goalStatusLabel(g.status)}
+                          </button>
+                          <button
+                            type="button"
+                            className="anix-bot-goal-del"
+                            onClick={() => void handleDeleteGoal(g.id)}
+                          >
+                            <Trash2 size={12.5} />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          className={`anix-bot-goal-status is-${g.status}`}
-                          onClick={() => void handleCycleGoalStatus(g)}
-                        >
-                          {goalStatusLabel(g.status)}
-                        </button>
-                        <button
-                          type="button"
-                          className="anix-bot-goal-del"
-                          onClick={() => void handleDeleteGoal(g.id)}
-                        >
-                          <Trash2 size={12.5} />
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -2864,7 +2908,7 @@ export function BotsView({
                     </span>
                     <div className="anix-bot-goals-list is-closed">
                       {closedGoals.slice(0, 12).map((g) => (
-                        <div key={g.id} className="anix-bot-goal-row is-done">
+                        <div key={g.id} className={`anix-bot-goal-row is-${g.status}`}>
                           <button
                             type="button"
                             className="anix-bot-goal-check is-done"
@@ -2875,6 +2919,11 @@ export function BotsView({
                           <div className="anix-bot-goal-copy">
                             <div className="anix-bot-goal-title">{g.title}</div>
                           </div>
+                          {g.status !== 'done' && (
+                            <span className={`anix-bot-goal-status is-${g.status}`}>
+                              {goalStatusLabel(g.status)}
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="anix-bot-goal-del"

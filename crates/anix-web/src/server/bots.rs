@@ -22,7 +22,8 @@ use workbench_core::bots::{
     BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotGoal,
     BotGoalPatch, BotGoalStatus, BotMessage, BotMessageKind, BotRequest, BotRequestAction,
     BotRequestKind, BotRequestResolution, BotRequestStatus, BotSessionMode, BotSkillSpec, BotSpec,
-    BotStore, BotTimerAction, format_bot_event_prompt, normalize_principal_rules, validate_bot_id,
+    BotStore, BotTimerAction, GoalWakeContract, WatchCmdOutcome, format_bot_event_prompt,
+    normalize_principal_rules, validate_bot_id,
 };
 use workbench_host::engine::PromptSubmission;
 use workbench_proto::{
@@ -176,6 +177,11 @@ pub(super) fn deliver_bot_say_internal(
     msg.session_id = bot.session_id.clone();
 
     let saved = store.append_message(&msg)?;
+
+    // Refresh goal activity & reset exponential stale_checks whenever a Bot speaks on a goal.
+    if let Some(ref gid) = saved.goal_id {
+        let _ = store.touch_goal_progress(&bot.id, gid, now_unix_secs());
+    }
 
     if let Some(sid) = bot
         .session_id
@@ -608,6 +614,8 @@ fn ensure_or_create_bot_session(
         title: Some(format!("[bot] {}", bot.name)),
         parent_session_id: None,
         parent_node: None,
+        parent_bot_id: None,
+        goal_id: None,
         delegated_by: None,
         workspace_mode: None,
         worktree_branch: None,
@@ -627,11 +635,159 @@ fn ensure_or_create_bot_session(
 }
 
 /// Daemon background supervisor for Always-On `Bot`s:
+const WATCH_CMD_TIMEOUT_SECS: u64 = 10;
+const WATCH_CMD_MAX_OUTPUT_BYTES: usize = 4096;
+
+struct InFlightWatchGuard {
+    set: Arc<StdMutex<std::collections::HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for InFlightWatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.key);
+        }
+    }
+}
+
+/// Execute a single zero-LLM `GoalWakeContract::WatchCmd` shell probe asynchronously with a strict
+/// 10s wall-clock timeout and 4 KiB output cap, never blocking the supervisor loop.
+pub(super) async fn execute_watch_cmd_probe(
+    cmd_str: &str,
+    cwd: Option<&str>,
+) -> (Option<i32>, String, bool) {
+    let cmd_owned = cmd_str.to_owned();
+    let cwd_owned = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-lc", &cmd_owned]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &cmd_owned]);
+            c
+        };
+        if let Some(ref dir) = cwd_owned {
+            let p = StdPath::new(dir);
+            if p.is_dir() {
+                cmd.current_dir(p);
+            }
+        }
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => return (Some(-1), format!("watch_cmd spawn error: {err}"), false),
+        };
+
+        let read_bounded = |mut r: Box<dyn std::io::Read + Send>| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let cap = WATCH_CMD_MAX_OUTPUT_BYTES * 2;
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > cap {
+                    let drop_n = buf.len() - WATCH_CMD_MAX_OUTPUT_BYTES;
+                    buf.drain(..drop_n);
+                }
+            }
+            buf
+        };
+
+        let out_handle = child
+            .stdout
+            .take()
+            .map(|s| std::thread::spawn(move || read_bounded(Box::new(s))));
+        let err_handle = child
+            .stderr
+            .take()
+            .map(|s| std::thread::spawn(move || read_bounded(Box::new(s))));
+
+        let deadline = Instant::now() + Duration::from_secs(WATCH_CMD_TIMEOUT_SECS);
+        let mut exit_code: Option<i32> = None;
+        let mut timed_out = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+
+        let out_bytes = out_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let err_bytes = err_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if timed_out {
+            return (
+                None,
+                format!("watch_cmd probe timed out after {WATCH_CMD_TIMEOUT_SECS}s"),
+                true,
+            );
+        }
+
+        let mut combined = String::new();
+        let stdout = String::from_utf8_lossy(&out_bytes);
+        let stderr = String::from_utf8_lossy(&err_bytes);
+        if !stdout.is_empty() {
+            combined.push_str(&stdout);
+        }
+        if !stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&stderr);
+        }
+        let capped = if combined.len() > WATCH_CMD_MAX_OUTPUT_BYTES {
+            let mut start = combined.len() - WATCH_CMD_MAX_OUTPUT_BYTES;
+            while start < combined.len() && !combined.is_char_boundary(start) {
+                start += 1;
+            }
+            combined[start..].to_owned()
+        } else {
+            combined
+        };
+        (exit_code, capped, false)
+    })
+    .await
+    .unwrap_or_else(|e| (Some(-1), format!("watch_cmd join error: {e}"), false))
+}
+
 /// - Crash-recovers any `inbox/cur/` items back to `inbox/new/` on startup.
 /// - Promotes due `inbox/scheduled/` self-timers to `inbox/new/`.
+/// - Drives the Goal Control Engine v2 (`WatchCmd` 0-LLM shell polling, `NextCheckAt` exponential
+///   backoff, and 48h headless auto-`Parked` cleanup).
 /// - Cold-wakes dormant bots lazily on inbound events (reusing regular `Session` runtime).
 /// - Hibernates idle bot workers once inactive `>= idle_sleep_secs` (0 processes when idle).
 pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>) {
+    let in_flight_watches: Arc<StdMutex<std::collections::HashSet<(String, String)>>> =
+        Arc::new(StdMutex::new(std::collections::HashSet::new()));
     let store = BotStore::open_default();
     let startup_now = now_unix_secs();
     for bot in store.list() {
@@ -798,6 +954,76 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                 let _ = store.enqueue_event(&env);
             }
 
+            // Prospective Goal Control Engine v2 (0-LLM stale auto-park, NextCheckAt backoff,
+            // and async non-blocking WatchCmd shell probes).
+            if bot.enabled {
+                let goal_tick = store.sweep_goal_control_tick(&bot.id, now);
+                if !goal_tick.parked_stale_48h.is_empty()
+                    || !goal_tick.parked_max_checks.is_empty()
+                    || !goal_tick.timed_out_watches.is_empty()
+                    || !goal_tick.fired_checks.is_empty()
+                {
+                    broadcast_bot_sse(
+                        &state,
+                        "bot_goals_changed",
+                        serde_json::json!({ "bot_id": bot.id }),
+                    );
+                }
+                for watch_goal in goal_tick.due_watch_cmds {
+                    let (cmd_str, cwd_opt) = match &watch_goal.wake_contract {
+                        GoalWakeContract::WatchCmd { cmd, cwd, .. } => (cmd.clone(), cwd.clone()),
+                        _ => continue,
+                    };
+                    let key = (bot.id.clone(), watch_goal.id.clone());
+                    let acquired = in_flight_watches
+                        .lock()
+                        .map(|mut g| g.insert(key.clone()))
+                        .unwrap_or(false);
+                    if !acquired {
+                        continue;
+                    }
+                    let guard = InFlightWatchGuard {
+                        set: Arc::clone(&in_flight_watches),
+                        key,
+                    };
+                    let st_w = state.clone();
+                    let store_w = store.clone();
+                    let bot_id_w = bot.id.clone();
+                    let goal_id_w = watch_goal.id.clone();
+                    let fallback_cwd = bot
+                        .binding
+                        .cwd
+                        .as_ref()
+                        .map(|p| p.display().to_string());
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let effective_cwd = cwd_opt.as_deref().or(fallback_cwd.as_deref());
+                        let (exit_code, tail, probe_timed_out) =
+                            execute_watch_cmd_probe(&cmd_str, effective_cwd).await;
+                        let finish_now = now_unix_secs();
+                        let res = tokio::task::spawn_blocking(move || {
+                            store_w.record_watch_cmd_outcome(
+                                &bot_id_w,
+                                &goal_id_w,
+                                finish_now,
+                                exit_code,
+                                &tail,
+                                probe_timed_out,
+                            )
+                        })
+                        .await;
+                        if let Ok(Ok(WatchCmdOutcome::Triggered { .. })) = res {
+                            broadcast_bot_sse(
+                                &st_w,
+                                "bot_goals_changed",
+                                serde_json::json!({ "bot_id": _guard.key.0, "goal_id": _guard.key.1 }),
+                            );
+                            bot_supervisor_notify().notify_one();
+                        }
+                    });
+                }
+            }
+
             // While draining (`daemon restart --drain`), pause claiming new wakeups from
             // `inbox/new/` so currently busy sessions can finish cleanly and queued events stay
             // safely persisted on disk until the new daemon starts.
@@ -917,6 +1143,14 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
             }
 
             if let Some(ts) = store.earliest_scheduled_fire_at(&bot.id) {
+                earliest_fire_at = Some(match earliest_fire_at {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+            if bot.enabled
+                && let Some(ts) = store.earliest_goal_fire_at(&bot.id)
+            {
                 earliest_fire_at = Some(match earliest_fire_at {
                     Some(prev) => prev.min(ts),
                     None => ts,
@@ -2832,6 +3066,8 @@ pub(super) struct CreateBotTimerRequest {
     source: Option<String>,
     #[serde(default)]
     action: Option<BotTimerAction>,
+    #[serde(default)]
+    goal_id: Option<String>,
 }
 
 /// Schedule a one-shot timer (`Wake`, `Say`, or `SayFile`) for a bot (`POST /api/bots/{id}/timers`)
@@ -2913,7 +3149,14 @@ pub(super) async fn api_create_bot_timer(
         .unwrap_or("api:timer")
         .to_owned();
 
-    match store.schedule_timer_with_action(&bot.id, fire_at_unix, prompt, source, action) {
+    match store.schedule_timer_with_action_and_goal(
+        &bot.id,
+        fire_at_unix,
+        prompt,
+        source,
+        action,
+        req.goal_id,
+    ) {
         Ok(env) => {
             bot_supervisor_notify().notify_one();
             notify_bots_activity(&state);
@@ -3567,7 +3810,11 @@ pub(super) struct CreateBotGoalRequest {
     #[serde(default)]
     note: String,
     #[serde(default)]
-    linked_timer_id: Option<String>,
+    wake_contract: GoalWakeContract,
+    #[serde(default)]
+    closed_by: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
 }
 
 /// Create a lightweight persistent goal on a bot (`POST /api/bots/{id}/goals`).
@@ -3582,6 +3829,11 @@ pub(super) async fn api_create_bot_goal(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    if req.wake_contract.is_watch_cmd()
+        && let Err(resp) = require_admin(&principal, "configure goal watch_cmd")
+    {
+        return resp;
+    }
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
         Ok(b) if can_access_bot_session(&principal, &b) => b,
@@ -3601,13 +3853,21 @@ pub(super) async fn api_create_bot_goal(
             Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
         }
     }
-    goal.linked_timer_id = req
-        .linked_timer_id
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
+    goal.wake_contract = req.wake_contract;
+    goal.closed_by = req
+        .closed_by
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    goal.evidence = req
+        .evidence
+        .map(|s| s.trim().chars().take(500).collect::<String>())
+        .filter(|s| !s.is_empty());
 
     match store.create_goal(&bot.id, goal) {
         Ok(saved) => {
+            if !saved.wake_contract.is_none() {
+                bot_supervisor_notify().notify_one();
+            }
             broadcast_bot_sse(
                 &state,
                 "bot_goals_changed",
@@ -3638,12 +3898,16 @@ pub(super) struct UpdateBotGoalRequest {
     #[serde(default)]
     note: Option<String>,
     #[serde(default)]
-    linked_timer_id: Option<String>,
+    wake_contract: Option<GoalWakeContract>,
     #[serde(default)]
-    clear_timer: bool,
+    clear_wake: bool,
+    #[serde(default)]
+    closed_by: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
 }
 
-/// Update a bot goal (`PUT /api/bots/{id}/goals/{goal_id}`); closing auto-cancels linked timers.
+/// Update a bot goal (`PUT /api/bots/{id}/goals/{goal_id}`); closing auto-clears `wake_contract`.
 pub(super) async fn api_update_bot_goal(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3655,6 +3919,14 @@ pub(super) async fn api_update_bot_goal(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    if req
+        .wake_contract
+        .as_ref()
+        .is_some_and(GoalWakeContract::is_watch_cmd)
+        && let Err(resp) = require_admin(&principal, "configure goal watch_cmd")
+    {
+        return resp;
+    }
     let store = BotStore::open_default();
     let bot = match store.load(&raw_id) {
         Ok(b) if can_access_bot_session(&principal, &b) => b,
@@ -3667,20 +3939,25 @@ pub(super) async fn api_update_bot_goal(
         },
         _ => None,
     };
-    let linked_timer_id = if req.clear_timer {
-        Some(None)
+    let wake_contract = if req.clear_wake {
+        Some(GoalWakeContract::None)
     } else {
-        req.linked_timer_id.map(Some)
+        req.wake_contract
     };
     let patch = BotGoalPatch {
         title: req.title,
         desired_state: req.desired_state,
         status,
         note: req.note,
-        linked_timer_id,
+        wake_contract,
+        closed_by: req.closed_by.map(Some),
+        evidence: req.evidence.map(Some),
     };
     match store.update_goal(&bot.id, &goal_id, patch) {
-        Ok((goal, cancelled_timer)) => {
+        Ok(goal) => {
+            if !goal.wake_contract.is_none() {
+                bot_supervisor_notify().notify_one();
+            }
             broadcast_bot_sse(
                 &state,
                 "bot_goals_changed",
@@ -3690,7 +3967,6 @@ pub(super) async fn api_update_bot_goal(
                 "ok": true,
                 "bot_id": bot.id,
                 "goal": goal,
-                "cancelled_timer_id": cancelled_timer,
             }))
             .into_response()
         }
@@ -3698,7 +3974,7 @@ pub(super) async fn api_update_bot_goal(
     }
 }
 
-/// Delete a bot goal (`DELETE /api/bots/{id}/goals/{goal_id}`); also cancels any linked timer.
+/// Delete a bot goal (`DELETE /api/bots/{id}/goals/{goal_id}`).
 pub(super) async fn api_delete_bot_goal(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3715,7 +3991,7 @@ pub(super) async fn api_delete_bot_goal(
         _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
     match store.delete_goal(&bot.id, &goal_id) {
-        Ok((true, cancelled_timer)) => {
+        Ok(true) => {
             broadcast_bot_sse(
                 &state,
                 "bot_goals_changed",
@@ -3726,11 +4002,10 @@ pub(super) async fn api_delete_bot_goal(
                 "bot_id": bot.id,
                 "goal_id": goal_id,
                 "deleted": true,
-                "cancelled_timer_id": cancelled_timer,
             }))
             .into_response()
         }
-        Ok((false, _)) => json_err(
+        Ok(false) => json_err(
             StatusCode::NOT_FOUND,
             format!("goal `{goal_id}` not found for bot `{}`", bot.id),
         ),
@@ -3842,6 +4117,10 @@ pub(super) struct CreateBotMessageRequest {
     level: Option<String>,
     #[serde(default)]
     goal_id: Option<String>,
+    /// Optional Goal ID to immediately mark `Done` (`closed_by = "bot"`, `evidence` = summary)
+    /// once the message is delivered (`bot say --done-goal <gid>`).
+    #[serde(default)]
+    done_goal_id: Option<String>,
     /// When `true`, record the message in the Bot chat stream without emitting a host notification.
     #[serde(default)]
     silent: bool,
@@ -3870,11 +4149,19 @@ pub(super) async fn api_create_bot_message(
     let req_text = req.text;
     let req_title = req.title;
     let req_level = req.level;
-    let req_goal_id = req.goal_id;
+    let req_done_goal = req
+        .done_goal_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let req_goal_id = req
+        .goal_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| req_done_goal.clone());
     let req_silent = req.silent;
     let bot_id_resp = bot.id.clone();
     let delivered = match tokio::task::spawn_blocking(move || {
-        deliver_bot_say_internal(
+        let res = deliver_bot_say_internal(
             &state_c,
             &store,
             &bot,
@@ -3883,11 +4170,32 @@ pub(super) async fn api_create_bot_message(
             req_level.as_deref(),
             req_goal_id.as_deref(),
             req_silent,
-        )
+        )?;
+        let closed_goal = if let Some(ref dgid) = req_done_goal {
+            let summary = res
+                .message
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| format!("{t}: {}", res.message.text.lines().next().unwrap_or("")))
+                .unwrap_or_else(|| res.message.text.lines().next().unwrap_or("").to_owned());
+            let updated = store.complete_goal_from_say(&bot.id, dgid, &summary, now_unix_secs())?;
+            if updated.is_some() {
+                broadcast_bot_sse(
+                    &state_c,
+                    "bot_goals_changed",
+                    serde_json::json!({ "bot_id": bot.id, "goal_id": dgid }),
+                );
+            }
+            updated
+        } else {
+            None
+        };
+        Ok::<(BotSayDeliveryResult, Option<BotGoal>), String>((res, closed_goal))
     })
     .await
     {
-        Ok(Ok(res)) => res,
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) if err.contains("must not be empty") => {
             return json_err(StatusCode::BAD_REQUEST, err);
         }
@@ -3900,8 +4208,9 @@ pub(super) async fn api_create_bot_message(
         Json(serde_json::json!({
             "ok": true,
             "bot_id": bot_id_resp,
-            "message": delivered.message,
-            "notification": delivered.notification,
+            "message": delivered.0.message,
+            "notification": delivered.0.notification,
+            "completed_goal": delivered.1,
         })),
     )
         .into_response()

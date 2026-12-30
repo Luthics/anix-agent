@@ -7,6 +7,7 @@ import type {
   BotEnvelopeDto,
   BotGoalDto,
   BotGoalStatus,
+  GoalWakeContractDto,
   BotListItemDto,
   BotMessageDto,
   BotRequestDto,
@@ -1868,7 +1869,7 @@ export function createBotGoal(
     desired_state?: string;
     status?: BotGoalStatus;
     note?: string;
-    linked_timer_id?: string;
+    wake_contract?: GoalWakeContractDto;
   },
   nodeId: string | null = null,
 ): Promise<{ ok: boolean; bot_id: string; goal: BotGoalDto }> {
@@ -1891,15 +1892,14 @@ export function updateBotGoal(
     desired_state?: string;
     status?: BotGoalStatus;
     note?: string;
-    linked_timer_id?: string;
-    clear_timer?: boolean;
+    wake_contract?: GoalWakeContractDto;
+    clear_wake?: boolean;
   },
   nodeId: string | null = null,
 ): Promise<{
   ok: boolean;
   bot_id: string;
   goal: BotGoalDto;
-  cancelled_timer_id?: string | null;
 }> {
   return requestJson(
     `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/goals/${encodeURIComponent(goalId)}`,
@@ -1921,7 +1921,6 @@ export function deleteBotGoal(
   bot_id: string;
   goal_id: string;
   deleted: boolean;
-  cancelled_timer_id?: string | null;
 }> {
   return requestJson(
     `${nodePrefix(nodeId)}/api/bots/${encodeURIComponent(id)}/goals/${encodeURIComponent(goalId)}`,

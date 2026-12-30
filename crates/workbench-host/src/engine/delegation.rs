@@ -55,6 +55,9 @@ impl WorkbenchEngine {
             if sess.meta.parent_node.take().is_some() {
                 changed = true;
             }
+            if sess.meta.parent_bot_id.take().is_some() {
+                changed = true;
+            }
             if sess.meta.delegated_by.take().is_some() {
                 changed = true;
             }
@@ -67,6 +70,9 @@ impl WorkbenchEngine {
                 changed = true;
             }
             if meta.parent_node.take().is_some() {
+                changed = true;
+            }
+            if meta.parent_bot_id.take().is_some() {
                 changed = true;
             }
             if meta.delegated_by.take().is_some() {
@@ -118,6 +124,8 @@ impl WorkbenchEngine {
             active_leaf,
             workflow_run_id,
             workflow_step_key,
+            parent_bot_id,
+            goal_id,
             auto_resume,
             inflight,
         ) = {
@@ -132,11 +140,13 @@ impl WorkbenchEngine {
                         s.meta.active_leaf,
                         s.meta.workflow_run_id.clone(),
                         s.meta.workflow_step_key.clone(),
+                        s.meta.parent_bot_id.clone(),
+                        s.meta.goal_id.clone(),
                         s.meta.auto_resume,
                         s.active_inflight.clone(),
                     )
                 })
-                .unwrap_or((0, 0, None, None, None, None, None))
+                .unwrap_or((0, 0, None, None, None, None, None, None, None))
         };
         let main_w = snap.workers.iter().find(|w| w.worker_id == "main");
         let is_busy = main_w.is_some_and(|w| w.busy);
@@ -212,6 +222,8 @@ impl WorkbenchEngine {
             "acp_session_id": snap.capabilities.external_session_id,
             "parent_session_id": snap.parent_session_id,
             "parent_node": snap.parent_node,
+            "parent_bot_id": parent_bot_id,
+            "goal_id": goal_id,
             "delegated_by": snap.delegated_by,
             "title": snap.title,
             "cwd": snap.cwd.display().to_string(),

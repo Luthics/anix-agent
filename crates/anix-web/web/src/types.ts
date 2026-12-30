@@ -1955,7 +1955,40 @@ export interface AsyncQuestionDto {
   can_approve?: boolean;
 }
 
-export type BotGoalStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'abandoned';
+export type BotGoalStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'parked' | 'abandoned';
+
+export type WatchTriggerDto =
+  | 'exit_zero'
+  | 'exit_non_zero'
+  | 'output_change'
+  | { match_substring: string };
+
+export type GoalWakeContractDto =
+  | { kind: 'none' }
+  | {
+      kind: 'wait_for';
+      wait_kind: string;
+      ref_id?: string | null;
+      summary?: string;
+    }
+  | {
+      kind: 'watch_cmd';
+      cmd: string;
+      cwd?: string | null;
+      interval_secs: number;
+      timeout_at_unix: number;
+      last_checked_unix?: number;
+      last_exit_code?: number | null;
+      last_output_hash?: string | null;
+      trigger?: WatchTriggerDto;
+    }
+  | {
+      kind: 'next_check_at';
+      fire_at_unix: number;
+      backoff_secs: number;
+      max_stale_checks: number;
+      stale_checks: number;
+    };
 
 export interface BotGoalDto {
   id: string;
@@ -1963,7 +1996,9 @@ export interface BotGoalDto {
   desired_state: string;
   status: BotGoalStatus;
   note: string;
-  linked_timer_id?: string | null;
+  wake_contract?: GoalWakeContractDto | null;
+  closed_by?: string | null;
+  evidence?: string | null;
   created_at_unix: number;
   updated_at_unix: number;
   completed_at_unix?: number | null;

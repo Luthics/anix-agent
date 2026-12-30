@@ -583,6 +583,8 @@ mod tests {
             last_preview: None,
             parent_session_id: None,
             parent_node: None,
+            parent_bot_id: None,
+            goal_id: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,
