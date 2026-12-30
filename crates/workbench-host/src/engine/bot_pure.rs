@@ -46,6 +46,22 @@ impl WorkbenchEngine {
         let canonical = self.ensure_session_loaded(session_id)?;
         let (patch_opt, persist_target) = {
             let mut guard = self.lock_inner();
+            let needs_materialize = guard
+                .host
+                .session(&canonical)
+                .map(|s| !s.persisted)
+                .ok_or_else(|| format!("session `{session_id}` not found"))?;
+            if needs_materialize {
+                let (dir, meta) = {
+                    let s = guard.host.session(&canonical).unwrap();
+                    (s.session_dir.clone(), s.meta.clone())
+                };
+                if guard.host.store.materialize_session(&dir, &meta).is_ok()
+                    && let Some(s) = guard.host.session_mut(&canonical)
+                {
+                    s.mark_persisted();
+                }
+            }
             let Some(sess) = guard.host.session_mut(&canonical) else {
                 return Err(format!("session `{session_id}` not found"));
             };
@@ -93,6 +109,22 @@ impl WorkbenchEngine {
         let canonical = self.ensure_session_loaded(new_session_id)?;
         let (patch, dir, meta) = {
             let mut guard = self.lock_inner();
+            let needs_materialize = guard
+                .host
+                .session(&canonical)
+                .map(|s| !s.persisted)
+                .ok_or_else(|| format!("session `{new_session_id}` not found"))?;
+            if needs_materialize {
+                let (d, m) = {
+                    let s = guard.host.session(&canonical).unwrap();
+                    (s.session_dir.clone(), s.meta.clone())
+                };
+                if guard.host.store.materialize_session(&d, &m).is_ok()
+                    && let Some(s) = guard.host.session_mut(&canonical)
+                {
+                    s.mark_persisted();
+                }
+            }
             let Some(sess) = guard.host.session_mut(&canonical) else {
                 return Err(format!("session `{new_session_id}` not found"));
             };

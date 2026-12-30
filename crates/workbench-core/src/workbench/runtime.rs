@@ -945,7 +945,12 @@ impl SessionRuntime {
         let mut timeline = TimelineProjection::new();
         let mut effective_acp_replay_pending = acp_replay_pending;
         let mut meta = meta;
-        if persisted && meta.acp_profile.is_some() {
+        let should_journal = meta.acp_profile.is_some()
+            || meta
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("bot:"));
+        if persisted && should_journal {
             let journal_path = session_dir.join(TIMELINE_JOURNAL_FILE);
             if timeline.hydrate_from_journal(&journal_path) {
                 effective_acp_replay_pending = false;
@@ -993,11 +998,17 @@ impl SessionRuntime {
         self.last_accessed_at = now;
     }
 
-    /// Mark an unpersisted draft session as materialized on disk and attach its ACP `timeline.jsonl`
+    /// Mark an unpersisted draft session as materialized on disk and attach its `timeline.jsonl`
     /// journal so the very first turn and all subsequent turns persist immediately.
     pub fn mark_persisted(&mut self) {
         self.persisted = true;
-        if self.meta.acp_profile.is_some() {
+        if self.meta.acp_profile.is_some()
+            || self
+                .meta
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("bot:"))
+        {
             let journal_path = self.session_dir.join(TIMELINE_JOURNAL_FILE);
             self.timeline.attach_journal(journal_path);
         }

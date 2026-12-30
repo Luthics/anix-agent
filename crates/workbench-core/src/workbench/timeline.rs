@@ -56,6 +56,37 @@ pub enum JournalWriteOp {
     Close {
         path: PathBuf,
     },
+    /// Barrier flushing all preceding queued writes before signaling the waiter (used before
+    /// rollover DAG extraction and lossless memory recall).
+    Flush(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+}
+
+/// Strictly read-only loader for a persisted `timeline.jsonl` journal (never mutates or compacts
+/// the file on disk). Used by lossless memory recall (`memory_grep` / `memory_expand`) and
+/// zero-LLM rollover summarization.
+pub fn read_timeline_journal_readonly(path: &Path) -> Vec<TimelineItem> {
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut items: Vec<TimelineItem> = Vec::new();
+    let mut idx_by_id: HashMap<String, usize> = HashMap::new();
+    let mut max_seq: u64 = 0;
+
+    for line in reader.lines() {
+        let Ok(raw) = line else {
+            break;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(patch) = serde_json::from_str::<TimelinePatch>(trimmed) else {
+            continue;
+        };
+        apply_patch_to_vec(&mut items, &mut idx_by_id, &mut max_seq, patch);
+    }
+    items
 }
 
 /// In-memory canonical timeline projection for one session.

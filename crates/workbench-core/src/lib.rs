@@ -8,6 +8,7 @@ pub mod approve;
 pub mod async_questions;
 pub mod attention;
 pub mod auth_config;
+pub mod bot_memory;
 pub mod bots;
 pub mod cluster_config;
 pub mod config;

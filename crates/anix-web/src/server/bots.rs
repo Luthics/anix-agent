@@ -3950,6 +3950,16 @@ pub(super) async fn api_rollover_bot_session(
                 .engine
                 .sleep_idle_session_worker(prev_sid, Duration::ZERO);
             BotStore::record_retired_session(&mut bot, prev_sid.clone());
+            // Append a 0-LLM deterministic retired-session summary node to `dag.jsonl`
+            // so future sessions can recall & drill down via `memory_grep` / `memory_expand`.
+            state_clone.engine.flush_timeline_journals();
+            let _ = workbench_core::bot_memory::record_retired_session_dag_node(
+                &store_clone,
+                &state_clone.engine.sessions_dir(),
+                &bot.id,
+                prev_sid,
+                handoff_note.as_deref(),
+            );
         }
 
         // Force creation of a fresh clean session for the next shift.

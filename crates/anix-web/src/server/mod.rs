@@ -577,6 +577,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/bots/{id}/timers/{timer_id}", delete(api_cancel_bot_timer))
         .route("/api/bots/{id}/outbox", post(api_bot_outbox))
+        .route("/api/memory/grep", post(api_memory_grep))
+        .route("/api/memory/describe", post(api_memory_describe))
+        .route("/api/memory/expand", post(api_memory_expand))
         .route("/api/bot-requests", get(api_list_all_bot_requests))
         .route(
             "/api/bots/{id}/requests",
@@ -730,6 +733,7 @@ mod files_ws;
 mod hive;
 mod light_node;
 mod locales;
+mod memory;
 mod node_proxy;
 mod plugin_service;
 mod plugins;
@@ -764,6 +768,7 @@ pub use hive::HiveStreamHub;
 use hive::*;
 use light_node::*;
 use locales::*;
+use memory::*;
 use node_proxy::*;
 use plugin_service::*;
 pub use plugin_service::{PluginServiceManager, run_plugin_service_reaper_loop};

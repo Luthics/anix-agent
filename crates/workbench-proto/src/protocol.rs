@@ -818,26 +818,149 @@ pub fn is_active_delegate_activity(activity: Option<&str>) -> bool {
 /// - Otherwise inspects live busy sessions (excluding `exclude_session_id`, e.g. the local target)
 ///   and returns the caller **only** when a unique busy session is actively running `anix.<tool_name>`.
 /// - Returns `None` on zero or ambiguous (>1) matches so sender provenance is never misattributed.
-pub fn resolve_active_mcp_caller_session_id(
+fn disambiguate_sessions_by_cwd<'a>(
+    pool: &[&'a SessionListItem],
+    cwd_hint: Option<&std::path::Path>,
+) -> Option<&'a SessionListItem> {
+    if pool.is_empty() {
+        return None;
+    }
+    if pool.len() == 1 {
+        return Some(pool[0]);
+    }
+    let want_cwd = cwd_hint?;
+
+    let exact: Vec<&SessionListItem> = pool
+        .iter()
+        .copied()
+        .filter(|s| std::path::Path::new(&s.cwd) == want_cwd)
+        .collect();
+    if exact.len() == 1 {
+        return Some(exact[0]);
+    }
+    if exact.len() > 1 {
+        return None;
+    }
+
+    let ancestors: Vec<(usize, &SessionListItem)> = pool
+        .iter()
+        .copied()
+        .filter_map(|s| {
+            let root = std::path::Path::new(&s.cwd);
+            want_cwd
+                .starts_with(root)
+                .then_some((root.components().count(), s))
+        })
+        .collect();
+    if let Some(max_depth) = ancestors.iter().map(|(d, _)| *d).max() {
+        let deepest: Vec<&SessionListItem> = ancestors
+            .into_iter()
+            .filter_map(|(d, s)| (d == max_depth).then_some(s))
+            .collect();
+        if deepest.len() == 1 {
+            return Some(deepest[0]);
+        }
+        return None;
+    }
+
+    let descendants: Vec<&SessionListItem> = pool
+        .iter()
+        .copied()
+        .filter(|s| std::path::Path::new(&s.cwd).starts_with(want_cwd))
+        .collect();
+    if descendants.len() == 1 {
+        return Some(descendants[0]);
+    }
+    None
+}
+
+/// Fail-closed caller lookup for non-`delegate` `anix` MCP tools (`send`, `wait`, `memory_*`,
+/// `request_user_input_async`) when `ANIX_SESSION_ID` is absent.
+///
+/// 1. Prefers busy sessions actively executing `tool_name`, disambiguating concurrent callers by
+///    `cwd_hint` (`std::env::current_dir()`).
+/// 2. If no session's `active_activity` names `tool_name` yet (e.g. multiple concurrent Bots whose
+///    ACP bridge reports a generic tool status), falls back to matching a unique busy session with
+///    the caller's `cwd_hint` (still failing closed on ties).
+pub fn resolve_active_mcp_caller_session_id_with_cwd(
     tool_name: &str,
     explicit_caller: Option<&str>,
     exclude_session_id: Option<&str>,
+    cwd_hint: Option<&std::path::Path>,
     sessions: &[SessionListItem],
 ) -> Option<String> {
     if let Some(raw) = explicit_caller.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(raw.to_owned());
     }
     let excluded = exclude_session_id.map(str::trim).filter(|s| !s.is_empty());
-    let mut matches = sessions.iter().filter(|s| {
-        s.is_busy
-            && excluded != Some(s.id.as_str())
-            && is_active_mcp_tool_activity(s.active_activity.as_deref(), tool_name)
-    });
-    let first = matches.next()?;
-    if matches.next().is_some() {
+    let tool_matches: Vec<&SessionListItem> = sessions
+        .iter()
+        .filter(|s| {
+            s.is_busy
+                && excluded != Some(s.id.as_str())
+                && is_active_mcp_tool_activity(s.active_activity.as_deref(), tool_name)
+        })
+        .collect();
+    if !tool_matches.is_empty() {
+        return disambiguate_sessions_by_cwd(&tool_matches, cwd_hint).map(|s| s.id.clone());
+    }
+
+    let want_cwd = cwd_hint?;
+    let busy_pool: Vec<&SessionListItem> = sessions
+        .iter()
+        .filter(|s| s.is_busy && excluded != Some(s.id.as_str()))
+        .collect();
+    if busy_pool.is_empty() {
         return None;
     }
-    Some(first.id.clone())
+    // Only fall back to non-tool-matched busy sessions when `cwd_hint` matches explicitly
+    // (exact or ancestor), preventing an unrelated external CLI from hijacking a lone busy chat.
+    let exact: Vec<&SessionListItem> = busy_pool
+        .iter()
+        .copied()
+        .filter(|s| std::path::Path::new(&s.cwd) == want_cwd)
+        .collect();
+    if exact.len() == 1 {
+        return Some(exact[0].id.clone());
+    }
+    if exact.len() > 1 {
+        return None;
+    }
+    let ancestors: Vec<(usize, &SessionListItem)> = busy_pool
+        .iter()
+        .copied()
+        .filter_map(|s| {
+            let root = std::path::Path::new(&s.cwd);
+            want_cwd
+                .starts_with(root)
+                .then_some((root.components().count(), s))
+        })
+        .collect();
+    if let Some(max_depth) = ancestors.iter().map(|(d, _)| *d).max() {
+        let deepest: Vec<&SessionListItem> = ancestors
+            .into_iter()
+            .filter_map(|(d, s)| (d == max_depth).then_some(s))
+            .collect();
+        if deepest.len() == 1 {
+            return Some(deepest[0].id.clone());
+        }
+    }
+    None
+}
+
+pub fn resolve_active_mcp_caller_session_id(
+    tool_name: &str,
+    explicit_caller: Option<&str>,
+    exclude_session_id: Option<&str>,
+    sessions: &[SessionListItem],
+) -> Option<String> {
+    resolve_active_mcp_caller_session_id_with_cwd(
+        tool_name,
+        explicit_caller,
+        exclude_session_id,
+        None,
+        sessions,
+    )
 }
 
 /// Resolve the parent Workbench session for a local delegated subagent:

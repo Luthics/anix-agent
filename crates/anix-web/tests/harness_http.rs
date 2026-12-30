@@ -365,6 +365,9 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/bots/{id}/timers", Method::POST, false),
     ("/api/bots/{id}/timers/{timer_id}", Method::DELETE, true),
     ("/api/bots/{id}/outbox", Method::POST, false),
+    ("/api/memory/grep", Method::POST, false),
+    ("/api/memory/describe", Method::POST, false),
+    ("/api/memory/expand", Method::POST, false),
     ("/api/bot-requests", Method::GET, true),
     ("/api/bots/{id}/requests", Method::GET, true),
     ("/api/bots/{id}/requests", Method::POST, false),
@@ -6015,6 +6018,248 @@ async fn bots_list_summary_omits_instructions_and_async_questions_emit_sessions_
         saw_respond_ev,
         "responding to async question must broadcast ServerEvent::SessionsChanged"
     );
+
+    unsafe { restore_env("ANIX_BOTS_DIR", prev_bots) };
+}
+
+#[tokio::test]
+async fn memory_recall_endpoints_cover_bot_dag_rollover_plain_sessions_and_authz() {
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let bots_dir = harness.root.join("bots-memory-recall");
+    fs::create_dir_all(&bots_dir).unwrap();
+    let prev_bots = std::env::var_os("ANIX_BOTS_DIR");
+    unsafe { std::env::set_var("ANIX_BOTS_DIR", &bots_dir) };
+
+    let app = build_router(harness.state(false, true));
+    let store = workbench_core::bots::BotStore::open(bots_dir.clone());
+
+    let mut bot = workbench_core::bots::BotSpec::new("archivist", "Archivist").unwrap();
+    bot.binding.cwd = Some(harness.root.clone());
+    store.save(&bot).unwrap();
+    store
+        .write_memory(
+            "archivist",
+            "# Archivist\n<!-- PINNED:START -->\n- Critical port: 2322\n<!-- PINNED:END -->\n",
+        )
+        .unwrap();
+    fs::write(
+        store.memory_topics_dir("archivist").join("deploy.md"),
+        "# Deploy Runbook\n## Rollout\nUse zigbuild musl for linux nodes.\n",
+    )
+    .unwrap();
+
+    // Ensure a live Bot session and push a BotSay turn into its timeline, then roll over.
+    let ens = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/archivist/session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ens.status(), StatusCode::OK);
+    let ens_json: serde_json::Value =
+        serde_json::from_slice(&ens.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let old_sid = ens_json["session_id"].as_str().unwrap().to_owned();
+
+    let mut bot_msg = workbench_core::bots::BotMessage::new(
+        "archivist",
+        workbench_core::bots::BotMessageKind::Proactive,
+        "Canary release verified on 节点 debian-dev with token alpha-9981.",
+    );
+    bot_msg.title = Some("Canary Deploy".into());
+    bot_msg.session_id = Some(old_sid.clone());
+    let _ = harness.engine.push_bot_say(&old_sid, &bot_msg);
+
+    // Rollover automatically appends a 0-LLM retired session node to `dag.jsonl`.
+    let roll = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots/archivist/rollover")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "note": "Completed canary verification" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(roll.status(), StatusCode::OK);
+    let roll_json: serde_json::Value =
+        serde_json::from_slice(&roll.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let new_sid = roll_json["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(old_sid, new_sid);
+
+    let dag_nodes = workbench_core::bot_memory::read_dag_nodes(&store, "archivist");
+    assert_eq!(dag_nodes.len(), 1, "rollover must append one dag.jsonl node");
+    assert_eq!(dag_nodes[0].session_id.as_deref(), Some(old_sid.as_str()));
+
+    // 1. `/api/memory/grep` auto-resolves `bot:archivist` from the NEW session's `source` and finds
+    //    the retired session timeline hit across rollover.
+    let grep_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/memory/grep")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": new_sid,
+                        "query": "alpha-9981"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grep_resp.status(), StatusCode::OK);
+    let grep_json: serde_json::Value =
+        serde_json::from_slice(&grep_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let hits = grep_json["hits"].as_array().unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h["session_id"].as_str() == Some(old_sid.as_str())),
+        "grep via new Bot session must recall retired session hit: {grep_json}"
+    );
+
+    // 2. `/api/memory/describe` inspects both the `dag_*` node and `memory/deploy.md`.
+    let desc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/memory/describe")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": new_sid,
+                        "target": dag_nodes[0].id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(desc_resp.status(), StatusCode::OK);
+    let desc_json: serde_json::Value =
+        serde_json::from_slice(&desc_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(desc_json["kind"], "dag_node");
+    assert_eq!(desc_json["node"]["session_id"], old_sid);
+
+    let topic_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/memory/describe")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": new_sid,
+                        "target": "deploy"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(topic_resp.status(), StatusCode::OK);
+    let topic_json: serde_json::Value =
+        serde_json::from_slice(&topic_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(topic_json["kind"], "topic_file");
+
+    // 3. `/api/memory/expand` expands the RETIRED session verbatim via caller `new_sid`.
+    let exp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/memory/expand")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "caller_session_id": new_sid,
+                        "session_id": old_sid,
+                        "seq_start": 0,
+                        "seq_end": 50
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+    let exp_json: serde_json::Value =
+        serde_json::from_slice(&exp_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let exp_items = exp_json["items"].as_array().unwrap();
+    assert!(
+        exp_items
+            .iter()
+            .any(|it| it["text"].as_str().unwrap_or("").contains("alpha-9981")),
+        "expand must return verbatim retired timeline content: {exp_json}"
+    );
+
+    // 4. Plain non-Bot session can grep & expand its OWN timeline, but CANNOT expand the Bot's session.
+    let plain_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "cwd": harness.root.display().to_string(), "title": "Plain" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_resp.status(), StatusCode::CREATED);
+    let plain_json: serde_json::Value =
+        serde_json::from_slice(&plain_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let plain_sid = plain_json["session_id"].as_str().unwrap().to_owned();
+
+    let forbidden_expand = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/memory/expand")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "caller_session_id": plain_sid,
+                        "session_id": old_sid,
+                        "seq_start": 0,
+                        "seq_end": 10
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden_expand.status(), StatusCode::FORBIDDEN);
 
     unsafe { restore_env("ANIX_BOTS_DIR", prev_bots) };
 }

@@ -334,6 +334,34 @@ pub enum BotAction {
         #[arg(long)]
         json: bool,
     },
+    /// Recall lossless Bot memory via pure-Rust BM25 grep, DAG/topic describe, or timeline expand.
+    Recall {
+        /// Target bot ID.
+        id: String,
+        /// Search query (omit when using `--describe` or `--session ... --around ...`).
+        query: Option<String>,
+        /// Search scope (`all` | `memory` | `notes` | `dag` | `goals` | `messages` | `timeline`).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Restrict results to the last N days.
+        #[arg(long)]
+        days: Option<u64>,
+        /// Max grep hits (default 8, max 20).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Inspect a `dag_*` node ID, `"dag"`, or `memory/<topic>.md` outline.
+        #[arg(long)]
+        describe: Option<String>,
+        /// Session ID (`s-...`) for verbatim timeline expansion.
+        #[arg(long)]
+        session: Option<String>,
+        /// Center sequence number to expand verbatim around (`[around-4 ..= around+6]`).
+        #[arg(long)]
+        around: Option<u64>,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1898,6 +1926,246 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
             );
             ExitCode::FAILURE
         }
+        BotAction::Recall {
+            id,
+            query,
+            scope,
+            days,
+            limit,
+            describe,
+            session,
+            around,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot recall: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let sessions_dir = workbench_core::bot_memory::default_sessions_dir();
+
+            // Mode 1: `--describe <target>`
+            if let Some(target) = describe
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                let ipc_body = serde_json::json!({
+                    "bot_id": clean_id,
+                    "target": target,
+                });
+                if let Some(resp) = try_local_ipc_post("/api/memory/describe", &ipc_body) {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    } else {
+                        print_memory_describe_human(&resp);
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                match workbench_core::bot_memory::memory_describe(&store, &clean_id, &target) {
+                    Ok(res) => {
+                        let val = serde_json::to_value(&res).unwrap_or_default();
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                        } else {
+                            print_memory_describe_human(&val);
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent bot recall: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+
+            // Mode 2: `--session <sid> --around <seq>`
+            if let Some(sid) = session
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                let center = around.unwrap_or(1);
+                let seq_start = center.saturating_sub(4);
+                let seq_end = center.saturating_add(6);
+                let ipc_body = serde_json::json!({
+                    "bot_id": clean_id,
+                    "session_id": sid,
+                    "seq_start": seq_start,
+                    "seq_end": seq_end,
+                });
+                if let Some(resp) = try_local_ipc_post("/api/memory/expand", &ipc_body) {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    } else {
+                        print_memory_expand_human(&resp);
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                match workbench_core::bot_memory::memory_expand(
+                    &store,
+                    &sessions_dir,
+                    workbench_core::bot_memory::MemoryTarget::Bot { bot_id: &clean_id },
+                    &sid,
+                    seq_start,
+                    seq_end,
+                    None,
+                ) {
+                    Ok(res) => {
+                        let val = serde_json::to_value(&res).unwrap_or_default();
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                        } else {
+                            print_memory_expand_human(&val);
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent bot recall: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+
+            // Mode 3: BM25-lite `memory_grep`
+            let Some(q) = query
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            else {
+                eprintln!(
+                    "anix-agent bot recall: provide <query>, `--describe <target>`, or `--session <sid> --around <seq>`"
+                );
+                return ExitCode::FAILURE;
+            };
+            let mut ipc_body = serde_json::json!({
+                "bot_id": clean_id,
+                "query": q,
+            });
+            if let Some(ref sc) = scope {
+                ipc_body["scope"] = serde_json::json!(sc);
+            }
+            if let Some(d) = days {
+                ipc_body["days"] = serde_json::json!(d);
+            }
+            if let Some(l) = limit {
+                ipc_body["limit"] = serde_json::json!(l);
+            }
+            if let Some(resp) = try_local_ipc_post("/api/memory/grep", &ipc_body) {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    print_memory_grep_human(&resp);
+                }
+                return ExitCode::SUCCESS;
+            }
+            match workbench_core::bot_memory::memory_grep(
+                &store,
+                &sessions_dir,
+                workbench_core::bot_memory::MemoryTarget::Bot { bot_id: &clean_id },
+                &q,
+                scope.as_deref(),
+                days,
+                limit,
+            ) {
+                Ok(res) => {
+                    let val = serde_json::to_value(&res).unwrap_or_default();
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                    } else {
+                        print_memory_grep_human(&val);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent bot recall: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+fn print_memory_grep_human(val: &serde_json::Value) {
+    let Some(hits) = val.get("hits").and_then(|v| v.as_array()) else {
+        println!("No recall hits.");
+        return;
+    };
+    if hits.is_empty() {
+        println!("No recall hits.");
+        return;
+    }
+    for (idx, h) in hits.iter().enumerate() {
+        let src = h.get("source").and_then(|v| v.as_str()).unwrap_or("?");
+        let score = h.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let sid = h.get("session_id").and_then(|v| v.as_str());
+        let seq = h.get("seq").and_then(|v| v.as_u64());
+        let nid = h.get("node_id").and_then(|v| v.as_str());
+        let mut loc = src.to_owned();
+        if let Some(s) = sid {
+            loc.push_str(&format!(" {s}"));
+            if let Some(sq) = seq {
+                loc.push_str(&format!("#{sq}"));
+            }
+        } else if let Some(n) = nid {
+            loc.push_str(&format!(" ({n})"));
+        }
+        let snippet = h
+            .get("snippet")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .replace('\n', " ");
+        println!("{}. [{loc}] (score={score:.2}) {snippet}", idx + 1);
+    }
+}
+
+fn print_memory_describe_human(val: &serde_json::Value) {
+    let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let target = val.get("target").and_then(|v| v.as_str()).unwrap_or("");
+    println!("[{kind}] {target}");
+    if let Some(node) = val.get("node").filter(|v| !v.is_null()) {
+        println!(
+            "  title: {}",
+            node.get("title").and_then(|v| v.as_str()).unwrap_or("")
+        );
+        println!(
+            "  summary: {}",
+            node.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+        );
+        if let Some(sid) = node.get("session_id").and_then(|v| v.as_str()) {
+            let s0 = node.get("seq_start").and_then(|v| v.as_u64()).unwrap_or(0);
+            let s1 = node.get("seq_end").and_then(|v| v.as_u64()).unwrap_or(0);
+            println!("  session: {sid} (seq {s0}..={s1})");
+        }
+    }
+    if let Some(headings) = val.get("headings").and_then(|v| v.as_array())
+        && !headings.is_empty()
+    {
+        println!("  headings:");
+        for h in headings {
+            if let Some(s) = h.as_str() {
+                println!("    {s}");
+            }
+        }
+    }
+    if let Some(preview) = val.get("preview").and_then(|v| v.as_str()) {
+        println!("\n{preview}");
+    }
+}
+
+fn print_memory_expand_human(val: &serde_json::Value) {
+    let sid = val.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    println!("=== Timeline {sid} ===");
+    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+        for it in items {
+            let seq = it.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            let kind = it.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let ts = it.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+            let text = it.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            println!("#{seq} [{kind}] {ts}\n{text}\n");
+        }
+    }
+    if let Some(next_seq) = val.get("next_seq").and_then(|v| v.as_u64()) {
+        println!("(truncated; next_seq={next_seq})");
     }
 }
 

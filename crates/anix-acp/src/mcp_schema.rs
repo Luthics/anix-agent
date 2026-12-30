@@ -16,6 +16,7 @@ pub(crate) fn build_mcp_instructions() -> String {
          - Peer-to-peer sessions & Always-On Bots (local or remote): use `anix` MCP `send(id, message, intent=...)` (defaults to `wait_s: 0`, immediate delivery). Bots accept logical IDs `bot:<id>`, `<node>/bot:<id>`, or `bot:<node>/<id>` (auto-discovers across online Hive nodes, cold-wakes dormant bots, and survives session roll-over; check `list_agents` for visible cluster bots). Use `intent=\"request\"` when expecting a reply — the peer will actively call `send(id=reply_to, intent=\"reply\", in_reply_to=message_id, wait_s=0)` when done (normal text written inside the peer's session is NOT forwarded automatically, so never tell a peer to just reply in-session). Use `intent=\"notice\"` for one-way updates (no reply expected) and `intent=\"reply\"` to answer an incoming peer request.\n\
          - First-class Bot CLI: `anix-agent bot send [--node <peer>] [--intent request|notice|reply] [--steer|--queue] [--wait [SECS]] [--json] <bot_id> \"<msg>\"` (local-first + cluster discovery, no `hive exec` needed).\n\
          - Asynchronous non-blocking user question: use `request_user_input_async(title, prompt, choices)` to pop up a persistent `ask_user` card in the user's chat window. It returns `{{\"accepted\": true, \"request_id\": \"...\"}}` immediately without blocking your turn — continue independent work or finish cleanly, and the user's reply will arrive later as an async turn.\n\
+         - Lossless memory recall (read-only): use `memory_grep(query, scope?, days?, limit?)` to search `MEMORY.md`, `memory/*.md`, `notes/*.md`, `dag.jsonl`, `goals.json`, `messages.jsonl`, and active/retired `timeline.jsonl` (returns `<= 3 KB` ranked hits); drill into a DAG node or topic outline with `memory_describe(target)` (`<= 2 KB`); read exact verbatim turns from `timeline.jsonl` via `memory_expand(session_id, seq_start, seq_end)` (`<= 8 KB` with `next_seq` cursor).\n\
          - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive describe <node> [--json]`, `anix-agent hive call <node> <tool> --args '<json>' [--json]` (IoT/ESP32/Android edge devices), `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent hive inbox`.\n\
          - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send [--wait [SECS]] [--json] [--message-id <id>] [--steer] <id> \"<msg>\"` (use `--wait --json --message-id` for idempotent scripted turns, `--steer` to inject mid-turn without cancelling when busy, or `--notify` to report passively), `anix-agent session [--node <peer>] create|wait|cancel`.\n\
          - POSIX durable workflows (CLI, best-effort at-least-once): `anix-agent wf ls|run [--detached]|resume [--from-drift]|status|logs|answer|cancel|gc` using `anix-agent wf step <key> [--keep-exit] [--stdin] -- <argv...>` and `anix-agent wf ask <key> (--approve|--choices a,b|--schema f.json) \"<prompt>\"` (project scripts in `./.anix/workflows/` are manual-run only; never declare inline cron/webhook triggers)."
@@ -213,6 +214,73 @@ pub(crate) fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["title"]
+            }
+        },
+        {
+            "name": "memory_grep",
+            "description": "Search lossless Bot or session memory (`MEMORY.md`, `HANDOFF.md`, `memory/*.md`, `notes/*.md`, `dag.jsonl`, `goals.json`, `messages.jsonl`, and high-SNR slices of active/retired `timeline.jsonl`) using pure-Rust bilingual BM25-lite ranking with recency decay. Returns at most `<= 3 KB` of ranked snippets (`{source, node_id?, session_id?, seq?, ts, score, snippet}`). Call this BEFORE saying you forgot something or guessing past facts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords, identifier, commit hash, error message, or bilingual phrase to recall."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "memory", "notes", "dag", "goals", "messages", "timeline"],
+                        "description": "Optional search scope (default `all`)."
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "Optional recency window in days (omit for all time)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max hits to return (default 8, max 20)."
+                    }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "memory_describe",
+            "description": "Inspect a retired-session summary node in `dag.jsonl` (by `node_id` or `\"dag\"` for overview, showing children, seq range, timestamps, and summary) OR inspect the Markdown heading outline and preview of a `memory/<topic>.md` file. Hard-capped at `<= 2 KB`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "A `dag_*` node ID, `\"dag\"`, or a topic filename such as `memory/deploy.md` or `deploy`."
+                    }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "memory_expand",
+            "description": "Losslessly read verbatim turns `[seq_start..=seq_end]` from an authorized active or retired `timeline.jsonl` archive (using `session_id` and `seq` pointers returned by `memory_grep` or `memory_describe`). Hard-capped at `<= 8 KB` per call with a `next_seq` cursor for pagination.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Session ID (`s-...`) returned by `memory_grep` or `memory_describe`."
+                    },
+                    "seq_start": {
+                        "type": "integer",
+                        "description": "Inclusive starting sequence number."
+                    },
+                    "seq_end": {
+                        "type": "integer",
+                        "description": "Inclusive ending sequence number."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Optional character/byte budget (default 8192, max 8192)."
+                    }
+                },
+                "required": ["session_id", "seq_start", "seq_end"]
             }
         }
     ])

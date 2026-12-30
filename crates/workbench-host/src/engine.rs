@@ -364,6 +364,16 @@ fn run_journal_writer_loop(rx: mpsc::Receiver<JournalWriteOp>) {
             JournalWriteOp::Close { path } => {
                 handles.remove(&path);
             }
+            JournalWriteOp::Flush(signal) => {
+                for f in handles.values_mut() {
+                    let _ = f.file.flush();
+                }
+                let (lock, cv) = &*signal;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cv.notify_all();
+                }
+            }
         }
     }
 }
@@ -1176,6 +1186,20 @@ impl WorkbenchEngine {
     /// Root persisted sessions directory (`<XDG_DATA_HOME>/anix/sessions`).
     pub fn sessions_dir(&self) -> PathBuf {
         self.lock_inner().host.store.sessions_dir.clone()
+    }
+
+    /// Block briefly until all queued asynchronous `timeline.jsonl` appends have been flushed
+    /// to disk (used right before rollover DAG extraction and lossless memory recall).
+    pub fn flush_timeline_journals(&self) {
+        let tx = self.lock_inner().journal_tx.clone();
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        if tx.send(JournalWriteOp::Flush(Arc::clone(&signal))).is_err() {
+            return;
+        }
+        let (lock, cv) = &*signal;
+        if let Ok(guard) = lock.lock() {
+            let _ = cv.wait_timeout_while(guard, Duration::from_secs(2), |done| !*done);
+        }
     }
 
     /// Persistent host data directory (`<XDG_DATA_HOME>/anix-agent`).

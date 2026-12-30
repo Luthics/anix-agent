@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use workbench_core::bots::{
     ANIX_BOT_RUNTIME_CTX_ID, ANIX_BOT_RUNTIME_CTX_VERSION, BotExportScope, BotStore,
-    build_bot_identity_context, build_bot_runtime_contract_prompt, build_bot_state_context,
+    build_bot_identity_context, build_bot_runtime_contract_prompt,
+    build_bot_state_context_from_store,
 };
 use workbench_core::inflight::{
     InflightResumeCarry, InflightTurnRecord, save_inflight_turn,
@@ -480,14 +481,7 @@ impl WorkbenchEngine {
                 }
                 let bot_store = BotStore::open_default();
                 if let Ok(bot_spec) = bot_store.load(bot_id) {
-                    let mem_md = bot_store.read_memory(&bot_spec.id);
                     let mem_path = bot_store.memory_path(&bot_spec.id);
-                    let open_goals = bot_store.list_goals(&bot_spec.id, true);
-                    let rollover_recap = if bot_spec.previous_session_ids.is_empty() {
-                        Vec::new()
-                    } else {
-                        bot_store.recent_rollover_recap(&bot_spec.id, 6)
-                    };
 
                     let identity_ctx = build_bot_identity_context(&bot_spec, &mem_path);
                     let identity_hash = context_content_hash(&identity_ctx);
@@ -502,8 +496,11 @@ impl WorkbenchEngine {
                         meta_ctx_dirty = true;
                     }
 
-                    let state_ctx =
-                        build_bot_state_context(&open_goals, &rollover_recap, &mem_md);
+                    let state_ctx = build_bot_state_context_from_store(
+                        &bot_store,
+                        &bot_spec.id,
+                        workbench_proto::now_unix_secs(),
+                    );
                     if !state_ctx.trim().is_empty() {
                         let state_hash = context_content_hash(&state_ctx);
                         let state_key = format!("bot:{}:state", bot_spec.id);

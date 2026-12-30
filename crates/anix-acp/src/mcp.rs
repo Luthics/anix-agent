@@ -738,6 +738,140 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
             }
             Ok(parsed)
         }
+        "memory_grep" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`query` is required".to_owned())?;
+            let caller_sid = resolve_memory_caller_session(web_sock, &args);
+            let explicit_bot = resolve_memory_bot_hint(&args);
+            if caller_sid.is_none() && explicit_bot.is_none() {
+                return Err(
+                    "unable to determine caller session_id or bot_id for memory_grep".to_owned(),
+                );
+            }
+            let mut body = serde_json::Map::new();
+            body.insert("query".to_owned(), json!(query));
+            if let Some(scope) = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert("scope".to_owned(), json!(scope));
+            }
+            if let Some(days) = args.get("days").and_then(Value::as_u64) {
+                body.insert("days".to_owned(), json!(days));
+            }
+            if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+                body.insert("limit".to_owned(), json!(limit));
+            }
+            if let Some(ref sid) = caller_sid {
+                body.insert("session_id".to_owned(), json!(sid));
+            }
+            if let Some(ref bid) = explicit_bot {
+                body.insert("bot_id".to_owned(), json!(bid));
+            }
+            let payload = Value::Object(body).to_string();
+            let (status, resp_body) =
+                daemon_ipc_json(web_sock, "POST", "/api/memory/grep", Some(&payload), 20)?;
+            let parsed: Value = serde_json::from_str(&resp_body)
+                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or(resp_body.trim())
+                    .to_owned();
+                return Err(err);
+            }
+            Ok(parsed)
+        }
+        "memory_describe" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`target` is required".to_owned())?;
+            let caller_sid = resolve_memory_caller_session(web_sock, &args);
+            let explicit_bot = resolve_memory_bot_hint(&args);
+            if caller_sid.is_none() && explicit_bot.is_none() {
+                return Err(
+                    "unable to determine caller session_id or bot_id for memory_describe"
+                        .to_owned(),
+                );
+            }
+            let mut body = serde_json::Map::new();
+            body.insert("target".to_owned(), json!(target));
+            if let Some(ref sid) = caller_sid {
+                body.insert("session_id".to_owned(), json!(sid));
+            }
+            if let Some(ref bid) = explicit_bot {
+                body.insert("bot_id".to_owned(), json!(bid));
+            }
+            let payload = Value::Object(body).to_string();
+            let (status, resp_body) =
+                daemon_ipc_json(web_sock, "POST", "/api/memory/describe", Some(&payload), 15)?;
+            let parsed: Value = serde_json::from_str(&resp_body)
+                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or(resp_body.trim())
+                    .to_owned();
+                return Err(err);
+            }
+            Ok(parsed)
+        }
+        "memory_expand" => {
+            let target_sid = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`session_id` is required".to_owned())?;
+            let seq_start = args
+                .get("seq_start")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "`seq_start` is required".to_owned())?;
+            let seq_end = args
+                .get("seq_end")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "`seq_end` is required".to_owned())?;
+            let caller_sid = resolve_memory_caller_session(web_sock, &json!({}));
+            let explicit_bot = resolve_memory_bot_hint(&args);
+            let mut body = serde_json::Map::new();
+            body.insert("session_id".to_owned(), json!(target_sid));
+            body.insert("seq_start".to_owned(), json!(seq_start));
+            body.insert("seq_end".to_owned(), json!(seq_end));
+            if let Some(mc) = args.get("max_chars").and_then(Value::as_u64) {
+                body.insert("max_chars".to_owned(), json!(mc));
+            }
+            if let Some(ref sid) = caller_sid {
+                body.insert("caller_session_id".to_owned(), json!(sid));
+            }
+            if let Some(ref bid) = explicit_bot {
+                body.insert("bot_id".to_owned(), json!(bid));
+            }
+            let payload = Value::Object(body).to_string();
+            let (status, resp_body) =
+                daemon_ipc_json(web_sock, "POST", "/api/memory/expand", Some(&payload), 15)?;
+            let parsed: Value = serde_json::from_str(&resp_body)
+                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or(resp_body.trim())
+                    .to_owned();
+                return Err(err);
+            }
+            Ok(parsed)
+        }
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -873,6 +1007,8 @@ fn infer_local_parent_id(
 
 /// Fail-closed caller lookup for MCP `anix.send` so cross-session messages consistently carry
 /// `[from session: ...]` provenance even when launched through a shared static MCP process.
+/// When multiple local sessions are simultaneously busy and `ANIX_SESSION_ID` is absent, falls
+/// back to matching the current working directory (`std::env::current_dir()`).
 fn infer_local_send_caller(
     web_sock: &Path,
     explicit_from: Option<&str>,
@@ -885,10 +1021,12 @@ fn infer_local_send_caller(
         return None;
     };
     let sessions = serde_json::from_str::<Vec<workbench_proto::SessionListItem>>(&body).ok()?;
-    workbench_proto::resolve_active_mcp_caller_session_id(
+    let cwd = std::env::current_dir().ok();
+    workbench_proto::resolve_active_mcp_caller_session_id_with_cwd(
         "send",
         None,
         exclude_local_sid,
+        cwd.as_deref(),
         &sessions,
     )
 }
@@ -901,7 +1039,44 @@ fn infer_local_wait_caller(web_sock: &Path, explicit_from: Option<&str>) -> Opti
         return None;
     };
     let sessions = serde_json::from_str::<Vec<workbench_proto::SessionListItem>>(&body).ok()?;
-    workbench_proto::resolve_active_mcp_caller_session_id("wait", None, None, &sessions)
+    let cwd = std::env::current_dir().ok();
+    workbench_proto::resolve_active_mcp_caller_session_id_with_cwd(
+        "wait",
+        None,
+        None,
+        cwd.as_deref(),
+        &sessions,
+    )
+}
+
+fn resolve_memory_caller_session(web_sock: &Path, args: &Value) -> Option<String> {
+    let explicit = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("ANIX_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    infer_local_wait_caller(web_sock, explicit.as_deref())
+}
+
+fn resolve_memory_bot_hint(args: &Value) -> Option<String> {
+    args.get("bot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("ANIX_BOT_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 fn validate_mcp_remote_delegate_cwd(
@@ -961,8 +1136,8 @@ mod tests {
         let arr = tools.as_array().expect("tools array");
         assert_eq!(
             arr.len(),
-            7,
-            "keep MCP minimal (list_agents/delegate/send/wait/approve/cancel/request_user_input_async)"
+            10,
+            "keep MCP minimal (list_agents/delegate/send/wait/approve/cancel/request_user_input_async/memory_grep/memory_describe/memory_expand)"
         );
         let delegate_props = &arr[1]["inputSchema"]["properties"];
         assert!(
@@ -985,8 +1160,23 @@ mod tests {
             arr.iter().any(|t| t["name"] == "request_user_input_async"),
             "MCP must expose `request_user_input_async` tool for non-blocking ask_user cards"
         );
+        assert!(
+            arr.iter().any(|t| t["name"] == "memory_grep"),
+            "MCP must expose `memory_grep` tool"
+        );
+        assert!(
+            arr.iter().any(|t| t["name"] == "memory_describe"),
+            "MCP must expose `memory_describe` tool"
+        );
+        assert!(
+            arr.iter().any(|t| t["name"] == "memory_expand"),
+            "MCP must expose `memory_expand` tool"
+        );
 
         let instr = build_mcp_instructions();
+        assert!(instr.contains("memory_grep"));
+        assert!(instr.contains("memory_describe"));
+        assert!(instr.contains("memory_expand"));
         assert!(instr.contains("anix-agent hive exec"));
         assert!(instr.contains("anix-agent hive notify"));
         assert!(!instr.contains("--body"));
@@ -1138,5 +1328,76 @@ mod tests {
         decorate_remote_snapshot(&mut val, Some("luthics-yii"));
         assert_eq!(val["id"], "luthics-yii:s-abc123");
         assert_eq!(val["node"], "luthics-yii");
+    }
+
+    #[test]
+    fn mcp_caller_resolution_disambiguates_concurrent_busy_sessions_by_cwd() {
+        let mk = |id: &str, cwd: &str, busy: bool| workbench_proto::SessionListItem {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            cwd: cwd.to_owned(),
+            is_current_project: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            model: None,
+            provider: None,
+            acp_profile: None,
+            acp_session_id: None,
+            import_source: None,
+            parent_session_id: None,
+            parent_node: None,
+            delegated_by: None,
+            workspace_mode: None,
+            policy: Some(workbench_proto::ApprovalPolicy::Auto),
+            acp_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
+            source: Some(format!("bot:{id}")),
+            muted_in_sidebar: false,
+            turn_count: 1,
+            is_open: true,
+            is_busy: busy,
+            has_pending_approval: false,
+            has_pending_elicitation: false,
+            has_unread: false,
+            last_preview: None,
+            draft_preview: None,
+            active_activity: None,
+        };
+        let sessions = vec![
+            mk("s-bot-alpha", "/srv/bots/alpha", true),
+            mk("s-bot-beta", "/srv/bots/beta", true),
+            mk("s-bot-gamma", "/srv/bots/gamma", false),
+        ];
+
+        // Without cwd hint, two concurrent busy sessions fail closed (`None`).
+        assert_eq!(
+            workbench_proto::resolve_active_mcp_caller_session_id("send", None, None, &sessions),
+            None
+        );
+        // With cwd matching bot beta (even a subdirectory inside it), resolves cleanly to `s-bot-beta`.
+        assert_eq!(
+            workbench_proto::resolve_active_mcp_caller_session_id_with_cwd(
+                "send",
+                None,
+                None,
+                Some(Path::new("/srv/bots/beta/work")),
+                &sessions
+            ),
+            Some("s-bot-beta".to_owned())
+        );
+        // Unrelated cwd still fails closed (`None`).
+        assert_eq!(
+            workbench_proto::resolve_active_mcp_caller_session_id_with_cwd(
+                "send",
+                None,
+                None,
+                Some(Path::new("/tmp/unrelated")),
+                &sessions
+            ),
+            None
+        );
     }
 }

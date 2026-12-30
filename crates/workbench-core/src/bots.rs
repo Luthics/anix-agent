@@ -22,7 +22,6 @@ pub const ENV_BOTS_DIR: &str = "ANIX_BOTS_DIR";
 
 const MAX_DONE_ARCHIVED: usize = 200;
 const MAX_DEDUP_KEYS: usize = 512;
-const MAX_MEMORY_CONTEXT_BYTES: usize = 16 * 1024;
 const MAX_GOALS_CONTEXT_BYTES: usize = 4 * 1024;
 const MAX_PAYLOAD_PROMPT_BYTES: usize = 12 * 1024;
 /// Hard per-bot quota on pending self-scheduled timers (`inbox/scheduled/`) to prevent runaway loops.
@@ -31,7 +30,8 @@ pub const MAX_PENDING_TIMERS_PER_BOT: usize = 32;
 pub const MAX_OPEN_GOALS_PER_BOT: usize = 64;
 const MAX_CLOSED_GOALS_ARCHIVED: usize = 64;
 const MAX_BOT_MESSAGES_RETAINED: usize = 500;
-const MAX_PREVIOUS_SESSIONS: usize = 10;
+const MAX_PREVIOUS_SESSIONS: usize = 30;
+const MAX_SNAPSHOTS_RETAINED: usize = 14;
 
 /// Validate a canonical bot identifier (`[a-z0-9][a-z0-9._-]{0,31}`).
 pub fn validate_bot_id(raw: &str) -> Result<String, String> {
@@ -939,6 +939,26 @@ impl BotStore {
         self.bot_dir(id).join("MEMORY.md")
     }
 
+    pub fn handoff_path(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("HANDOFF.md")
+    }
+
+    pub fn dag_path(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("dag.jsonl")
+    }
+
+    pub fn notes_dir(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("notes")
+    }
+
+    pub fn memory_topics_dir(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("memory")
+    }
+
+    pub fn snapshots_dir(&self, id: &str) -> PathBuf {
+        self.bot_dir(id).join("snapshots")
+    }
+
     pub fn goals_path(&self, id: &str) -> PathBuf {
         self.bot_dir(id).join("goals.json")
     }
@@ -963,7 +983,7 @@ impl BotStore {
         self.requests_dir(bot_id).join(format!("{req_id}.json"))
     }
 
-    fn ensure_bot_layout(&self, id: &str) -> Result<PathBuf, String> {
+    pub fn ensure_bot_layout(&self, id: &str) -> Result<PathBuf, String> {
         let clean = validate_bot_id(id)?;
         let dir = self.bot_dir(&clean);
         let inbox = dir.join("inbox");
@@ -973,6 +993,10 @@ impl BotStore {
         }
         ensure_dir_0700(&dir.join("requests"))
             .map_err(|e| format!("failed creating bot requests dir: {e}"))?;
+        for sub in ["notes", "memory", "snapshots"] {
+            ensure_dir_0700(&dir.join(sub))
+                .map_err(|e| format!("failed creating bot `{sub}` dir: {e}"))?;
+        }
         Ok(dir)
     }
 
@@ -1079,6 +1103,77 @@ impl BotStore {
         self.ensure_bot_layout(&clean)?;
         write_file_atomic_0600(&self.memory_path(&clean), content.as_bytes())
             .map_err(|e| format!("failed writing MEMORY.md for `{clean}`: {e}"))
+    }
+
+    pub fn read_handoff(&self, id: &str) -> String {
+        let Ok(clean) = validate_bot_id(id) else {
+            return String::new();
+        };
+        fs::read_to_string(self.handoff_path(&clean)).unwrap_or_default()
+    }
+
+    pub fn write_handoff(&self, id: &str, content: &str) -> Result<(), String> {
+        let clean = validate_bot_id(id)?;
+        self.ensure_bot_layout(&clean)?;
+        write_file_atomic_0600(&self.handoff_path(&clean), content.as_bytes())
+            .map_err(|e| format!("failed writing HANDOFF.md for `{clean}`: {e}"))
+    }
+
+    /// Create a rolling backup snapshot of `MEMORY.md` and `goals.json` under
+    /// `bots/<id>/snapshots/<tag>/`, retaining the most recent 14 snapshots.
+    pub fn snapshot_bot_state(&self, id: &str, tag: &str) -> Result<PathBuf, String> {
+        let clean = validate_bot_id(id)?;
+        self.ensure_bot_layout(&clean)?;
+        let safe_tag: String = tag
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        let snap_name = if safe_tag.is_empty() {
+            format!("snap-{}", now_unix_secs())
+        } else {
+            safe_tag
+        };
+        let snap_dir = self.snapshots_dir(&clean).join(&snap_name);
+        ensure_dir_0700(&snap_dir)
+            .map_err(|e| format!("failed creating snapshot dir `{}`: {e}", snap_dir.display()))?;
+        for fname in ["MEMORY.md", "goals.json", "HANDOFF.md"] {
+            let src = self.bot_dir(&clean).join(fname);
+            if src.is_file() {
+                fs::copy(&src, snap_dir.join(fname))
+                    .map_err(|e| format!("failed snapshotting {fname} for `{clean}`: {e}"))?;
+            }
+        }
+        // Prune snapshots beyond MAX_SNAPSHOTS_RETAINED (14), oldest first by mtime/name.
+        if let Ok(entries) = fs::read_dir(self.snapshots_dir(&clean)) {
+            let mut dirs: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_dir() {
+                        return None;
+                    }
+                    let name = p.file_name()?.to_str()?.to_owned();
+                    let mtime = p
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    Some((mtime, name, p))
+                })
+                .collect();
+            dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, _, old_dir) in dirs.into_iter().skip(MAX_SNAPSHOTS_RETAINED) {
+                let _ = fs::remove_dir_all(old_dir);
+            }
+        }
+        Ok(snap_dir)
     }
 
     /// Non-mutating check for whether `dedup_key` was already accepted into `inbox/dedup.json`.
@@ -2079,27 +2174,7 @@ impl BotStore {
         Ok(state)
     }
 
-    /// Return the latest up to `max_items` proactive messages immediately preceding
-    /// the most recent `Rollover` boundary (for lightweight continuity injection into a fresh session).
-    pub fn recent_rollover_recap(&self, bot_id: &str, max_items: usize) -> Vec<BotMessage> {
-        let msgs = self.list_messages(bot_id, MAX_BOT_MESSAGES_RETAINED);
-        let Some(last_rollover_idx) = msgs.iter().rposition(|m| m.kind == BotMessageKind::Rollover)
-        else {
-            return Vec::new();
-        };
-        let mut tail: Vec<BotMessage> = msgs[..last_rollover_idx]
-            .iter()
-            .filter(|m| m.kind == BotMessageKind::Proactive)
-            .cloned()
-            .collect();
-        if tail.len() > max_items {
-            let drop_n = tail.len() - max_items;
-            tail.drain(..drop_n);
-        }
-        tail
-    }
-
-    /// Record a retired underlying session ID on `BotSpec::previous_session_ids` (bounded).
+    /// Record a retired underlying session ID on `BotSpec::previous_session_ids` (bounded to 30).
     pub fn record_retired_session(spec: &mut BotSpec, old_session_id: String) {
         let clean = old_session_id.trim();
         if clean.is_empty() {
@@ -2201,10 +2276,19 @@ pub fn build_bot_identity_context(spec: &BotSpec, memory_path: &Path) -> String 
 
 /// Tier 3 (Per-Bot Dynamic State Tail): hash-deduplicated independently from Tiers 1 & 2 so
 /// Goal or `MEMORY.md` mutations NEVER invalidate or re-inject the stable runtime & instruction prefix.
+///
+/// Uses a clean 4-section layout:
+/// 1. `## Active Goals` (coarse KV-Cache-friendly aging buckets: `<24h` static `YYYY-MM-DD`,
+///    `>=24h` `[STALE >24h]`, `>=48h` `[EXPIRING >48h]`).
+/// 2. `## Recent Handoff` (`HANDOFF.md`, capped at 2 KB).
+/// 3. `## Retired Sessions & Topics` (0-LLM `<800 B` meta-memory pointer index).
+/// 4. `## Current MEMORY.md` (<=8KB full, 8–16KB soft note, >16KB preserves `<!-- PINNED -->` + newest tail).
 pub fn build_bot_state_context(
     open_goals: &[BotGoal],
-    rollover_recap: &[BotMessage],
+    handoff_md: &str,
+    meta_index: &str,
     memory_md: &str,
+    now_unix: i64,
 ) -> String {
     let mut out = String::new();
 
@@ -2213,7 +2297,17 @@ pub fn build_bot_state_context(
         out.push_str("## Active Goals\n");
         let mut goals_buf = String::new();
         for g in open {
-            let mut line = format!("- `{}` [{}] {}", g.id, g.status.as_str(), g.title);
+            let age_secs = now_unix.saturating_sub(g.updated_at_unix).max(0);
+            let date_iso = workbench_proto::unix_secs_to_rfc3339(g.updated_at_unix);
+            let date_day = date_iso.get(..10).unwrap_or(date_iso.as_str());
+            let age_tag = if age_secs >= 48 * 3600 {
+                format!(" [EXPIRING >48h · {date_day}]")
+            } else if age_secs >= 24 * 3600 {
+                format!(" [STALE >24h · {date_day}]")
+            } else {
+                format!(" ({date_day})")
+            };
+            let mut line = format!("- `{}` [{}]{} {}", g.id, g.status.as_str(), age_tag, g.title);
             if !g.desired_state.trim().is_empty() {
                 line.push_str(&format!(" | done when: {}", g.desired_state.trim()));
             }
@@ -2233,45 +2327,61 @@ pub fn build_bot_state_context(
         out.push_str(&goals_buf);
     }
 
-    if !rollover_recap.is_empty() {
+    let trimmed_handoff = handoff_md.trim();
+    if !trimmed_handoff.is_empty() {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str("## Recent Conversation Before Session Roll-over\n");
-        for m in rollover_recap {
-            let speaker = match m.kind {
-                BotMessageKind::Proactive => "Bot (say)",
-                BotMessageKind::Rollover => continue,
-            };
-            let snippet = truncate_utf8(m.text.trim(), 400).replace('\n', " ");
-            out.push_str(&format!("- **{speaker}**: {snippet}\n"));
+        out.push_str("## Recent Handoff\n");
+        if trimmed_handoff.len() > crate::bot_memory::MAX_HANDOFF_CONTEXT_BYTES {
+            out.push_str(crate::bot_memory::truncate_utf8_bytes(
+                trimmed_handoff,
+                crate::bot_memory::MAX_HANDOFF_CONTEXT_BYTES,
+            ));
+            out.push_str("\n...[HANDOFF.md truncated at 2 KB]\n");
+        } else {
+            out.push_str(trimmed_handoff);
+            out.push('\n');
         }
     }
 
-    let trimmed_mem = memory_md.trim();
-    if !trimmed_mem.is_empty() {
+    let trimmed_meta = meta_index.trim();
+    if !trimmed_meta.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("## Retired Sessions & Topics\n");
+        out.push_str(trimmed_meta);
+        out.push('\n');
+    }
+
+    let formatted_mem = crate::bot_memory::format_memory_md_for_context(memory_md);
+    if !formatted_mem.trim().is_empty() {
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str("## Current MEMORY.md\n");
-        if trimmed_mem.len() > MAX_MEMORY_CONTEXT_BYTES {
-            let mut end = MAX_MEMORY_CONTEXT_BYTES;
-            while end > 0 && !trimmed_mem.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push_str(&trimmed_mem[..end]);
-            out.push_str("\n...[MEMORY.md truncated; read file directly for full contents]\n");
-        } else {
-            out.push_str(trimmed_mem);
-            out.push('\n');
-        }
+        out.push_str(&formatted_mem);
     }
     out
 }
 
+/// Convenience helper assembling the 4-section Tier-3 state block directly from [`BotStore`].
+pub fn build_bot_state_context_from_store(
+    store: &BotStore,
+    bot_id: &str,
+    now_unix: i64,
+) -> String {
+    let open_goals = store.list_goals(bot_id, true);
+    let handoff_md = store.read_handoff(bot_id);
+    let meta_index = crate::bot_memory::build_meta_memory_index(store, bot_id);
+    let memory_md = store.read_memory(bot_id);
+    build_bot_state_context(&open_goals, &handoff_md, &meta_index, &memory_md, now_unix)
+}
+
 /// Build the combined wakeup prompt block (legacy helper composing Tiers 1 + 2 + 3).
 pub fn build_bot_wakeup_context(spec: &BotSpec, memory_path: &Path, memory_md: &str) -> String {
-    build_bot_wakeup_context_with_goals(spec, memory_path, memory_md, &[], &[])
+    build_bot_wakeup_context_with_goals(spec, memory_path, memory_md, &[], "", "", now_unix_secs())
 }
 
 /// Build the combined wakeup prompt block composing Tiers 1 + 2 + 3.
@@ -2280,13 +2390,15 @@ pub fn build_bot_wakeup_context_with_goals(
     memory_path: &Path,
     memory_md: &str,
     open_goals: &[BotGoal],
-    rollover_recap: &[BotMessage],
+    handoff_md: &str,
+    meta_index: &str,
+    now_unix: i64,
 ) -> String {
     let mut parts = vec![
         build_bot_identity_context(spec, memory_path),
         build_bot_runtime_contract_prompt(),
     ];
-    let state = build_bot_state_context(open_goals, rollover_recap, memory_md);
+    let state = build_bot_state_context(open_goals, handoff_md, meta_index, memory_md, now_unix);
     if !state.trim().is_empty() {
         parts.push(state);
     }
@@ -2638,7 +2750,9 @@ mod tests {
             &store.memory_path("assistant"),
             "# Memory\n",
             &store.list_goals("assistant", true),
-            &[],
+            "",
+            "",
+            now,
         );
         assert!(ctx.contains("## Active Goals"));
         assert!(ctx.contains("Follow up reimbursement until paid"));
@@ -2680,9 +2794,6 @@ mod tests {
         let m4 = BotMessage::new("chief", BotMessageKind::Proactive, "Budget approved!");
         store.append_messages("chief", &[m1, m2, m3, m4]).unwrap();
         assert_eq!(store.list_messages("chief", 50).len(), 4);
-        let recap = store.recent_rollover_recap("chief", 4);
-        assert_eq!(recap.len(), 2);
-        assert_eq!(recap[0].text, "Track Q4 budget");
 
         // Legacy retired `archive_user` / `archive_assistant` lines in historical `messages.jsonl`
         // must be silently ignored without breaking reads or unread summaries.
@@ -2763,9 +2874,24 @@ mod tests {
 
         let mut g1 = BotGoal::new("Check build").unwrap();
         g1.desired_state = "CI passes".into();
-        let st1 = build_bot_state_context(&[g1.clone()], &[], "note v1");
-        let st2 = build_bot_state_context(&[g1], &[], "note v2");
-        assert_ne!(st1, st2);
+        let base_ts = g1.updated_at_unix;
+        // KV-Cache stability: within 24h, advancing `now_unix` by 6 hours produces byte-identical state!
+        let st1_a = build_bot_state_context(&[g1.clone()], "Handoff v1", "Retired idx", "note v1", base_ts + 60);
+        let st1_b = build_bot_state_context(&[g1.clone()], "Handoff v1", "Retired idx", "note v1", base_ts + 6 * 3600);
+        assert_eq!(st1_a, st1_b, "within 24h goal aging bucket must not churn KV cache");
+        assert!(st1_a.contains("## Active Goals"));
+        assert!(st1_a.contains("## Recent Handoff"));
+        assert!(st1_a.contains("## Retired Sessions & Topics"));
+        assert!(st1_a.contains("## Current MEMORY.md"));
+
+        // Coarse aging buckets: >24h -> [STALE >24h], >48h -> [EXPIRING >48h].
+        let st_stale = build_bot_state_context(&[g1.clone()], "", "", "note v1", base_ts + 25 * 3600);
+        assert!(st_stale.contains("[STALE >24h"));
+        let st_exp = build_bot_state_context(&[g1.clone()], "", "", "note v1", base_ts + 49 * 3600);
+        assert!(st_exp.contains("[EXPIRING >48h"));
+
+        let st2 = build_bot_state_context(&[g1], "", "", "note v2", base_ts + 60);
+        assert_ne!(st1_a, st2);
         assert!(st2.contains("Check build"));
         assert!(st2.contains("note v2"));
         // Runtime + identity stay byte-identical across memory/goal updates!
