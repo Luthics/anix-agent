@@ -696,9 +696,16 @@ export function App() {
     streamLive: clusterEvents.streamLive,
   });
 
-  // Track nodes that have emitted native `node_bots_changed` (`bots_gen`) frames over SSE so
-  // the legacy `node_sessions` fallback bridge skips them permanently without affecting older peers.
+  // Track nodes that support native `node_bots_changed` (`bots_gen`) from frame 0 (`cluster_init`
+  // `bots_gen_nodes`, `node_sessions.has_bots_gen`, or `node_bots_changed`) so the legacy
+  // `node_sessions` fallback bridge skips modern peers immediately while keeping older peers working.
   const botsGenCapableNodesRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (clusterEvents.botsGenNodes.length === 0) return;
+    for (const nodeId of clusterEvents.botsGenNodes) {
+      botsGenCapableNodesRef.current.add(nodeId);
+    }
+  }, [clusterEvents.botsGenNodes]);
 
   // Real-time cross-node Bot unread / activity sync pushed over `/api/cluster/events`.
   const lastBotsChangedSeqRef = useRef(0);
@@ -729,6 +736,9 @@ export function App() {
   useEffect(() => {
     const evt = clusterEvents.lastNodeSessionsUpdated;
     if (authRequired || !evt) return;
+    if (evt.hasBotsGen) {
+      botsGenCapableNodesRef.current.add(evt.nodeId);
+    }
     const nodeSessions = clusterEvents.sessionsByNode[evt.nodeId];
     const hasBotSession =
       Boolean(nodeSessions?.some((s) => s.source?.startsWith('bot:'))) ||
@@ -742,6 +752,7 @@ export function App() {
         hasBotSession,
         prevSyncAtMs: prevAt,
         nowMs: now,
+        eventHasBotsGen: evt.hasBotsGen,
       })
     ) {
       return;

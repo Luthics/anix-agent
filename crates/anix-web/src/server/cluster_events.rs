@@ -287,7 +287,16 @@ impl ClusterEventHub {
     }
 
     /// Update cached session list for `node_id` and broadcast `node_sessions` if it changed.
-    fn update_node_sessions(&self, node_id: &str, sessions: Vec<SessionListItem>) {
+    ///
+    /// When `has_bots_gen` is `true`, stamps `"has_bots_gen": true` into the SSE frame so
+    /// connected browsers immediately mark this node as `bots_gen`-capable on frame 0 and skip
+    /// the legacy `node_sessions -> /api/bots` polling bridge.
+    fn update_node_sessions(
+        &self,
+        node_id: &str,
+        sessions: Vec<SessionListItem>,
+        has_bots_gen: bool,
+    ) {
         let Ok(sessions_json) = serde_json::to_string(&sessions) else {
             return;
         };
@@ -307,11 +316,20 @@ impl ClusterEventHub {
             }
         };
         if changed && self.subscribers.load(Ordering::Acquire) > 0 {
-            let payload = serde_json::json!({
-                "type": "node_sessions",
-                "node_id": node_id,
-                "sessions": sessions,
-            })
+            let payload = if has_bots_gen {
+                serde_json::json!({
+                    "type": "node_sessions",
+                    "node_id": node_id,
+                    "sessions": sessions,
+                    "has_bots_gen": true,
+                })
+            } else {
+                serde_json::json!({
+                    "type": "node_sessions",
+                    "node_id": node_id,
+                    "sessions": sessions,
+                })
+            }
             .to_string();
             let _ = self.broadcast_tx.send(payload);
         }
@@ -378,6 +396,9 @@ impl ClusterEventHub {
                 .unwrap_or_else(|e| e.into_inner());
             guard.remove(node_id).is_some()
         };
+        if let Ok(mut bg) = self.cached_bots_gen.write() {
+            bg.remove(node_id);
+        }
         if removed && self.subscribers.load(Ordering::Acquire) > 0 {
             let payload = serde_json::json!({
                 "type": "node_offline",
@@ -412,6 +433,19 @@ impl ClusterEventHub {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|k, _| k == local_node_id);
+        if let Ok(mut bg) = self.cached_bots_gen.write() {
+            bg.retain(|k, _| k == local_node_id);
+        }
+    }
+
+    fn bots_gen_nodes_for(&self, local_id: &str) -> Vec<String> {
+        let mut nodes = vec![local_id.to_owned()];
+        if let Ok(guard) = self.cached_bots_gen.read() {
+            nodes.extend(guard.keys().cloned());
+        }
+        nodes.sort();
+        nodes.dedup();
+        nodes
     }
 
     fn local_node_id(state: &AppState) -> String {
@@ -455,10 +489,13 @@ impl ClusterEventHub {
             (Vec::new(), 0)
         };
 
+        let bots_gen_nodes = self.bots_gen_nodes_for(&local_id);
+
         serde_json::json!({
             "type": "cluster_init",
             "local_node_id": local_id,
             "sessions_by_node": sessions_by_node,
+            "bots_gen_nodes": bots_gen_nodes,
             "notifications": notifications,
             "unread_notifications": unread_notifications,
             "plugins_rev": self.plugins_rev(),
@@ -705,7 +742,7 @@ async fn run_local_sessions_watcher(
     if let Ok(list) =
         tokio::task::spawn_blocking(move || eng_init.list_sessions_filtered(false)).await
     {
-        hub.update_node_sessions(&local_node_id, list);
+        hub.update_node_sessions(&local_node_id, list, true);
     }
 
     loop {
@@ -732,7 +769,7 @@ async fn run_local_sessions_watcher(
         if let Ok(list) =
             tokio::task::spawn_blocking(move || eng_c.list_sessions_filtered(false)).await
         {
-            hub.update_node_sessions(&local_node_id, list);
+            hub.update_node_sessions(&local_node_id, list, true);
         }
     }
 }
@@ -784,7 +821,7 @@ where
         match tokio::time::timeout(Duration::from_secs(60), upstream_ws.next()).await {
             Ok(Some(Ok(TungMsg::Text(txt)))) => match parse_events_ws_text(txt.as_str()) {
                 Ok(Some((list, bots_gen))) => {
-                    hub.update_node_sessions(peer_id, list);
+                    hub.update_node_sessions(peer_id, list, bots_gen.is_some());
                     if let Some(bg) = bots_gen {
                         hub.notify_node_bots_changed(peer_id, bg);
                     }
@@ -937,7 +974,7 @@ async fn connect_and_watch_remote_events_ws(
                     };
                     match parse_events_ws_text(&text) {
                         Ok(Some((list, bots_gen))) => {
-                            hub.update_node_sessions(peer_id, list);
+                            hub.update_node_sessions(peer_id, list, bots_gen.is_some());
                             if let Some(bg) = bots_gen {
                                 hub.notify_node_bots_changed(peer_id, bg);
                             }
@@ -1019,7 +1056,7 @@ async fn run_remote_peer_session_watcher(
             if Instant::now() < until {
                 match fetch_remote_sessions_legacy_http(&hive, &peer_id, &mut legacy_etag).await {
                     Ok(Some(list)) => {
-                        hub.update_node_sessions(&peer_id, list);
+                        hub.update_node_sessions(&peer_id, list, false);
                     }
                     Ok(None) => {}
                     Err(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
@@ -1362,5 +1399,46 @@ mod tests {
         assert_eq!(sent_list.len(), 50);
         assert!(sent_list.iter().all(|item| item["read"] == false));
         assert!(sent_list[0]["id"] == "u-64");
+    }
+
+    #[test]
+    fn bots_gen_capability_propagates_via_init_list_and_node_sessions_and_cleans_on_offline() {
+        let hub = ClusterEventHub::new();
+        let mut rx = hub.broadcast_tx.subscribe();
+        hub.subscribers.store(1, Ordering::Release);
+
+        // Seed remote bots_gen (even initial 0/1 which suppresses `node_bots_changed` broadcast)
+        // and verify `bots_gen_nodes_for` returns local + cached modern peers sorted & deduped.
+        hub.notify_node_bots_changed("debian-dev", 0);
+        hub.notify_node_bots_changed("cdn-01", 1);
+        assert!(rx.try_recv().is_err(), "initial seed <= 1 stays quiet");
+        assert_eq!(
+            hub.bots_gen_nodes_for("cdn-01"),
+            vec!["cdn-01".to_owned(), "debian-dev".to_owned()]
+        );
+
+        // `update_node_sessions(..., true)` stamps `"has_bots_gen": true` into `node_sessions`.
+        hub.update_node_sessions("debian-dev", Vec::new(), true);
+        let raw_modern = rx.try_recv().expect("modern node_sessions frame");
+        let parsed_modern: serde_json::Value = serde_json::from_str(&raw_modern).unwrap();
+        assert_eq!(parsed_modern["type"], "node_sessions");
+        assert_eq!(parsed_modern["node_id"], "debian-dev");
+        assert_eq!(parsed_modern["has_bots_gen"], true);
+
+        // `update_node_sessions(..., false)` (legacy peer) omits `"has_bots_gen"`.
+        hub.update_node_sessions("luthicszhao-mb3", Vec::new(), false);
+        let raw_legacy = rx.try_recv().expect("legacy node_sessions frame");
+        let parsed_legacy: serde_json::Value = serde_json::from_str(&raw_legacy).unwrap();
+        assert_eq!(parsed_legacy["type"], "node_sessions");
+        assert_eq!(parsed_legacy["node_id"], "luthicszhao-mb3");
+        assert!(parsed_legacy.get("has_bots_gen").is_none());
+
+        // `remove_node_sessions` removes both cached sessions and cached `bots_gen` entry.
+        hub.remove_node_sessions("debian-dev");
+        let raw_off = rx.try_recv().expect("node_offline frame");
+        let parsed_off: serde_json::Value = serde_json::from_str(&raw_off).unwrap();
+        assert_eq!(parsed_off["type"], "node_offline");
+        assert_eq!(parsed_off["node_id"], "debian-dev");
+        assert_eq!(hub.bots_gen_nodes_for("cdn-01"), vec!["cdn-01".to_owned()]);
     }
 }

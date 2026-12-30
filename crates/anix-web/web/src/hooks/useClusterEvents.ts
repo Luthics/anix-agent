@@ -8,6 +8,7 @@ interface ClusterInitEvent {
   type: 'cluster_init';
   local_node_id?: string;
   sessions_by_node?: Record<string, SessionListItem[]>;
+  bots_gen_nodes?: string[];
   notifications?: NotificationRecordDto[];
   unread_notifications?: number;
   plugins_rev?: number;
@@ -18,6 +19,7 @@ interface NodeSessionsEvent {
   type: 'node_sessions';
   node_id: string;
   sessions: SessionListItem[];
+  has_bots_gen?: boolean;
 }
 
 interface NodeOfflineEvent {
@@ -77,6 +79,7 @@ export function useClusterEvents(enabled = true) {
   const [status, setStatus] = useState<ClusterEventsStatus>('connecting');
   const [localNodeId, setLocalNodeId] = useState<string | null>(null);
   const [sessionsByNode, setSessionsByNode] = useState<Record<string, SessionListItem[]>>({});
+  const [botsGenNodes, setBotsGenNodes] = useState<string[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecordDto[] | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState<number>(0);
   const [pluginsRev, setPluginsRev] = useState<number>(0);
@@ -96,6 +99,7 @@ export function useClusterEvents(enabled = true) {
   const [lastNodeSessionsUpdated, setLastNodeSessionsUpdated] = useState<{
     seq: number;
     nodeId: string;
+    hasBotsGen: boolean;
   } | null>(null);
   const [lastStoreChanged, setLastStoreChanged] = useState<{
     seq: number;
@@ -148,6 +152,13 @@ export function useClusterEvents(enabled = true) {
             if (parsed.sessions_by_node && typeof parsed.sessions_by_node === 'object') {
               setSessionsByNode(parsed.sessions_by_node);
             }
+            if (Array.isArray(parsed.bots_gen_nodes)) {
+              setBotsGenNodes(
+                parsed.bots_gen_nodes.filter(
+                  (id): id is string => typeof id === 'string' && id.length > 0,
+                ),
+              );
+            }
             if (Array.isArray(parsed.notifications)) {
               setNotifications(parsed.notifications);
               setUnreadNotifications(
@@ -175,6 +186,7 @@ export function useClusterEvents(enabled = true) {
               setLastNodeSessionsUpdated({
                 seq: nodeSessionsSeqRef.current,
                 nodeId: parsed.node_id,
+                hasBotsGen: parsed.has_bots_gen === true,
               });
             }
             break;
@@ -295,6 +307,7 @@ export function useClusterEvents(enabled = true) {
     streamUnsupported: status === 'unsupported',
     localNodeId,
     sessionsByNode,
+    botsGenNodes,
     notifications,
     unreadNotifications,
     pluginsRev,

@@ -47,13 +47,15 @@ export interface LegacyBotSessionsBridgeInput {
   hasBotSession: boolean;
   prevSyncAtMs: number;
   nowMs: number;
+  /** True when the incoming `node_sessions` SSE frame itself advertised `has_bots_gen: true`. */
+  eventHasBotsGen?: boolean;
 }
 
 /**
  * Decide whether a `node_sessions` SSE frame should trigger the legacy `/api/bots`
- * refresh bridge. Once a node has emitted any `node_bots_changed` frame (`bots_gen`),
- * it is registered in `botsGenCapableNodes` and skipped permanently so routine session
- * ticks never duplicate `/api/bots` traffic; older daemons remain seamlessly supported.
+ * refresh bridge. Once a node advertises `bots_gen` capability (via `cluster_init.bots_gen_nodes`,
+ * `node_sessions.has_bots_gen`, or `node_bots_changed`), it is skipped from frame 0 so routine
+ * session ticks never duplicate `/api/bots` traffic; older daemons remain seamlessly supported.
  */
 export function shouldRunLegacyBotSessionsBridge({
   nodeId,
@@ -61,8 +63,9 @@ export function shouldRunLegacyBotSessionsBridge({
   hasBotSession,
   prevSyncAtMs,
   nowMs,
+  eventHasBotsGen = false,
 }: LegacyBotSessionsBridgeInput): boolean {
-  if (!nodeId || botsGenCapableNodes.has(nodeId)) return false;
+  if (!nodeId || eventHasBotsGen || botsGenCapableNodes.has(nodeId)) return false;
   if (!hasBotSession) return false;
   return nowMs - prevSyncAtMs >= LEGACY_BOT_SESSIONS_BRIDGE_THROTTLE_MS;
 }

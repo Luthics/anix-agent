@@ -2481,6 +2481,10 @@ async fn cluster_events_sse_and_events_ws_push_live_sessions_and_plugin_reloads(
         init_str.contains("\"type\":\"cluster_init\""),
         "expected cluster_init frame, got: {init_str}"
     );
+    assert!(
+        init_str.contains("\"bots_gen_nodes\":[\"local\"]"),
+        "expected frame-0 bots_gen_nodes in cluster_init, got: {init_str}"
+    );
 
     // Trigger local IPC plugin reload -> SSE receives `plugins_changed` with rev=1!
     let reload_resp = app

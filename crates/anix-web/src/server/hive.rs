@@ -1402,7 +1402,9 @@ async fn run_hive_stream_supervisor(hub: Arc<HiveStreamHub>, shared: Option<Arc<
             }
             idle_deadline = None;
 
-            let should_crawl = if need_immediate_crawl {
+            let should_crawl = if need_immediate_crawl
+                || (shared.is_some() && hub.latest_json().is_none())
+            {
                 need_immediate_crawl = false;
                 true
             } else if let Some(ref mut lrx) = local_rx {
@@ -1811,5 +1813,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(140)).await;
         assert!(!hub.is_supervisor_running());
         assert!(hub.latest_json().is_none());
+    }
+
+    #[tokio::test]
+    async fn hive_stream_hub_reconnecting_within_idle_grace_when_cache_empty_sees_cold_state() {
+        let hub = Arc::new(HiveStreamHub::with_idle_grace(Duration::from_millis(120)));
+
+        // Tab 1 connects and disconnects before the first crawl populated `latest_snapshot`.
+        let (_rx1, guard1, init1) = hub.subscribe(None);
+        assert!(init1.is_none());
+        assert!(hub.is_supervisor_running());
+        drop(guard1);
+        assert_eq!(hub.subscriber_count(), 0);
+
+        // Within idle_grace, supervisor is still alive and cache is still None.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(hub.is_supervisor_running());
+        assert!(hub.latest_json().is_none());
+
+        // Tab 2 reconnects within idle_grace: supervisor stays alive and receives next publish
+        // immediately without waiting for the 45s heartbeat.
+        let (mut rx2, guard2, init2) = hub.subscribe(None);
+        assert!(init2.is_none());
+        assert_eq!(hub.subscriber_count(), 1);
+        assert!(hub.is_supervisor_running());
+
+        let v = sample_mesh_view(2_000, 200, 15.0);
+        assert!(hub.publish_if_changed(&v));
+        let frame = rx2.try_recv().expect("tab2 receives immediate cold-crawl publish");
+        assert!(frame.contains("\"debian-dev\""));
+
+        drop(guard2);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!hub.is_supervisor_running());
     }
 }

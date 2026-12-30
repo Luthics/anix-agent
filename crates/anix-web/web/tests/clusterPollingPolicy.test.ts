@@ -43,7 +43,7 @@ describe('clusterPollingPolicy', () => {
     const capable = new Set<string>(['debian-dev', 'cdn-01']);
     const t0 = 100_000;
 
-    // Modern node registered via `node_bots_changed` is permanently skipped.
+    // Modern node registered via `cluster_init.bots_gen_nodes` or `node_bots_changed` is skipped from frame 0.
     expect(
       shouldRunLegacyBotSessionsBridge({
         nodeId: 'debian-dev',
@@ -51,6 +51,18 @@ describe('clusterPollingPolicy', () => {
         hasBotSession: true,
         prevSyncAtMs: 0,
         nowMs: t0,
+      }),
+    ).toBe(false);
+
+    // Modern node advertising `has_bots_gen: true` directly on its first `node_sessions` frame is also skipped immediately.
+    expect(
+      shouldRunLegacyBotSessionsBridge({
+        nodeId: 'vm-0-2-centos',
+        botsGenCapableNodes: new Set<string>(),
+        hasBotSession: true,
+        prevSyncAtMs: 0,
+        nowMs: t0,
+        eventHasBotsGen: true,
       }),
     ).toBe(false);
 
