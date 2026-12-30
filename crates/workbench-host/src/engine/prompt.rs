@@ -397,10 +397,11 @@ impl WorkbenchEngine {
             };
 
             let sess = guard.host.session_mut(&canonical_id).unwrap();
+            let is_dreamer = sess.meta.source.as_deref() == Some("system:dreamer");
             let mut meta_ctx_dirty = false;
             let mut ctx_blocks: Vec<String> = Vec::new();
-            let should_discover_plugins =
-                !mentions.is_empty() || (wid == "main" && !sess.meta.is_automated_subsession());
+            let should_discover_plugins = !is_dreamer
+                && (!mentions.is_empty() || (wid == "main" && !sess.meta.is_automated_subsession()));
             let discovered_plugins = if should_discover_plugins {
                 discover_plugins(&plugins_dir)
             } else {
@@ -409,6 +410,7 @@ impl WorkbenchEngine {
 
             if is_human
                 && wid == "main"
+                && !is_dreamer
                 && !sess.meta.is_automated_subsession()
                 && sess.meta.workflow_run_id.is_none()
             {
@@ -450,6 +452,7 @@ impl WorkbenchEngine {
             //   Tier 2: `bot:<id>:identity` (hash-gated on name/description/instructions/memory_path)
             //   Tier 3: `bot:<id>:state` (hash-gated on dynamic Goals + MEMORY.md + rollover recap)
             if wid == "main"
+                && !is_dreamer
                 && let Some(bot_id) = sess
                     .meta
                     .source
@@ -519,7 +522,7 @@ impl WorkbenchEngine {
 
             // 2c. Passive plugin discovery (`core:anix-plugins`, once per root session, versioned
             //     by catalog hash) + opt-in `manifest.auto_context` bounded SKILL.md injection.
-            if wid == "main" && !sess.meta.is_automated_subsession() {
+            if wid == "main" && !is_dreamer && !sess.meta.is_automated_subsession() {
                 if let Some(catalog) = build_plugins_catalog_context(&discovered_plugins) {
                     let hash = context_content_hash(&catalog);
                     if let Some(block) = apply_incremental_context(

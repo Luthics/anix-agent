@@ -838,6 +838,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         // 1. Direct local IPC (`host.web.sock`, MCP/CLI) without `x-anix-ingress: human` -> Agent.
@@ -1092,6 +1094,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         let bot_store = BotStore::open(tmp.join("bots"));
@@ -1549,6 +1553,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let app = build_router(state);
 
@@ -1775,6 +1781,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         let store = BotStore::open(tmp.join("bots"));
@@ -2190,6 +2198,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let app = build_router(state.clone());
 
@@ -2407,6 +2417,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         // 1. Verify `filter_server_event_for_view(..., BotPure)` forwards Error notices while
@@ -2606,6 +2618,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         let bot_store = workbench_core::bots::BotStore::open(tmp.join("bots"));
@@ -2847,6 +2861,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         let resp = super::plugins::api_list_plugins_in_dir(
@@ -3129,6 +3145,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         let store = BotStore::open(bots_dir.clone());
@@ -3543,6 +3561,8 @@ mod light_node_tests {
             )),
             cluster_events: Arc::new(ClusterEventHub::new()),
             hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let store = BotStore::open(bots_dir.clone());
 
@@ -3669,6 +3689,396 @@ mod light_node_tests {
                 None => std::env::remove_var("ANIX_BOTS_DIR"),
             }
         }
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bot_dream_light_deep_rollover_preemption_and_admin_authz() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use workbench_core::bot_dream::{
+            BotDreamMode, load_dream_state,
+        };
+        use workbench_core::bot_memory::read_dag_nodes;
+        use workbench_core::bots::{BotMessage, BotMessageKind, BotSpec, BotStore};
+        use workbench_host::EngineConfig;
+        use workbench_proto::ApprovalPolicy;
+        use super::bot_dream_runner::{
+            DreamBotRequest, DreamCancelToken, DreamExecError, DreamRunOptions, DreamerExecutor,
+            dream_bot_in_store, get_bot_dream_status_in_store, preempt_bot_dream,
+            run_bot_dream_with_executor,
+        };
+
+        struct MockDreamExecutor {
+            reply: Result<String, DreamExecError>,
+            wait_for_cancel: bool,
+            started_notify: Option<Arc<tokio::sync::Notify>>,
+        }
+
+        impl DreamerExecutor for MockDreamExecutor {
+            fn execute<'a>(
+                &'a self,
+                _state: &'a AppState,
+                _bot: &'a BotSpec,
+                _prompt: &'a str,
+                cancel: &'a DreamCancelToken,
+                _dreamer_sid_slot: &'a Arc<StdMutex<Option<String>>>,
+            ) -> Pin<Box<dyn Future<Output = Result<String, DreamExecError>> + Send + 'a>> {
+                Box::pin(async move {
+                    if let Some(ref n) = self.started_notify {
+                        n.notify_one();
+                    }
+                    if self.wait_for_cancel {
+                        cancel.cancelled().await;
+                        return Err(DreamExecError::Cancelled);
+                    }
+                    self.reply.clone()
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-dream-e2e-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let work_dir = tmp.join("work");
+        let bots_dir = tmp.join("bots");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&bots_dir).unwrap();
+        let dummy_anix = tmp.join("dummy-anix");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &dummy_anix,
+                "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 2\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&dummy_anix).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&dummy_anix, perms).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::fs::write(&dummy_anix, "").unwrap();
+        }
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: work_dir.clone(),
+            anix_bin: Some(dummy_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Auto),
+        })
+        .expect("start engine");
+
+        let state = AppState {
+            engine: engine.clone(),
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
+            plugin_caps: Arc::new(crate::plugin_caps::PluginCapabilitySync::new(
+                engine.plugins_dir(),
+                engine.plugin_permissions_path(),
+                engine.peer_store_dir(),
+                None,
+                None,
+            )),
+            cluster_events: Arc::new(ClusterEventHub::new()),
+            hive_stream: Arc::new(HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let store = BotStore::open(bots_dir.clone());
+
+        let s1 = engine
+            .create_session(workbench_proto::CreateSessionRequest {
+                cwd: Some(work_dir.display().to_string()),
+                source: Some("bot:dreambot".to_owned()),
+                title: Some("[bot] Dream Bot".to_owned()),
+                background: true,
+                muted_in_sidebar: true,
+                model: None,
+                provider: None,
+                effort: None,
+                acp_profile: None,
+                acp_resume_session: None,
+                policy: Some(ApprovalPolicy::Auto),
+                acp_mode: None,
+                parent_session_id: None,
+                parent_node: None,
+                parent_bot_id: None,
+                goal_id: None,
+                delegated_by: None,
+                workspace_mode: None,
+                worktree_branch: None,
+                worktree_repo_root: None,
+                workflow_run_id: None,
+                workflow_step_key: None,
+            })
+            .expect("create initial bot session");
+
+        let mut bot = BotSpec::new("dreambot", "Dream Bot").unwrap();
+        bot.binding.cwd = Some(work_dir.clone());
+        bot.session_id = Some(s1.session_id.clone());
+        store.save(&bot).unwrap();
+        store
+            .write_memory(
+                "dreambot",
+                "# Memory\n<!-- PINNED:START -->\n- Rule A\n<!-- PINNED:END -->\nInitial note.\n",
+            )
+            .unwrap();
+        let mut msg = BotMessage::new("dreambot", BotMessageKind::Proactive, "Completed setup.");
+        msg.session_id = Some(s1.session_id.clone());
+        store.append_message(&msg).unwrap();
+
+        // 1. Non-admin POST /api/bots/{id}/dream -> 403 Forbidden.
+        let non_admin = hive_auth::Principal::User {
+            issuer: "https://idp.example".into(),
+            subject: "u-viewer".into(),
+            email: Some("viewer@example.com".into()),
+            display_name: "Viewer".into(),
+            roles: vec!["viewer".into()],
+            org: None,
+            trust_domain: "external".into(),
+            provider: "oidc".into(),
+        };
+        let noop_exec: Arc<dyn DreamerExecutor> = Arc::new(MockDreamExecutor {
+            reply: Ok("{}".into()),
+            wait_for_cancel: false,
+            started_notify: None,
+        });
+        let resp_403 = dream_bot_in_store(
+            state.clone(),
+            store.clone(),
+            non_admin,
+            "dreambot".into(),
+            DreamBotRequest {
+                mode: Some("light".into()),
+                dry_run: Some(true),
+                rollover: None,
+                force: None,
+            },
+            Arc::clone(&noop_exec),
+        )
+        .await;
+        assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+
+        // 2. Admin dry_run -> 200 OK with 0-LLM signal bundle.
+        let resp_dry = dream_bot_in_store(
+            state.clone(),
+            store.clone(),
+            hive_auth::Principal::LocalOwner,
+            "dreambot".into(),
+            DreamBotRequest {
+                mode: Some("auto".into()),
+                dry_run: Some(true),
+                rollover: None,
+                force: None,
+            },
+            Arc::clone(&noop_exec),
+        )
+        .await;
+        assert_eq!(resp_dry.status(), StatusCode::OK);
+        let dry_bytes = axum::body::to_bytes(resp_dry.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let dry_json: serde_json::Value = serde_json::from_slice(&dry_bytes).unwrap();
+        assert_eq!(dry_json["status"], "dry_run");
+        assert_eq!(dry_json["signal"]["new_bot_messages"], 1);
+
+        // 3. Light Dream end-to-end with Mock Dreamer: commits MEMORY.md, topic file, snapshot & state.
+        let light_json = serde_json::json!({
+            "summary": "Consolidated setup notes into topic file",
+            "memory_md": "# Memory\n<!-- PINNED:START -->\n- Rule A\n<!-- PINNED:END -->\n- See `memory/setup.md`.\n",
+            "memory_topics": [{"filename": "setup.md", "content": "# Setup\nCompleted setup cleanly.\n", "delete": false}],
+            "handoff_md": null,
+            "goal_updates": []
+        })
+        .to_string();
+        let light_exec: Arc<dyn DreamerExecutor> = Arc::new(MockDreamExecutor {
+            reply: Ok(light_json.clone()),
+            wait_for_cancel: false,
+            started_notify: None,
+        });
+        let light_out = run_bot_dream_with_executor(
+            state.clone(),
+            store.clone(),
+            "dreambot".into(),
+            DreamRunOptions {
+                requested_mode: Some(BotDreamMode::Light),
+                dry_run: false,
+                auto_rollover: false,
+                force: false,
+            },
+            light_exec,
+        )
+        .await
+        .expect("light dream ok");
+        assert!(light_out.ok);
+        assert_eq!(light_out.status, "applied");
+        assert!(light_out.report.as_ref().unwrap().applied_memory_md);
+        assert_eq!(
+            light_out.report.as_ref().unwrap().written_topics,
+            vec!["setup.md"]
+        );
+        assert!(store.memory_topics_dir("dreambot").join("setup.md").is_file());
+        let st_after_light = load_dream_state(&store, "dreambot");
+        assert_eq!(
+            st_after_light.last_summary.as_deref(),
+            Some("Consolidated setup notes into topic file")
+        );
+        assert_eq!(st_after_light.consecutive_failures, 0);
+
+        // 4. Deep Dream WITHOUT handoff_md -> aborts rollover & sets exponential backoff.
+        let bad_deep_exec: Arc<dyn DreamerExecutor> = Arc::new(MockDreamExecutor {
+            reply: Ok(serde_json::json!({
+                "summary": "Missing handoff",
+                "memory_md": null,
+                "memory_topics": [],
+                "handoff_md": null,
+                "goal_updates": []
+            })
+            .to_string()),
+            wait_for_cancel: false,
+            started_notify: None,
+        });
+        let bad_deep = run_bot_dream_with_executor(
+            state.clone(),
+            store.clone(),
+            "dreambot".into(),
+            DreamRunOptions {
+                requested_mode: Some(BotDreamMode::Deep),
+                dry_run: false,
+                auto_rollover: true,
+                force: true,
+            },
+            bad_deep_exec,
+        )
+        .await
+        .expect("deep failure returns structured outcome");
+        assert!(!bad_deep.ok);
+        assert_eq!(bad_deep.status, "failed");
+        assert!(bad_deep.rollover.is_none());
+        assert_eq!(
+            store.load("dreambot").unwrap().session_id.as_deref(),
+            Some(s1.session_id.as_str())
+        );
+        let st_after_fail = load_dream_state(&store, "dreambot");
+        assert_eq!(st_after_fail.consecutive_failures, 1);
+        assert!(st_after_fail.backoff_until_unix > workbench_proto::now_unix_secs());
+
+        // 5. Deep Dream WITH handoff_md -> writes HANDOFF.md, rolls over to fresh session & writes dag.jsonl!
+        let deep_exec: Arc<dyn DreamerExecutor> = Arc::new(MockDreamExecutor {
+            reply: Ok(serde_json::json!({
+                "summary": "Completed Phase 1 and prepared clean handoff",
+                "memory_md": null,
+                "memory_topics": [],
+                "handoff_md": "## Next Shift\n- Continue Phase 2 verification.\n",
+                "goal_updates": []
+            })
+            .to_string()),
+            wait_for_cancel: false,
+            started_notify: None,
+        });
+        let deep_out = run_bot_dream_with_executor(
+            state.clone(),
+            store.clone(),
+            "dreambot".into(),
+            DreamRunOptions {
+                requested_mode: Some(BotDreamMode::Deep),
+                dry_run: false,
+                auto_rollover: true,
+                force: true,
+            },
+            deep_exec,
+        )
+        .await
+        .expect("deep dream ok");
+        assert!(deep_out.ok);
+        assert_eq!(deep_out.status, "rolled_over");
+        let roll = deep_out.rollover.as_ref().expect("rollover outcome");
+        assert_eq!(roll.previous_session_id.as_deref(), Some(s1.session_id.as_str()));
+        assert_ne!(roll.session_id, s1.session_id);
+        assert!(store.read_handoff("dreambot").contains("Continue Phase 2 verification"));
+        let dag_nodes = read_dag_nodes(&store, "dreambot");
+        assert!(
+            dag_nodes.iter().any(|n| n.session_id.as_deref() == Some(s1.session_id.as_str())
+                && n.summary.contains("Completed Phase 1 and prepared clean handoff")),
+            "expected retired session dag node with Dreamer summary, got {dag_nodes:?}"
+        );
+        let st_after_deep = load_dream_state(&store, "dreambot");
+        assert_eq!(st_after_deep.consecutive_failures, 0);
+        assert!(st_after_deep.last_rollover_at_unix > 0);
+        assert_eq!(
+            st_after_deep.last_dream_session_id.as_deref(),
+            Some(roll.session_id.as_str())
+        );
+
+        // 6. Human preemption cancels in-flight Dreamer in 0ms without writing disk or bumping failures.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let slow_exec: Arc<dyn DreamerExecutor> = Arc::new(MockDreamExecutor {
+            reply: Ok(light_json),
+            wait_for_cancel: true,
+            started_notify: Some(Arc::clone(&started)),
+        });
+        let st_clone = state.clone();
+        let store_clone = store.clone();
+        let mem_before_preempt = store.read_memory("dreambot");
+        let handle = tokio::spawn(async move {
+            run_bot_dream_with_executor(
+                st_clone,
+                store_clone,
+                "dreambot".into(),
+                DreamRunOptions {
+                    requested_mode: Some(BotDreamMode::Light),
+                    dry_run: false,
+                    auto_rollover: false,
+                    force: true,
+                },
+                slow_exec,
+            )
+            .await
+        });
+        started.notified().await;
+        preempt_bot_dream(&state, "dreambot");
+        let preempt_out = handle.await.unwrap().expect("preempted cleanly");
+        assert!(preempt_out.ok);
+        assert_eq!(preempt_out.status, "preempted");
+        assert_eq!(store.read_memory("dreambot"), mem_before_preempt);
+        assert_eq!(load_dream_state(&store, "dreambot").consecutive_failures, 0);
+
+        // 7. GET /api/bots/{id}/dream-status returns dream_state, policy, metrics, running=false.
+        let st_resp = get_bot_dream_status_in_store(
+            &state,
+            &store,
+            &hive_auth::Principal::LocalOwner,
+            "dreambot",
+        );
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_bytes = axum::body::to_bytes(st_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let st_json: serde_json::Value = serde_json::from_slice(&st_bytes).unwrap();
+        assert_eq!(st_json["running"], false);
+        assert_eq!(st_json["policy"]["rollover_token_threshold"], 380_000);
+        assert_eq!(
+            st_json["dream_state"]["last_summary"],
+            "Completed Phase 1 and prepared clean handoff"
+        );
+
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }

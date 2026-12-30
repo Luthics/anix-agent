@@ -276,6 +276,21 @@ pub struct RecoverSessionOutcome {
     pub retried: bool,
 }
 
+/// Lightweight idle, context-token, and `/compact` capability metrics for a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionIdleMetrics {
+    pub busy: bool,
+    pub compacting: bool,
+    pub pending_approvals_count: usize,
+    pub pending_elicitations_count: usize,
+    pub last_context_tokens: Option<u64>,
+    pub last_context_max_tokens: Option<u64>,
+    pub turn_count: u32,
+    pub created_at_unix: i64,
+    pub last_activity_unix: i64,
+    pub supports_compact: bool,
+}
+
 /// Walk backwards from the tail of a Bot session's timeline to find an unanswered human
 /// `UserMessage` (returns `None` if a `BotSay` or `BotRollover` already appeared more recently).
 fn find_unanswered_trailing_human_prompt(
@@ -1989,6 +2004,10 @@ impl WorkbenchEngine {
             };
 
             if let Some(sess) = guard.host.session_mut(&target_session_id) {
+                if sess.meta.source.as_deref() == Some("system:dreamer") {
+                    pending.deny("read-only system:dreamer session cannot execute tools");
+                    return;
+                }
                 sess.touch_activity(Instant::now(), true, true);
                 if sess.take_meta_dirty() && sess.persisted {
                     deferred_meta = Some((sess.session_dir.clone(), sess.meta.clone()));
@@ -2056,6 +2075,10 @@ impl WorkbenchEngine {
             };
 
             if let Some(sess) = guard.host.session_mut(&target_session_id) {
+                if sess.meta.source.as_deref() == Some("system:dreamer") {
+                    pending.cancel();
+                    return;
+                }
                 sess.touch_activity(Instant::now(), true, true);
                 if sess.take_meta_dirty() && sess.persisted {
                     deferred_meta = Some((sess.session_dir.clone(), sess.meta.clone()));
@@ -2732,6 +2755,11 @@ impl WorkbenchEngine {
             let mut seen: HashSet<String> = HashSet::new();
             for sid in guard.host.open_session_ids() {
                 if let Some(sess) = guard.host.session(sid) {
+                    if sess.meta.source.as_deref() == Some("system:dreamer") {
+                        open_dirs.insert(sess.session_dir.clone());
+                        seen.insert(sess.meta.id.clone());
+                        continue;
+                    }
                     let is_busy = sess.any_worker_busy();
                     let has_apr = !sess.approvals.is_empty();
                     let has_elc = !sess.elicitations.is_empty();
@@ -2822,6 +2850,9 @@ impl WorkbenchEngine {
         };
 
         for item in store.list_all_sessions_skip_dirs(&open_dirs) {
+            if item.meta.source.as_deref() == Some("system:dreamer") {
+                continue;
+            }
             if !seen.insert(item.meta.id.clone()) {
                 continue;
             }
@@ -4068,6 +4099,178 @@ impl WorkbenchEngine {
                         || w.has_pending_inbox_prompts())
             });
         (alive, busy)
+    }
+
+    /// Inspect lightweight idle, context-token, and `/compact` capability metrics for a session
+    /// (live in-memory when open, falling back to `meta.json` on disk without loading the WAL).
+    pub fn session_idle_metrics(&self, session_id: &str) -> Option<SessionIdleMetrics> {
+        let now_unix = workbench_proto::now_unix_secs();
+        let now_inst = Instant::now();
+        {
+            let guard = self.lock_inner();
+            if let Some(sess) = guard.host.session(session_id) {
+                let busy = sess.any_worker_busy()
+                    || sess.workers.values().any(|w| {
+                        w.handle.alive
+                            && (!w.active_tools.is_empty()
+                                || !w.background_tasks.is_empty()
+                                || w.has_pending_inbox_prompts())
+                    });
+                let compacting = sess.workers.values().any(|w| w.compacting);
+                let pending_approvals_count = sess.approvals.len();
+                let pending_elicitations_count = sess.elicitations.len();
+                let st = sess.focused();
+                let last_context_tokens = st
+                    .and_then(|w| w.handle.context.map(|c| c.tokens))
+                    .or_else(|| sess.seeded_acp_context.map(|c| c.tokens))
+                    .or(sess.meta.last_context_tokens);
+                let last_context_max_tokens = st
+                    .and_then(|w| {
+                        w.handle
+                            .context
+                            .filter(|c| c.max_tokens > 0)
+                            .map(|c| u64::from(c.max_tokens))
+                    })
+                    .or_else(|| {
+                        sess.seeded_acp_context
+                            .filter(|c| c.max_tokens > 0)
+                            .map(|c| u64::from(c.max_tokens))
+                    })
+                    .or_else(|| {
+                        sess.meta
+                            .last_context_max_tokens
+                            .filter(|m| *m > 0)
+                            .map(u64::from)
+                    })
+                    .or_else(|| (sess.draft_max_tokens > 0).then(|| u64::from(sess.draft_max_tokens)));
+                let turn_count = sess.effective_turn_count().min(u32::MAX as usize) as u32;
+                let created_at_unix =
+                    workbench_proto::parse_rfc3339_unix(&sess.meta.created_at).unwrap_or(0);
+                let mut last_activity_unix =
+                    workbench_proto::parse_rfc3339_unix(&sess.meta.updated_at)
+                        .unwrap_or(created_at_unix);
+                for w in sess.workers.values() {
+                    let age = now_inst
+                        .saturating_duration_since(w.last_activity_at)
+                        .as_secs() as i64;
+                    let w_unix = now_unix.saturating_sub(age);
+                    if w_unix > last_activity_unix {
+                        last_activity_unix = w_unix;
+                    }
+                }
+                return Some(SessionIdleMetrics {
+                    busy,
+                    compacting,
+                    pending_approvals_count,
+                    pending_elicitations_count,
+                    last_context_tokens,
+                    last_context_max_tokens,
+                    turn_count,
+                    created_at_unix,
+                    last_activity_unix,
+                    supports_compact: sess.capabilities.supports_compact,
+                });
+            }
+        }
+        let (_, meta) = self.session_meta_on_disk_or_open(session_id)?;
+        let created_at_unix = workbench_proto::parse_rfc3339_unix(&meta.created_at).unwrap_or(0);
+        let last_activity_unix =
+            workbench_proto::parse_rfc3339_unix(&meta.updated_at).unwrap_or(created_at_unix);
+        let turn_count = meta
+            .completion_seq
+            .max(meta.reply_seq)
+            .min(u32::MAX as u64) as u32;
+        Some(SessionIdleMetrics {
+            busy: false,
+            compacting: false,
+            pending_approvals_count: 0,
+            pending_elicitations_count: 0,
+            last_context_tokens: meta.last_context_tokens,
+            last_context_max_tokens: meta
+                .last_context_max_tokens
+                .filter(|m| *m > 0)
+                .map(u64::from),
+            turn_count,
+            created_at_unix,
+            last_activity_unix,
+            supports_compact: meta.acp_profile.is_none(),
+        })
+    }
+
+    /// Programmatically trigger native `/compact` (`Anix-Control: compact`) on a session's main
+    /// worker, reusing the exact same codepath as `ClientCommand::Compact`.
+    pub fn trigger_session_compact(&self, session_id: &str) -> Result<(), String> {
+        let canonical_id = self.ensure_session_loaded(session_id)?;
+        self.compact_session_inner(canonical_id, None)
+    }
+
+    fn compact_session_inner(
+        &self,
+        session_id: String,
+        worker_id: Option<String>,
+    ) -> Result<(), String> {
+        let mut to_emit = Vec::new();
+        {
+            let mut guard = self.lock_inner();
+            let Some(sess) = guard.host.session(&session_id) else {
+                return Err(format!("session `{session_id}` not open"));
+            };
+            if !sess.capabilities.supports_compact {
+                return Err(
+                    "compact is not supported by this backend (requires native `anix` or an ACP backend advertising `/compact`)"
+                        .into(),
+                );
+            }
+            let is_acp = sess.capabilities.is_acp();
+            let wid = worker_id.unwrap_or_else(|| sess.focused_worker.clone());
+            if wid == "main" {
+                if !sess.persisted || (!is_acp && !sess.meta.active_wal.is_file()) {
+                    return Err("nothing to compact yet — send a prompt first".into());
+                }
+                ensure_main_worker_ready_locked(&mut guard, &session_id)
+                    .map_err(|e| e.to_string())?;
+            }
+            let sess = guard.host.session_mut(&session_id).unwrap();
+            let Some(st) = sess.workers.get_mut(&wid) else {
+                return Err(format!("worker `{wid}` is not running"));
+            };
+            st.handle.send_compact().map_err(|e| e.to_string())?;
+            st.compacting = true;
+            st.awaiting_compact = true;
+            if st.busy_since.is_none() {
+                st.busy_since = Some(Instant::now());
+            }
+            if wid == "main"
+                && (!sess.meta.injected_contexts.is_empty()
+                    || sess.meta.visual_ui_spec_version > 0)
+            {
+                sess.meta.injected_contexts.clear();
+                sess.meta.visual_ui_spec_version = 0;
+                sess.persist_meta_if_materialized();
+            }
+            let patch = sess.timeline.push_notice(
+                NoticeSeverity::Info,
+                Some(&wid),
+                format!("🗜 sent `Anix-Control: compact` to `{wid}`"),
+            );
+            to_emit.push(ServerEvent::TimelinePatches {
+                session_id: session_id.clone(),
+                patches: vec![patch],
+            });
+            to_emit.push(ServerEvent::WorkersUpdated {
+                session_id,
+                focused_worker: sess.focused_worker.clone(),
+                policy: sess.approvals.policy,
+                capabilities: sess.capabilities.clone(),
+                acp_replay_pending: sess.acp_replay_pending,
+                workers: sess.workers_snapshot(Instant::now()),
+            });
+            to_emit.push(ServerEvent::SessionsChanged);
+        }
+        for ev in to_emit {
+            self.emit(ev);
+        }
+        Ok(())
     }
 
     /// Gracefully sleep a session's idle `main` worker process once inactive for at least
@@ -5790,67 +5993,7 @@ impl WorkbenchEngine {
                 session_id,
                 worker_id,
             } => {
-                let mut to_emit = Vec::new();
-                {
-                    let mut guard = self.lock_inner();
-                    let Some(sess) = guard.host.session(&session_id) else {
-                        return Err(format!("session `{session_id}` not open"));
-                    };
-                    if !sess.capabilities.supports_compact {
-                        return Err(
-                            "compact is not supported by this backend (requires native `anix` or an ACP backend advertising `/compact`)"
-                                .into(),
-                        );
-                    }
-                    let is_acp = sess.capabilities.is_acp();
-                    let wid = worker_id.unwrap_or_else(|| sess.focused_worker.clone());
-                    if wid == "main" {
-                        if !sess.persisted || (!is_acp && !sess.meta.active_wal.is_file()) {
-                            return Err("nothing to compact yet — send a prompt first".into());
-                        }
-                        ensure_main_worker_ready_locked(&mut guard, &session_id)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    let sess = guard.host.session_mut(&session_id).unwrap();
-                    let Some(st) = sess.workers.get_mut(&wid) else {
-                        return Err(format!("worker `{wid}` is not running"));
-                    };
-                    st.handle.send_compact().map_err(|e| e.to_string())?;
-                    st.compacting = true;
-                    st.awaiting_compact = true;
-                    if st.busy_since.is_none() {
-                        st.busy_since = Some(Instant::now());
-                    }
-                    if wid == "main"
-                        && (!sess.meta.injected_contexts.is_empty()
-                            || sess.meta.visual_ui_spec_version > 0)
-                    {
-                        sess.meta.injected_contexts.clear();
-                        sess.meta.visual_ui_spec_version = 0;
-                        sess.persist_meta_if_materialized();
-                    }
-                    let patch = sess.timeline.push_notice(
-                        NoticeSeverity::Info,
-                        Some(&wid),
-                        format!("🗜 sent `Anix-Control: compact` to `{wid}`"),
-                    );
-                    to_emit.push(ServerEvent::TimelinePatches {
-                        session_id: session_id.clone(),
-                        patches: vec![patch],
-                    });
-                    to_emit.push(ServerEvent::WorkersUpdated {
-                        session_id,
-                        focused_worker: sess.focused_worker.clone(),
-                        policy: sess.approvals.policy,
-                        capabilities: sess.capabilities.clone(),
-                        acp_replay_pending: sess.acp_replay_pending,
-                        workers: sess.workers_snapshot(Instant::now()),
-                    });
-                    to_emit.push(ServerEvent::SessionsChanged);
-                }
-                for ev in to_emit {
-                    self.emit(ev);
-                }
+                self.compact_session_inner(session_id, worker_id)?;
                 Ok(None)
             }
             ClientCommand::RewindLeaf {

@@ -2528,3 +2528,120 @@ fn resolve_approval_allow_always_persistent_updates_memory_emits_event_and_persi
     engine.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn system_dreamer_session_is_hidden_auto_denies_approvals_and_reports_idle_metrics() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anix-dreamer-host-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let dummy_anix = tmp.join("dummy-anix");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &dummy_anix,
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then echo '{\"providers\":[]}'; exit 0; fi\nsleep 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&dummy_anix).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dummy_anix, perms).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(&dummy_anix, "").unwrap();
+    }
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(dummy_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Auto),
+    })
+    .expect("start engine");
+
+    let dream_snap = engine
+        .create_session(CreateSessionRequest {
+            model: None,
+            provider: None,
+            effort: Some("low".into()),
+            acp_profile: None,
+            acp_resume_session: None,
+            cwd: Some(tmp.display().to_string()),
+            policy: Some(ApprovalPolicy::Plan),
+            acp_mode: None,
+            title: Some("[dream] chief".into()),
+            parent_session_id: None,
+            parent_node: None,
+            parent_bot_id: None,
+            goal_id: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
+            source: Some("system:dreamer".into()),
+            muted_in_sidebar: true,
+            background: true,
+        })
+        .expect("create dreamer session");
+    let dsid = dream_snap.session_id.clone();
+
+    // 1. system:dreamer sessions must NEVER appear in `list_sessions()`.
+    let listed = engine.list_sessions();
+    assert!(
+        !listed.iter().any(|s| s.id == dsid),
+        "system:dreamer session must stay hidden from list_sessions"
+    );
+
+    // 2. Any approval request on a system:dreamer session is IMMEDIATELY denied (never queued,
+    //    no ApprovalRequested event emitted).
+    let ev_rx = engine.subscribe_events_std();
+    let mut pending_apr = workbench_core::approve::PendingApproval::detached(
+        "main",
+        "rm -rf /",
+        tmp.display().to_string(),
+    );
+    pending_apr.session_id = Some(dsid.clone());
+    engine.handle_incoming_approval(pending_apr);
+    let metrics = engine
+        .session_idle_metrics(&dsid)
+        .expect("session_idle_metrics");
+    assert_eq!(metrics.pending_approvals_count, 0);
+    assert_eq!(metrics.pending_elicitations_count, 0);
+    assert!(!metrics.busy);
+    assert!(!metrics.compacting);
+
+    // 3. Any elicitation request on a system:dreamer session is IMMEDIATELY cancelled (never queued,
+    //    no ElicitationRequested event emitted).
+    let mut pending_elc = workbench_core::approve::PendingElicitation::detached(
+        "main",
+        None,
+        workbench_proto::ElicitationMode::Form,
+        "Ask user?",
+        None,
+        None,
+    );
+    pending_elc.session_id = Some(dsid.clone());
+    engine.handle_incoming_elicitation(pending_elc);
+    let metrics2 = engine.session_idle_metrics(&dsid).unwrap();
+    assert_eq!(metrics2.pending_elicitations_count, 0);
+    while let Ok((_, ev)) = ev_rx.try_recv() {
+        assert!(
+            !matches!(
+                ev,
+                ServerEvent::ApprovalRequested { .. } | ServerEvent::ElicitationRequested { .. }
+            ),
+            "system:dreamer must never emit ApprovalRequested or ElicitationRequested: {ev:?}"
+        );
+    }
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

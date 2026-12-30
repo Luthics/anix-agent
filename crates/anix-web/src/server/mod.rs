@@ -91,6 +91,10 @@ pub struct AppState {
     pub cluster_events: Arc<ClusterEventHub>,
     /// Ref-counted singleton Hive mesh topology stream hub (`GET /api/hive/stream` SSE).
     pub hive_stream: Arc<HiveStreamHub>,
+    /// Active idle Dreamer runs keyed by `bot_id` for 0ms human-activity preemption.
+    pub in_flight_dreams: Arc<StdMutex<HashMap<String, InFlightDream>>>,
+    /// Global concurrency gate (`permits = 1`) ensuring at most one Bot Dreamer runs at a time.
+    pub dream_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 /// Bounded in-memory loop-prevention and reply-deduplication state for peer `anix.send`.
@@ -555,6 +559,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}/memory", put(api_put_bot_memory))
         .route("/api/bots/{id}/session", post(api_ensure_bot_session))
         .route("/api/bots/{id}/rollover", post(api_rollover_bot_session))
+        .route("/api/bots/{id}/dream", post(api_dream_bot))
+        .route("/api/bots/{id}/dream-status", get(api_get_bot_dream_status))
         .route("/api/bots/{id}/recover", post(api_recover_bot))
         .route("/api/bots/{id}/read", post(api_mark_bot_read))
         .route(
@@ -725,6 +731,7 @@ mod async_questions;
 mod auth;
 mod auth_providers;
 mod authz;
+mod bot_dream_runner;
 mod bots;
 mod cluster_events;
 mod config;
@@ -758,6 +765,8 @@ use attention::*;
 use auth::*;
 use auth_providers::*;
 use authz::*;
+pub use bot_dream_runner::{DreamCancelToken, InFlightDream};
+use bot_dream_runner::*;
 use bots::*;
 pub use cluster_events::ClusterEventHub;
 use cluster_events::*;

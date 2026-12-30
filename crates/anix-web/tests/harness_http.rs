@@ -125,6 +125,8 @@ impl IsolatedHarness {
             )),
             cluster_events: Arc::new(anix_web::server::ClusterEventHub::new()),
             hive_stream: Arc::new(anix_web::server::HiveStreamHub::new()),
+            in_flight_dreams: Arc::new(StdMutex::new(HashMap::new())),
+            dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
@@ -351,6 +353,8 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/bots/{id}/memory", Method::PUT, false),
     ("/api/bots/{id}/session", Method::POST, true),
     ("/api/bots/{id}/rollover", Method::POST, true),
+    ("/api/bots/{id}/dream", Method::POST, false),
+    ("/api/bots/{id}/dream-status", Method::GET, true),
     ("/api/bots/{id}/recover", Method::POST, false),
     ("/api/bots/{id}/read", Method::POST, false),
     ("/api/bots/{id}/goals", Method::GET, true),

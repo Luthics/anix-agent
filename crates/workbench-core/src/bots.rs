@@ -2826,13 +2826,13 @@ pub const ANIX_BOT_RUNTIME_CTX_ID: &str = "core:bot-runtime";
 
 /// Monotonic version of [`build_bot_runtime_contract_prompt`]. Bump whenever the built-in Bot CLI
 /// capabilities or visibility contract changes so live persistent sessions automatically refresh once.
-pub const ANIX_BOT_RUNTIME_CTX_VERSION: &str = "5";
+pub const ANIX_BOT_RUNTIME_CTX_VERSION: &str = "6";
 
 /// Tier 1 (Version-Gated Global Runtime Contract): immutable across turns, goals, memory, and
 /// bot edits; re-injected ONLY when [`ANIX_BOT_RUNTIME_CTX_VERSION`] changes.
 pub fn build_bot_runtime_contract_prompt() -> String {
     "\
-## Always-On Bot Runtime & Visibility Contract (v5)
+## Always-On Bot Runtime & Visibility Contract (v6)
 - **Silent by Default — Explicit `bot say` Only**:
   * The human's main Bot chat view ONLY displays messages sent via `anix-agent bot say <bot_id> ...`.
   * Your normal assistant output, reasoning, and tool calls stay hidden inside the underlying debug session — **even when the human messages you directly**.
@@ -2843,6 +2843,7 @@ pub fn build_bot_runtime_contract_prompt() -> String {
   * **L3 `memory/<topic>.md` (0-token topic library)**: Move detailed runbooks, architecture notes, and multi-paragraph domain context here; index filename in `MEMORY.md`.
   * **L2 `notes/YYYY-MM-DD.md` (working scratchpad)**: Jot mid-task parameters/discoveries here (never auto-injected into prompt context).
   * **L1 Immutable Archives (`timeline.jsonl`, `messages.jsonl`, `dag.jsonl`) + Recall-First**: **BEFORE saying you forgot or guessing past facts, ALWAYS call `anix` MCP `memory_grep(query)` → `memory_describe(target)` → `memory_expand(session_id, seq_start, seq_end)`** (or CLI `anix-agent bot recall <id> \"<query>\"`).
+  * **Idle Dreaming & Auto-Maintenance**: While idle, the daemon's read-only Dreamer automatically consolidates `MEMORY.md` → `memory/*.md` (strictly preserving `<!-- PINNED:START/END -->` byte-for-byte) and automatically runs native `/compact` or generates `HANDOFF.md` + Session Roll-over when context/turn thresholds are exceeded.
 - **Prospective Goal Control Engine v2 & Zero-Friction CLI** (replace `<id>` with your bot ID):
   * Speak & close in one shot: `anix-agent bot say <id> [--level ambient|interrupt|digest] [--title \"<short>\"] [--goal <gid>] [--done-goal <gid>] \"<msg>\"` (`--goal` refreshes activity & resets stale backoff; `--done-goal` marks the goal `done` with summary evidence immediately).
   * Zero-LLM Watch & Check Goals: `anix-agent bot goal add|update <id> ...` supports `--watch-cmd \"<cmd>\" [--every 60s] [--timeout 6h] [--trigger exit0|exit_nonzero|change|match:<str>] [--cwd <dir>]` (daemon polls shell at 0 LLM tokens and wakes you once on trigger/timeout), `--next-check <dur> [--max-checks 3]` (exponential backoff, auto-parks silently if stale), `--wait-for <kind>[:<ref>]`, and `--clear-wake`. Headless `active` goals idle `>= 48h` auto-park silently.
@@ -3741,8 +3742,9 @@ mod tests {
 
         let runtime = build_bot_runtime_contract_prompt();
         assert_eq!(ANIX_BOT_RUNTIME_CTX_ID, "core:bot-runtime");
-        assert_eq!(ANIX_BOT_RUNTIME_CTX_VERSION, "5");
+        assert_eq!(ANIX_BOT_RUNTIME_CTX_VERSION, "6");
         assert!(runtime.contains("Silent by Default"));
+        assert!(runtime.contains("Idle Dreaming & Auto-Maintenance"));
         assert!(runtime.contains("anix-agent bot say"));
         assert!(runtime.contains("--done-goal"));
         assert!(runtime.contains("--watch-cmd"));

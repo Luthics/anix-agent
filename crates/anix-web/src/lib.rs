@@ -1140,6 +1140,8 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 plugin_caps,
                 cluster_events: Arc::new(crate::server::ClusterEventHub::new()),
                 hive_stream: Arc::new(crate::server::HiveStreamHub::new()),
+                in_flight_dreams: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                dream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             };
             {
                 let wakeup_state = internal_state.clone();

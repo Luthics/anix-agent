@@ -860,6 +860,7 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
 
     let notify = bot_supervisor_notify();
     let mut next_sleep_ms: u64 = 0;
+    let mut last_dream_eval_unix: i64 = 0;
     while !shutdown.load(Ordering::Acquire) {
         if next_sleep_ms > 0 {
             tokio::select! {
@@ -873,6 +874,12 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
 
         let draining = state.engine.is_draining();
         let now = now_unix_secs();
+        let run_dream_sweep = !draining
+            && now.saturating_sub(last_dream_eval_unix)
+                >= super::bot_dream_runner::DREAM_SUPERVISOR_SWEEP_INTERVAL_SECS;
+        if run_dream_sweep {
+            last_dream_eval_unix = now;
+        }
         let bots = store.list();
         let mut earliest_fire_at: Option<i64> = None;
 
@@ -1144,6 +1151,14 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                 let _ = state
                     .engine
                     .sleep_idle_session_worker(sid, Duration::from_secs(bot.binding.idle_sleep_secs));
+            }
+
+            // Low-frequency idle maintenance sweep (every 60s): evaluates Deep Dream + Rollover,
+            // idle native `/compact`, and Light Dreaming without degrading `<100ms` timer wakeups.
+            if run_dream_sweep {
+                super::bot_dream_runner::evaluate_and_dispatch_idle_bot_maintenance(
+                    &state, &store, &bot, now,
+                );
             }
 
             if let Some(ts) = store.earliest_scheduled_fire_at(&bot.id) {
@@ -1551,6 +1566,11 @@ pub(super) async fn deliver_bot_send_in_store(
             StatusCode::CONFLICT,
             format!("bot `{}` is currently disabled", bot.id),
         );
+    }
+
+    // Preempt any running idle Dreamer immediately (0ms) before delivering live inbound traffic.
+    if !headers.contains_key("x-anix-agent-caller") {
+        super::bot_dream_runner::preempt_bot_dream(&state, &bot.id);
     }
 
     let text = req.text.trim();
@@ -2651,6 +2671,7 @@ pub(super) async fn api_get_bot(
     };
     let node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
     let agent_card = bot.to_a2a_agent_card(None, node_id);
+    let dream_status = super::bot_dream_runner::build_bot_dream_status_json(&state, &store, &bot);
     let mut summary = compute_bot_runtime_state(&state, &bot, &store, &cfg, &principal);
     if let Some(obj) = summary.as_object_mut() {
         obj.insert("memory".to_owned(), serde_json::json!(memory));
@@ -2660,6 +2681,7 @@ pub(super) async fn api_get_bot(
         obj.insert("requests".to_owned(), serde_json::json!(requests));
         obj.insert("triggers".to_owned(), serde_json::json!(triggers));
         obj.insert("agent_card".to_owned(), agent_card);
+        obj.insert("dream_status".to_owned(), dream_status);
     }
     Json(summary).into_response()
 }
@@ -3010,6 +3032,10 @@ pub(super) async fn api_wake_bot(
     env.fire_at_unix = fire_at;
     env.payload = req.payload;
     env.dedup_key = req.dedup_key;
+
+    if fire_at.is_none() && (trust == BotEventTrust::Owner || kind == BotEventKind::Human) {
+        super::bot_dream_runner::preempt_bot_dream(&state, &bot.id);
+    }
 
     match store.enqueue_event(&env) {
         Ok(enqueued) => {
@@ -3581,6 +3607,7 @@ pub(super) async fn api_respond_bot_request(
             ),
         );
     }
+    super::bot_dream_runner::preempt_bot_dream(&state, &bot.id);
 
     let raw_decision = body
         .decision
@@ -4237,10 +4264,70 @@ pub(super) struct RolloverBotRequest {
     note: Option<String>,
 }
 
-/// Seamless Session Roll-over (`POST /api/bots/{id}/rollover`): archives the pure human↔bot final
-/// dialogue from the retiring underlying session into `messages.jsonl`, sleeps the idle worker,
-/// opens a fresh clean underlying session inheriting Memory + active Goals, and keeps the Bot's
-/// visible chat continuous.
+/// Outcome returned by [`rollover_bot_session_inner`] (shared by manual Rollover API and
+/// automatic Deep Dreaming Rollover).
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub(super) struct RolloverOutcome {
+    pub bot: BotSpec,
+    pub previous_session_id: Option<String>,
+    pub session_id: String,
+    pub archived_messages: usize,
+}
+
+/// Single-source-of-truth Bot Session Roll-over logic:
+/// sleeps the retiring worker, records a `dag.jsonl` leaf node, opens a clean next-shift session,
+/// writes the `BotRollover` timeline marker, and persists the updated `BotSpec`.
+pub(super) fn rollover_bot_session_inner(
+    state: &AppState,
+    store: &BotStore,
+    bot_id: &str,
+    handoff_note: Option<String>,
+) -> Result<RolloverOutcome, String> {
+    let mut bot = store.load(bot_id)?;
+    let old_sid = bot.session_id.clone();
+
+    if let Some(ref prev_sid) = old_sid {
+        // Single-source-of-truth timeline: cross-rollover history is served directly via
+        // `prev_session_id` + `timeline.jsonl`.
+        let _ = state
+            .engine
+            .sleep_idle_session_worker(prev_sid, Duration::ZERO);
+        BotStore::record_retired_session(&mut bot, prev_sid.clone());
+        // Append a retired-session summary node to `dag.jsonl` (using Dreamer's summary when
+        // triggered by Deep Dreaming) so future sessions can recall via `memory_grep`/`memory_expand`.
+        state.engine.flush_timeline_journals();
+        let _ = workbench_core::bot_memory::record_retired_session_dag_node(
+            store,
+            &state.engine.sessions_dir(),
+            &bot.id,
+            prev_sid,
+            handoff_note.as_deref(),
+        );
+    }
+
+    // Force creation of a fresh clean session for the next shift.
+    bot.session_id = None;
+    let new_sid = ensure_or_create_bot_session(state, store, &mut bot)?;
+
+    let marker_text = handoff_note.unwrap_or_else(|| "Started fresh working session".to_owned());
+    if let Some(ref prev_sid) = old_sid {
+        let _ = state
+            .engine
+            .push_bot_rollover(&new_sid, prev_sid, Some(marker_text));
+    }
+
+    let _ = store.save(&bot);
+    Ok(RolloverOutcome {
+        bot,
+        previous_session_id: old_sid,
+        session_id: new_sid,
+        archived_messages: 0,
+    })
+}
+
+/// Seamless Session Roll-over (`POST /api/bots/{id}/rollover`): sleeps the retiring worker,
+/// appends a `dag.jsonl` node, opens a fresh clean underlying session inheriting Memory + active
+/// Goals, and keeps the Bot's visible chat continuous.
 pub(super) async fn api_rollover_bot_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4253,10 +4340,11 @@ pub(super) async fn api_rollover_bot_session(
         Err(resp) => return resp,
     };
     let store = BotStore::open_default();
-    let mut bot = match store.load(&raw_id) {
+    let bot = match store.load(&raw_id) {
         Ok(b) if can_access_bot_session(&principal, &b) => b,
         _ => return json_err(StatusCode::NOT_FOUND, format!("bot `{raw_id}` not found")),
     };
+    super::bot_dream_runner::preempt_bot_dream(&state, &bot.id);
     let handoff_note = body
         .and_then(|Json(r)| r.note)
         .map(|s| s.trim().to_owned())
@@ -4264,69 +4352,29 @@ pub(super) async fn api_rollover_bot_session(
 
     let state_clone = state.clone();
     let store_clone = store.clone();
+    let bot_id = bot.id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let old_sid = bot.session_id.clone();
-
-        if let Some(ref prev_sid) = old_sid {
-            // Single-source-of-truth timeline: no longer duplicate human turns into `messages.jsonl`.
-            // Cross-rollover history is served directly via `prev_session_id` + `timeline.jsonl`.
-            let _ = state_clone
-                .engine
-                .sleep_idle_session_worker(prev_sid, Duration::ZERO);
-            BotStore::record_retired_session(&mut bot, prev_sid.clone());
-            // Append a 0-LLM deterministic retired-session summary node to `dag.jsonl`
-            // so future sessions can recall & drill down via `memory_grep` / `memory_expand`.
-            state_clone.engine.flush_timeline_journals();
-            let _ = workbench_core::bot_memory::record_retired_session_dag_node(
-                &store_clone,
-                &state_clone.engine.sessions_dir(),
-                &bot.id,
-                prev_sid,
-                handoff_note.as_deref(),
-            );
-        }
-
-        // Force creation of a fresh clean session for the next shift.
-        bot.session_id = None;
-        let new_sid = ensure_or_create_bot_session(&state_clone, &store_clone, &mut bot)?;
-
-        let marker_text = handoff_note
-            .unwrap_or_else(|| "Started fresh working session".to_owned());
-        if let Some(ref prev_sid) = old_sid {
-            let _ = state_clone.engine.push_bot_rollover(
-                &new_sid,
-                prev_sid,
-                Some(marker_text),
-            );
-        }
-
-        let _ = store_clone.save(&bot);
-        Ok::<(BotSpec, Option<String>, String, usize), String>((
-            bot,
-            old_sid,
-            new_sid,
-            0,
-        ))
+        rollover_bot_session_inner(&state_clone, &store_clone, &bot_id, handoff_note)
     })
     .await;
 
     match res {
-        Ok(Ok((updated_bot, prev_sid, new_sid, archived))) => {
+        Ok(Ok(outcome)) => {
             broadcast_bot_sse(
                 &state,
                 "bot_rollover",
                 serde_json::json!({
-                    "bot_id": updated_bot.id,
-                    "previous_session_id": prev_sid,
-                    "session_id": new_sid,
+                    "bot_id": outcome.bot.id,
+                    "previous_session_id": outcome.previous_session_id,
+                    "session_id": outcome.session_id,
                 }),
             );
             Json(serde_json::json!({
                 "ok": true,
-                "bot": updated_bot,
-                "previous_session_id": prev_sid,
-                "session_id": new_sid,
-                "archived_messages": archived,
+                "bot": outcome.bot,
+                "previous_session_id": outcome.previous_session_id,
+                "session_id": outcome.session_id,
+                "archived_messages": outcome.archived_messages,
             }))
             .into_response()
         }

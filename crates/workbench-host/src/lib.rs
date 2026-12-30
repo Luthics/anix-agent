@@ -12,5 +12,5 @@ pub use attach::{HostSocket, serve};
 pub use engine::{
     BusySessionInfo, DrainStatus, EngineConfig, EngineRuntimeInventory, EngineSessionRuntimeInfo,
     EngineWorkerRuntimeInfo, IdempotentMessageBegin, PromptSubmission, PromptSubmitOutcome,
-    RecoverSessionOutcome, SessionDeliveryProbe, StoredMedia, WorkbenchEngine,
+    RecoverSessionOutcome, SessionDeliveryProbe, SessionIdleMetrics, StoredMedia, WorkbenchEngine,
 };

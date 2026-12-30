@@ -1045,6 +1045,10 @@ pub(super) async fn api_send_session_message(
         .into_response();
     }
 
+    if prompt_origin.is_human() {
+        super::bot_dream_runner::preempt_bot_dream_for_session(&state, &target_sid);
+    }
+
     let bot_refs = resolve_bot_mention_refs(&state, &principal, &clean_text).await;
     let allow_private_bot_refs = principal.is_admin();
     let submission = workbench_host::PromptSubmission {

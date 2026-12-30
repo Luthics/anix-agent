@@ -456,6 +456,12 @@ pub(super) async fn handle_ws_client(
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_owned);
+                                if ws_origin.is_human() {
+                                    super::bot_dream_runner::preempt_bot_dream_for_session(
+                                        &state,
+                                        &session_id,
+                                    );
+                                }
                                 let res = tokio::task::spawn_blocking(move || {
                                     if !ws_principal.is_local_owner() && !ws_principal.is_admin() {
                                         let bot_store =

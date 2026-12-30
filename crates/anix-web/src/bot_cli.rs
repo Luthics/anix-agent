@@ -365,6 +365,19 @@ pub enum BotAction {
         #[arg(long)]
         json: bool,
     },
+    /// Run or preview idle memory Dreaming for a bot (0-LLM with `--dry-run`).
+    Dream {
+        id: String,
+        /// Dream mode: `auto` (default), `light`, or `deep`.
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// Preview 0-LLM signal bundle without invoking an LLM or modifying files.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Output structured JSON response.
+        #[arg(long)]
+        json: bool,
+    },
     /// Idempotent one-shot migration of existing Bots to Personal Bot v2 layout, goals, memory, and DAG.
     #[command(name = "migrate-v2")]
     MigrateV2 {
@@ -2353,6 +2366,132 @@ pub fn run_bot(args: BotCliArgs) -> ExitCode {
                 }
             }
         }
+        BotAction::Dream {
+            id,
+            mode,
+            dry_run,
+            json,
+        } => {
+            let clean_id = match validate_bot_id(&id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("anix-agent bot dream: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let norm_mode = mode.trim().to_ascii_lowercase();
+            let parsed_mode = match norm_mode.as_str() {
+                "" | "auto" => None,
+                other => match workbench_core::bot_dream::BotDreamMode::parse_str(other) {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        eprintln!("anix-agent bot dream: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
+
+            if dry_run {
+                let store = BotStore::open_default();
+                let bot = match store.load(&clean_id) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("anix-agent bot dream: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let dream_state = workbench_core::bot_dream::load_dream_state(&store, &clean_id);
+                let sid = bot.session_id.as_deref().unwrap_or("");
+                let eff_mode = parsed_mode.unwrap_or(workbench_core::bot_dream::BotDreamMode::Light);
+                let sessions_dir = workbench_core::bot_memory::default_sessions_dir();
+                let now = now_unix_secs();
+                match workbench_core::bot_dream::extract_dream_signal_bundle(
+                    &store,
+                    &sessions_dir,
+                    &clean_id,
+                    sid,
+                    &dream_state,
+                    eff_mode,
+                    now,
+                ) {
+                    Ok(bundle) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": true,
+                                    "bot_id": clean_id,
+                                    "mode": eff_mode.as_str(),
+                                    "status": "dry_run",
+                                    "dry_run": true,
+                                    "signal": bundle,
+                                    "dream_state": dream_state,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        } else {
+                            println!(
+                                "[dry-run] bot `{clean_id}` ({}): payload={} B (truncated={}) new_events={} (timeline={}, messages={}, notes={}) memory={} B open_goals={} (stale={}) actionable={}",
+                                eff_mode.as_str(),
+                                bundle.payload_bytes,
+                                bundle.truncated,
+                                bundle.new_events,
+                                bundle.new_timeline_events,
+                                bundle.new_bot_messages,
+                                bundle.new_notes_count,
+                                bundle.memory_bytes,
+                                bundle.open_goals_count,
+                                bundle.stale_open_goals,
+                                bundle.has_actionable_signal,
+                            );
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent bot dream: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+
+            let body = serde_json::json!({
+                "mode": if norm_mode.is_empty() { "auto" } else { norm_mode.as_str() },
+                "dry_run": false,
+            });
+            if let Some(resp) = try_local_ipc_post(&format!("/api/bots/{clean_id}/dream"), &body) {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                } else {
+                    let status = resp["status"].as_str().unwrap_or("unknown");
+                    let mode_s = resp["mode"].as_str().unwrap_or("light");
+                    let summary = resp["report"]["summary"]
+                        .as_str()
+                        .or_else(|| resp["error"].as_str())
+                        .unwrap_or("");
+                    let rejected = resp["report"]["rejected_reasons"]
+                        .as_array()
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    println!(
+                        "bot `{clean_id}` dream ({mode_s}): status={status} rejected={rejected}{}",
+                        if summary.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {summary}")
+                        }
+                    );
+                }
+                return if resp["ok"].as_bool().unwrap_or(false) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            eprintln!(
+                "anix-agent bot dream: local anix-agent daemon is not reachable on host.web.sock"
+            );
+            ExitCode::FAILURE
+        }
         BotAction::MigrateV2 { dry_run, bot, json } => {
             let sessions_dir = workbench_core::bot_memory::default_sessions_dir();
             let target_ids: Vec<String> = match bot {
@@ -3946,6 +4085,26 @@ mod tests {
                 days: Some(7),
                 ..
             } if query.as_deref() == Some("feishu key") && scope.as_deref() == Some("timeline")
+        ));
+
+        let drm = TestBotCli::try_parse_from([
+            "bot",
+            "dream",
+            "chief",
+            "--mode",
+            "deep",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("bot dream");
+        assert!(matches!(
+            drm.bot.action,
+            BotAction::Dream {
+                ref id,
+                ref mode,
+                dry_run: true,
+                json: true,
+            } if id == "chief" && mode == "deep"
         ));
 
         let mig = TestBotCli::try_parse_from([
