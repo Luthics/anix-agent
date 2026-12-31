@@ -12,6 +12,7 @@ use anix_proto::trace::ContextWatermark;
 
 use crate::models::{TurnUsageRecord, now_unix_secs, parse_rfc3339_unix};
 use crate::platform::pid_is_alive;
+pub use crate::session::detect_upstream_context_compaction;
 use crate::session::{
     SessionMeta, effective_import_source, format_provider_model, now_rfc3339, save_session_meta,
 };
@@ -1731,11 +1732,8 @@ impl SessionRuntime {
                     }
                     if let Some(c) = context
                         && c.max_tokens > 0
-                        && (self.meta.last_context_tokens != Some(c.tokens)
-                            || self.meta.last_context_max_tokens != Some(c.max_tokens))
+                        && self.update_main_context_telemetry(c.tokens, c.max_tokens, &mut out)
                     {
-                        self.meta.last_context_tokens = Some(c.tokens);
-                        self.meta.last_context_max_tokens = Some(c.max_tokens);
                         meta_dirty = true;
                     }
                     if meta_dirty {
@@ -2600,8 +2598,7 @@ impl SessionRuntime {
                         .and_then(|st| st.handle.context)
                         .filter(|c| c.max_tokens > 0)
                     {
-                        self.meta.last_context_tokens = Some(c.tokens);
-                        self.meta.last_context_max_tokens = Some(c.max_tokens);
+                        let _ = self.update_main_context_telemetry(c.tokens, c.max_tokens, &mut out);
                     }
                     let produced_reply = turns > 0 || !reply_preview.is_empty();
                     if produced_reply {
@@ -2740,11 +2737,12 @@ impl SessionRuntime {
                 }
                 if worker_id == "main"
                     && context.max_tokens > 0
-                    && (self.meta.last_context_tokens != Some(context.tokens)
-                        || self.meta.last_context_max_tokens != Some(context.max_tokens))
+                    && self.update_main_context_telemetry(
+                        context.tokens,
+                        context.max_tokens,
+                        &mut out,
+                    )
                 {
-                    self.meta.last_context_tokens = Some(context.tokens);
-                    self.meta.last_context_max_tokens = Some(context.max_tokens);
                     out.effects.push(RuntimeEffect::PersistMeta);
                 }
             }
@@ -2873,6 +2871,48 @@ impl SessionRuntime {
         }
 
         out
+    }
+
+    /// Update cached main-worker context telemetry and detect upstream silent auto-compaction.
+    /// When a sharp drop (`detect_upstream_context_compaction`) is observed while context packs
+    /// or visual UI instructions were previously injected, clears them so the next turn
+    /// automatically re-injects fresh versioned context, and emits a low-noise info notice.
+    fn update_main_context_telemetry(
+        &mut self,
+        tokens: u64,
+        max_tokens: u32,
+        out: &mut WorkerEventOutcome,
+    ) -> bool {
+        let prev_tokens = self.meta.last_context_tokens;
+        let mut dirty = false;
+        if detect_upstream_context_compaction(prev_tokens, tokens)
+            && (!self.meta.injected_contexts.is_empty() || self.meta.visual_ui_spec_version > 0)
+        {
+            self.meta.injected_contexts.clear();
+            self.meta.visual_ui_spec_version = 0;
+            dirty = true;
+            let prev = prev_tokens.unwrap_or(0);
+            let text = format!(
+                "🗜 detected upstream context compaction ({prev} → {tokens} tokens); scheduled context re-injection"
+            );
+            out.patches.push(self.timeline.push_notice(
+                NoticeSeverity::Info,
+                Some("main"),
+                text.clone(),
+            ));
+            out.effects.push(RuntimeEffect::Notice {
+                severity: NoticeSeverity::Info,
+                text,
+            });
+        }
+        if self.meta.last_context_tokens != Some(tokens)
+            || self.meta.last_context_max_tokens != Some(max_tokens)
+        {
+            self.meta.last_context_tokens = Some(tokens);
+            self.meta.last_context_max_tokens = Some(max_tokens);
+            dirty = true;
+        }
+        dirty
     }
 }
 
@@ -3823,5 +3863,126 @@ mod tests {
         }
         assert!(!sess.has_recent_client_message_id_at("cm_cap_0", t1));
         assert!(sess.has_recent_client_message_id_at("cm_cap_69", t1));
+    }
+
+    #[test]
+    fn detect_upstream_context_compaction_boundaries_and_runtime_context_update_reinjects() {
+        // 1. Pure boundary matrix: requires prev >= 80_000, drop >= 40_000 AND drop >= 30%.
+        assert!(!detect_upstream_context_compaction(None, 20_000));
+        assert!(!detect_upstream_context_compaction(Some(79_999), 10_000));
+        assert!(!detect_upstream_context_compaction(Some(80_000), 40_001)); // drop = 39_999 (< 40k)
+        assert!(detect_upstream_context_compaction(Some(80_000), 40_000)); // drop = 40k (50%)
+        assert!(!detect_upstream_context_compaction(Some(200_000), 140_001)); // drop = 59_999 (< 30%)
+        assert!(detect_upstream_context_compaction(Some(200_000), 140_000)); // drop = 60k (30% exact)
+        assert!(!detect_upstream_context_compaction(Some(200_000), 220_000)); // growth
+        assert!(!detect_upstream_context_compaction(Some(200_000), 200_000)); // unchanged
+        assert!(detect_upstream_context_compaction(Some(220_000), 45_000));
+
+        // 2. SessionRuntime ContextUpdate integration:
+        let mut sess = make_test_session(Some("acp-compact-test"));
+        sess.meta.last_context_tokens = Some(200_000);
+        sess.meta.last_context_max_tokens = Some(1_000_000);
+        sess.meta
+            .injected_contexts
+            .insert("core:bot-runtime".into(), "4".into());
+        sess.meta
+            .injected_contexts
+            .insert("core:anix-platform".into(), "5".into());
+        sess.meta.visual_ui_spec_version = 2;
+
+        // 200K -> 220K: normal growth MUST preserve injected_contexts & visual_ui_spec_version.
+        let grow_step = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::ContextUpdate {
+                    worker_id: "main".into(),
+                    context: ContextWatermark {
+                        tokens: 220_000,
+                        max_tokens: 1_000_000,
+                    },
+                },
+            },
+            Instant::now(),
+        );
+        assert_eq!(sess.meta.last_context_tokens, Some(220_000));
+        assert_eq!(sess.meta.injected_contexts.len(), 2);
+        assert_eq!(sess.meta.visual_ui_spec_version, 2);
+        assert!(
+            !grow_step.effects.iter().any(|e| matches!(
+                e,
+                RuntimeEffect::Notice { text, .. } if text.contains("upstream context compaction")
+            )),
+            "normal context growth must not emit compaction notice"
+        );
+
+        // 220K -> 45K: upstream silent auto-compaction MUST clear injected_contexts &
+        // visual_ui_spec_version=0, schedule PersistMeta, and emit Info notice.
+        let compact_step = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::ContextUpdate {
+                    worker_id: "main".into(),
+                    context: ContextWatermark {
+                        tokens: 45_000,
+                        max_tokens: 1_000_000,
+                    },
+                },
+            },
+            Instant::now(),
+        );
+        assert_eq!(sess.meta.last_context_tokens, Some(45_000));
+        assert!(
+            sess.meta.injected_contexts.is_empty(),
+            "upstream compaction must clear injected_contexts for automatic re-injection"
+        );
+        assert_eq!(sess.meta.visual_ui_spec_version, 0);
+        assert!(
+            compact_step
+                .effects
+                .iter()
+                .any(|e| matches!(e, RuntimeEffect::PersistMeta)),
+            "upstream compaction must emit RuntimeEffect::PersistMeta"
+        );
+        assert!(
+            compact_step.effects.iter().any(|e| matches!(
+                e,
+                RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Info,
+                    text,
+                } if text.contains("220000 → 45000") && text.contains("re-injection")
+            )),
+            "upstream compaction must emit Info notice"
+        );
+
+        // Follow-up CycleEnd at the same compacted 45K watermark must NOT emit duplicate notice.
+        let turn_step = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleEnd {
+                    worker_id: "main".into(),
+                    cycle_id: 1,
+                    source: "user".into(),
+                    reason: "end_turn".into(),
+                    exit_code: 0,
+                    turns: 1,
+                    cycle_usage: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: Some(ContextWatermark {
+                        tokens: 45_000,
+                        max_tokens: 1_000_000,
+                    }),
+                    leaf_id: None,
+                },
+            },
+            Instant::now(),
+        );
+        assert!(
+            !turn_step.effects.iter().any(|e| matches!(
+                e,
+                RuntimeEffect::Notice { text, .. } if text.contains("upstream context compaction")
+            )),
+            "subsequent CycleEnd after ContextUpdate must not duplicate compaction notice"
+        );
     }
 }

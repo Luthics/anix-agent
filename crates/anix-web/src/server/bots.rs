@@ -22,8 +22,8 @@ use workbench_core::bots::{
     BotBindingSpec, BotEnvelope, BotEventKind, BotEventTrust, BotExportScope, BotGoal,
     BotGoalPatch, BotGoalStatus, BotMessage, BotMessageKind, BotRequest, BotRequestAction,
     BotRequestKind, BotRequestResolution, BotRequestStatus, BotSessionMode, BotSkillSpec, BotSpec,
-    BotStore, BotTimerAction, GoalWakeContract, WatchCmdOutcome, format_bot_event_prompt,
-    normalize_principal_rules, validate_bot_id,
+    BotStore, BotTimerAction, DEFAULT_BOT_COALESCE_BATCH, GoalWakeContract, WatchCmdOutcome,
+    format_bot_event_batch_prompt, normalize_principal_rules, validate_bot_id,
 };
 use workbench_host::engine::PromptSubmission;
 use workbench_proto::{
@@ -1045,23 +1045,48 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                     .map(|sid| state.engine.session_live_state(sid).1)
                     .unwrap_or(false);
                 if bot.binding.session_mode == BotSessionMode::PerContext || !busy {
-                    if let Some((cur_path, raw_env)) = store.claim_next_event(&bot.id) {
-                        match apply_inbound_filters(&bot, raw_env) {
-                            Ok(env) => {
-                                let eng = state.engine.clone();
-                                let store_clone = store.clone();
-                                let state_clone = state.clone();
-                                let mut bot_clone = bot.clone();
-                                let peer_origin_opt: Option<PromptOrigin> =
-                                    if env.kind == BotEventKind::Peer {
-                                        env.payload
-                                            .as_ref()
-                                            .and_then(|p| p.get("peer_origin"))
-                                            .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                    } else {
-                                        None
-                                    };
-                                let peer_delivery: PromptDelivery = env
+                    let max_batch = if bot.binding.session_mode == BotSessionMode::PerContext {
+                        1
+                    } else {
+                        DEFAULT_BOT_COALESCE_BATCH
+                    };
+                    let claimed = store.claim_next_event_batch(&bot.id, max_batch);
+                    if !claimed.is_empty() {
+                        let mut cur_paths: Vec<PathBuf> = Vec::with_capacity(claimed.len());
+                        let mut accepted: Vec<BotEnvelope> = Vec::with_capacity(claimed.len());
+                        for (cur_path, raw_env) in claimed {
+                            match apply_inbound_filters(&bot, raw_env) {
+                                Ok(env) => {
+                                    cur_paths.push(cur_path);
+                                    accepted.push(env);
+                                }
+                                Err(reason) => {
+                                    eprintln!(
+                                        "[bot:{}] inbound filter dropped event: {reason}",
+                                        bot.id
+                                    );
+                                    store.archive_event(&bot.id, &cur_path);
+                                }
+                            }
+                        }
+
+                        if !accepted.is_empty() {
+                            let eng = state.engine.clone();
+                            let store_clone = store.clone();
+                            let state_clone = state.clone();
+                            let mut bot_clone = bot.clone();
+                            let peer_origin_opt: Option<PromptOrigin> =
+                                if accepted.len() == 1 && accepted[0].kind == BotEventKind::Peer {
+                                    accepted[0]
+                                        .payload
+                                        .as_ref()
+                                        .and_then(|p| p.get("peer_origin"))
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                } else {
+                                    None
+                                };
+                            let peer_delivery: PromptDelivery = if accepted.len() == 1 {
+                                accepted[0]
                                     .payload
                                     .as_ref()
                                     .and_then(|p| p.get("delivery"))
@@ -1071,73 +1096,76 @@ pub async fn run_bot_supervisor_loop(state: AppState, shutdown: Arc<AtomicBool>)
                                         "queue" => Some(PromptDelivery::Queue),
                                         _ => None,
                                     })
-                                    .unwrap_or(PromptDelivery::Queue);
-                                let prompt_text = if peer_origin_opt.is_some() {
-                                    env.prompt.clone()
-                                } else {
-                                    format_bot_event_prompt(&env)
-                                };
-                                let step_id = env.id.clone();
-                                let resume_carry =
-                                    super::recovery::extract_resume_carry_from_envelope(&env);
-                                let wake_res = tokio::task::spawn_blocking(move || {
-                                    let sid = ensure_or_create_bot_session(
-                                        &state_clone,
-                                        &store_clone,
-                                        &mut bot_clone,
-                                    )?;
-                                    bot_clone.last_wake_at = Some(now_rfc3339());
-                                    bot_clone.wake_count = bot_clone.wake_count.saturating_add(1);
-                                    let _ = store_clone.save(&bot_clone);
-                                    let origin = peer_origin_opt.unwrap_or_else(|| {
-                                        PromptOrigin::Workflow {
-                                            run_id: format!("bot:{}", bot_clone.id),
-                                            step: step_id.clone(),
-                                        }
-                                    });
-                                    eng.submit_prompt_with_resume_carry(
-                                        PromptSubmission {
-                                            session_id: sid,
-                                            worker_id: None,
-                                            text: prompt_text,
-                                            media_ids: Vec::new(),
-                                            local_media: Vec::new(),
-                                            delivery: peer_delivery,
-                                            message_id: Some(step_id),
-                                            visual_ui: Some(false),
-                                        },
-                                        origin,
-                                        resume_carry,
-                                    )?;
-                                    Ok::<BotSpec, String>(bot_clone)
-                                })
-                                .await;
-                                match wake_res {
-                                    Ok(Ok(updated_bot)) => {
-                                        bot = updated_bot;
-                                        store.archive_event(&bot.id, &cur_path);
+                                    .unwrap_or(PromptDelivery::Queue)
+                            } else {
+                                PromptDelivery::Queue
+                            };
+                            let prompt_text = if peer_origin_opt.is_some() {
+                                accepted[0].prompt.clone()
+                            } else {
+                                format_bot_event_batch_prompt(&accepted)
+                            };
+                            let step_id = if accepted.len() == 1 {
+                                accepted[0].id.clone()
+                            } else {
+                                let last_id =
+                                    accepted.last().map(|e| e.id.as_str()).unwrap_or("batch");
+                                format!("batch_{}_{}", accepted.len(), last_id)
+                            };
+                            let resume_carry = if accepted.len() == 1 {
+                                super::recovery::extract_resume_carry_from_envelope(&accepted[0])
+                            } else {
+                                None
+                            };
+                            let log_id = step_id.clone();
+                            let wake_res = tokio::task::spawn_blocking(move || {
+                                let sid = ensure_or_create_bot_session(
+                                    &state_clone,
+                                    &store_clone,
+                                    &mut bot_clone,
+                                )?;
+                                bot_clone.last_wake_at = Some(now_rfc3339());
+                                bot_clone.wake_count = bot_clone.wake_count.saturating_add(1);
+                                let _ = store_clone.save(&bot_clone);
+                                let origin = peer_origin_opt.unwrap_or_else(|| {
+                                    PromptOrigin::Workflow {
+                                        run_id: format!("bot:{}", bot_clone.id),
+                                        step: step_id.clone(),
                                     }
-                                    Ok(Err(err)) => {
-                                        eprintln!(
-                                            "[bot:{}] failed waking bot for `{}`: {err}",
-                                            bot.id, env.id
-                                        );
-                                        // Archive failed delivery so a broken profile/config cannot
-                                        // infinite-spin the supervisor; error is logged clearly.
-                                        store.archive_event(&bot.id, &cur_path);
-                                    }
-                                    Err(err) => {
-                                        eprintln!("[bot:{}] wake task panicked: {err}", bot.id);
-                                        store.archive_event(&bot.id, &cur_path);
-                                    }
+                                });
+                                eng.submit_prompt_with_resume_carry(
+                                    PromptSubmission {
+                                        session_id: sid,
+                                        worker_id: None,
+                                        text: prompt_text,
+                                        media_ids: Vec::new(),
+                                        local_media: Vec::new(),
+                                        delivery: peer_delivery,
+                                        message_id: Some(step_id),
+                                        visual_ui: Some(false),
+                                    },
+                                    origin,
+                                    resume_carry,
+                                )?;
+                                Ok::<BotSpec, String>(bot_clone)
+                            })
+                            .await;
+                            match wake_res {
+                                Ok(Ok(updated_bot)) => {
+                                    bot = updated_bot;
+                                }
+                                Ok(Err(err)) => {
+                                    eprintln!(
+                                        "[bot:{}] failed waking bot for `{log_id}`: {err}",
+                                        bot.id
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!("[bot:{}] wake task panicked: {err}", bot.id);
                                 }
                             }
-                            Err(reason) => {
-                                eprintln!(
-                                    "[bot:{}] inbound filter dropped event: {reason}",
-                                    bot.id
-                                );
-                                store.archive_event(&bot.id, &cur_path);
+                            for cur_path in &cur_paths {
+                                store.archive_event(&bot.id, cur_path);
                             }
                         }
                     }

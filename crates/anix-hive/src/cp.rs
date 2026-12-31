@@ -1224,6 +1224,8 @@ fn copy_local_single_file(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(m & 0o777));
     }
+    #[cfg(not(unix))]
+    let _ = mode;
 
     replace_file_atomically(&part_path, dst_path)?;
     guard.commit();

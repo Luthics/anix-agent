@@ -508,6 +508,19 @@ fn extract_last_preview_from_timeline_journal(path: &Path) -> Option<String> {
     })
 }
 
+/// Detect upstream/server-side silent auto-compaction from a sudden context token drop.
+/// Requires `prev >= 80_000` and a drop of BOTH `>= 40_000` tokens AND `>= 30%`.
+pub fn detect_upstream_context_compaction(prev_tokens: Option<u64>, new_tokens: u64) -> bool {
+    let Some(prev) = prev_tokens else {
+        return false;
+    };
+    if prev < 80_000 || new_tokens >= prev {
+        return false;
+    }
+    let dropped = prev - new_tokens;
+    dropped >= 40_000 && dropped.saturating_mul(100) >= prev.saturating_mul(30)
+}
+
 /// Lightweight provider descriptor returned by `anix models --json` (zero API keys or config parsing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredProvider {

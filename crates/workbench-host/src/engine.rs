@@ -1778,12 +1778,39 @@ impl WorkbenchEngine {
                                     && ctx.max_tokens > 0
                                 {
                                     w.handle.context = Some(ctx);
-                                    sess.meta.last_context_tokens = Some(ctx.tokens);
-                                    sess.meta.last_context_max_tokens = Some(ctx.max_tokens);
-                                    if sess.persisted {
-                                        deferred_meta
-                                            .push((sess.session_dir.clone(), sess.meta.clone()));
-                                    }
+                                }
+                            }
+                            if let Some(ctx) = tel.context
+                                && ctx.max_tokens > 0
+                            {
+                                let prev_tokens = sess.meta.last_context_tokens;
+                                if workbench_core::session::detect_upstream_context_compaction(
+                                    prev_tokens,
+                                    ctx.tokens,
+                                ) && (!sess.meta.injected_contexts.is_empty()
+                                    || sess.meta.visual_ui_spec_version > 0)
+                                {
+                                    sess.meta.injected_contexts.clear();
+                                    sess.meta.visual_ui_spec_version = 0;
+                                    let prev = prev_tokens.unwrap_or(0);
+                                    let patch = sess.timeline.push_notice(
+                                        NoticeSeverity::Info,
+                                        Some("main"),
+                                        format!(
+                                            "🗜 detected upstream context compaction ({prev} → {} tokens); scheduled context re-injection",
+                                            ctx.tokens
+                                        ),
+                                    );
+                                    to_emit.push(ServerEvent::TimelinePatches {
+                                        session_id: session_id.to_owned(),
+                                        patches: vec![patch],
+                                    });
+                                }
+                                sess.meta.last_context_tokens = Some(ctx.tokens);
+                                sess.meta.last_context_max_tokens = Some(ctx.max_tokens);
+                                if sess.persisted {
+                                    deferred_meta
+                                        .push((sess.session_dir.clone(), sess.meta.clone()));
                                 }
                             }
                         }
@@ -3605,6 +3632,14 @@ impl WorkbenchEngine {
                     meta.reasoning_effort = Some(eff.clone());
                 }
                 if let Some(c) = tel.context {
+                    if workbench_core::session::detect_upstream_context_compaction(
+                        meta.last_context_tokens,
+                        c.tokens,
+                    ) && (!meta.injected_contexts.is_empty() || meta.visual_ui_spec_version > 0)
+                    {
+                        meta.injected_contexts.clear();
+                        meta.visual_ui_spec_version = 0;
+                    }
                     meta.last_context_tokens = Some(c.tokens);
                     meta.last_context_max_tokens = Some(c.max_tokens);
                 }
