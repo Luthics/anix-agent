@@ -1,11 +1,159 @@
 //! Atomic POSIX Maildir primitives compatible with `anix-core` RFC §4.3.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use hive_router::{MaildirEnvelope, MaildirHeaders};
 use uuid::Uuid;
+
+/// Default retention age for archived gateway `done/` & `.hive-replies/done/` envelopes (24h).
+pub const DEFAULT_DONE_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Default maximum file count retained in each archived `done/` directory.
+pub const DEFAULT_DONE_MAX_FILES: usize = 200;
+/// Default retention age for dead-letter queue envelopes (`dead_letter/{new,done}`, 72h).
+pub const DEFAULT_DLQ_MAX_AGE: Duration = Duration::from_secs(72 * 3600);
+/// Default maximum file count retained in each dead-letter queue directory.
+pub const DEFAULT_DLQ_MAX_FILES: usize = 100;
+/// Default retention age for orphaned temporary staging files inside `tmp/` (1h).
+pub const DEFAULT_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Summary of files and bytes reclaimed by [`gc_gateway_dirs`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayGcReport {
+    pub inbox_done_removed: usize,
+    pub reply_done_removed: usize,
+    pub dlq_removed: usize,
+    pub tmp_removed: usize,
+    pub bytes_freed: u64,
+}
+
+impl GatewayGcReport {
+    pub fn total_removed(&self) -> usize {
+        self.inbox_done_removed
+            + self.reply_done_removed
+            + self.dlq_removed
+            + self.tmp_removed
+    }
+}
+
+fn gc_regular_files_in_dir(
+    dir: &Path,
+    now: SystemTime,
+    max_age: Duration,
+    max_files: Option<usize>,
+) -> (usize, u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut bytes_freed = 0u64;
+    let mut survivors: Vec<(SystemTime, OsString, PathBuf, u64)> = Vec::new();
+
+    for entry in rd.flatten() {
+        // Strictly regular files only: never follow symlinks or descend into subdirectories.
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let size = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let expired = now.duration_since(mtime).is_ok_and(|age| age >= max_age);
+        if expired {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+                bytes_freed = bytes_freed.saturating_add(size);
+            }
+        } else {
+            survivors.push((mtime, entry.file_name(), path, size));
+        }
+    }
+
+    if let Some(cap) = max_files
+        && survivors.len() > cap
+    {
+        // Delete oldest files first; tie-break deterministically by filename ascending.
+        survivors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let to_prune = survivors.len() - cap;
+        for (_, _, path, size) in survivors.into_iter().take(to_prune) {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+                bytes_freed = bytes_freed.saturating_add(size);
+            }
+        }
+    }
+
+    (removed, bytes_freed)
+}
+
+/// Prune expired and excess archived/DLQ/orphan-tmp files under a Hive gateway Maildir root.
+///
+/// Strictly leaves active `new/` and `cur/` queues untouched (except `dead_letter/new`, which
+/// holds terminal dead-letter archives) and only removes regular files without following symlinks.
+pub fn gc_gateway_dirs(
+    inbox_dir: &Path,
+    now: SystemTime,
+    done_max_age: Duration,
+    done_max_files: usize,
+    dlq_max_age: Duration,
+    dlq_max_files: usize,
+) -> GatewayGcReport {
+    let mut report = GatewayGcReport::default();
+
+    let (n, b) = gc_regular_files_in_dir(
+        &inbox_dir.join("done"),
+        now,
+        done_max_age,
+        Some(done_max_files),
+    );
+    report.inbox_done_removed = n;
+    report.bytes_freed = report.bytes_freed.saturating_add(b);
+
+    let reply_root = inbox_dir.join(".hive-replies");
+    let (n, b) = gc_regular_files_in_dir(
+        &reply_root.join("done"),
+        now,
+        done_max_age,
+        Some(done_max_files),
+    );
+    report.reply_done_removed = n;
+    report.bytes_freed = report.bytes_freed.saturating_add(b);
+
+    let dlq_root = inbox_dir.join("dead_letter");
+    for sub in ["new", "done"] {
+        let (n, b) = gc_regular_files_in_dir(
+            &dlq_root.join(sub),
+            now,
+            dlq_max_age,
+            Some(dlq_max_files),
+        );
+        report.dlq_removed += n;
+        report.bytes_freed = report.bytes_freed.saturating_add(b);
+    }
+
+    for tmp_dir in [
+        inbox_dir.join("tmp"),
+        reply_root.join("tmp"),
+        dlq_root.join("tmp"),
+    ] {
+        let (n, b) = gc_regular_files_in_dir(&tmp_dir, now, DEFAULT_TMP_MAX_AGE, None);
+        report.tmp_removed += n;
+        report.bytes_freed = report.bytes_freed.saturating_add(b);
+    }
+
+    report
+}
 
 /// Ensure `<dir>` and `{tmp,new,cur,done}` exist (mode `0700` on Unix).
 pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
@@ -441,5 +589,152 @@ mod tests {
         assert!(!deliver_reply(&missing, "m-1", "n1", 0, "ok").expect("deliver_reply missing"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_gateway_dirs_prunes_by_age_and_cap_while_preserving_active_queues() {
+        let root = std::env::temp_dir().join(format!("ax-hive-gc-{}", Uuid::new_v4().simple()));
+        let reply_dir = root.join(".hive-replies");
+        let dlq_dir = root.join("dead_letter");
+        ensure_maildir(&root).unwrap();
+        ensure_maildir(&reply_dir).unwrap();
+        ensure_maildir(&dlq_dir).unwrap();
+
+        let now = SystemTime::now();
+        let write_stamped = |dir: &Path, name: &str, payload: &[u8], age: Duration| {
+            let p = dir.join(name);
+            let f = fs::File::create(&p).unwrap();
+            {
+                use std::io::Write;
+                (&f).write_all(payload).unwrap();
+            }
+            f.set_modified(now.checked_sub(age).unwrap()).unwrap();
+            p
+        };
+
+        // 1. Active `new/` and `cur/` queues MUST be 100% preserved even if 10 days old.
+        let very_old = Duration::from_secs(10 * 24 * 3600);
+        let active_new = write_stamped(&root.join("new"), "active_new.msg", b"keep-new", very_old);
+        let active_cur = write_stamped(&root.join("cur"), "active_cur.msg", b"keep-cur", very_old);
+        let reply_new = write_stamped(
+            &reply_dir.join("new"),
+            "reply_new.msg",
+            b"keep-rnew",
+            very_old,
+        );
+        let reply_cur = write_stamped(
+            &reply_dir.join("cur"),
+            "reply_cur.msg",
+            b"keep-rcur",
+            very_old,
+        );
+        let dlq_cur = write_stamped(&dlq_dir.join("cur"), "dlq_cur.msg", b"keep-dcur", very_old);
+
+        // 2. `inbox/done`: 2 expired (>24h) + 4 fresh with cap=2 -> prune 2 expired + 2 oldest fresh.
+        let done_dir = root.join("done");
+        let d_exp1 = write_stamped(&done_dir, "d_exp1.msg", b"123456", Duration::from_secs(30 * 3600));
+        let d_exp2 = write_stamped(&done_dir, "d_exp2.msg", b"123456", Duration::from_secs(25 * 3600));
+        let d_old_fresh = write_stamped(&done_dir, "d_fresh_a.msg", b"aaaa", Duration::from_secs(400));
+        let d_mid_fresh = write_stamped(&done_dir, "d_fresh_b.msg", b"bbbb", Duration::from_secs(300));
+        let d_keep1 = write_stamped(&done_dir, "d_fresh_c.msg", b"cccc", Duration::from_secs(200));
+        let d_keep2 = write_stamped(&done_dir, "d_fresh_d.msg", b"dddd", Duration::from_secs(100));
+
+        // Symlink in `done/` MUST NOT be removed or followed.
+        #[cfg(unix)]
+        let (sym_target, sym_link) = {
+            let t = root.join("outside.txt");
+            fs::write(&t, b"target").unwrap();
+            let l = done_dir.join("sym.msg");
+            std::os::unix::fs::symlink(&t, &l).unwrap();
+            (t, l)
+        };
+
+        // 3. `.hive-replies/done`: 1 expired + 3 fresh with cap=2 -> prune 2, keep 2 newest.
+        let rdone = reply_dir.join("done");
+        let r_exp = write_stamped(&rdone, "r_exp.msg", b"rrrr", Duration::from_secs(48 * 3600));
+        let r_old = write_stamped(&rdone, "r_a.msg", b"rrrr", Duration::from_secs(500));
+        let r_keep1 = write_stamped(&rdone, "r_b.msg", b"rrrr", Duration::from_secs(200));
+        let r_keep2 = write_stamped(&rdone, "r_c.msg", b"rrrr", Duration::from_secs(100));
+
+        // 4. `dead_letter/new` (1 expired + 3 fresh, cap=2) and `dead_letter/done` (1 expired + 1 fresh).
+        let dlq_new = dlq_dir.join("new");
+        let dlq_n_exp = write_stamped(&dlq_new, "dn_exp.msg", b"dddd", Duration::from_secs(90 * 3600));
+        let dlq_n_old = write_stamped(&dlq_new, "dn_a.msg", b"dddd", Duration::from_secs(600));
+        let dlq_n_keep1 = write_stamped(&dlq_new, "dn_b.msg", b"dddd", Duration::from_secs(300));
+        let dlq_n_keep2 = write_stamped(&dlq_new, "dn_c.msg", b"dddd", Duration::from_secs(100));
+        let dlq_done = dlq_dir.join("done");
+        let dlq_d_exp = write_stamped(&dlq_done, "dd_exp.msg", b"dddd", Duration::from_secs(80 * 3600));
+        let dlq_d_keep = write_stamped(&dlq_done, "dd_keep.msg", b"dddd", Duration::from_secs(60));
+
+        // 5. Orphan `tmp/` files (>1h pruned, <1h preserved) across all 3 sub-maildirs.
+        let t1_exp = write_stamped(&root.join("tmp"), "t1_old.tmp", b"ttt", Duration::from_secs(7200));
+        let t1_keep = write_stamped(&root.join("tmp"), "t1_new.tmp", b"ttt", Duration::from_secs(60));
+        let t2_exp = write_stamped(&reply_dir.join("tmp"), "t2_old.tmp", b"ttt", Duration::from_secs(7200));
+        let t2_keep = write_stamped(&reply_dir.join("tmp"), "t2_new.tmp", b"ttt", Duration::from_secs(60));
+        let t3_exp = write_stamped(&dlq_dir.join("tmp"), "t3_old.tmp", b"ttt", Duration::from_secs(7200));
+        let t3_keep = write_stamped(&dlq_dir.join("tmp"), "t3_new.tmp", b"ttt", Duration::from_secs(60));
+
+        let rep = gc_gateway_dirs(
+            &root,
+            now,
+            DEFAULT_DONE_MAX_AGE,
+            2,
+            DEFAULT_DLQ_MAX_AGE,
+            2,
+        );
+
+        assert_eq!(rep.inbox_done_removed, 4);
+        assert_eq!(rep.reply_done_removed, 2);
+        assert_eq!(rep.dlq_removed, 3);
+        assert_eq!(rep.tmp_removed, 3);
+        assert_eq!(rep.total_removed(), 12);
+        assert!(rep.bytes_freed > 0);
+
+        // Active queues 100% preserved.
+        for kept in [
+            &active_new,
+            &active_cur,
+            &reply_new,
+            &reply_cur,
+            &dlq_cur,
+            &d_keep1,
+            &d_keep2,
+            &r_keep1,
+            &r_keep2,
+            &dlq_n_keep1,
+            &dlq_n_keep2,
+            &dlq_d_keep,
+            &t1_keep,
+            &t2_keep,
+            &t3_keep,
+        ] {
+            assert!(kept.is_file(), "expected file to be preserved: {}", kept.display());
+        }
+
+        // Expired & over-cap files removed.
+        for gone in [
+            &d_exp1,
+            &d_exp2,
+            &d_old_fresh,
+            &d_mid_fresh,
+            &r_exp,
+            &r_old,
+            &dlq_n_exp,
+            &dlq_n_old,
+            &dlq_d_exp,
+            &t1_exp,
+            &t2_exp,
+            &t3_exp,
+        ] {
+            assert!(!gone.exists(), "expected file to be pruned: {}", gone.display());
+        }
+
+        #[cfg(unix)]
+        {
+            assert!(sym_target.is_file());
+            assert!(fs::symlink_metadata(&sym_link).is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

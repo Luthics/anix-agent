@@ -816,6 +816,11 @@ pub fn run_relay_server_with_options(
         eprintln!("  auth:      {auth_mode}");
         eprintln!("  press Ctrl+C to stop");
 
+        use axum::serve::ListenerExt as _;
+        let listener = listener.tap_io(|tcp_stream| {
+            crate::mesh_http::configure_mesh_tcp_socket(tcp_stream);
+        });
+
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

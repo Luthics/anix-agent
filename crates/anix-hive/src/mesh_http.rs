@@ -2327,7 +2327,7 @@ impl MeshHttpServer {
                             let Ok((stream, _peer_addr)) = accepted else {
                                 continue;
                             };
-                            let _ = stream.set_nodelay(true);
+                            configure_mesh_tcp_socket(&stream);
                             let app = base_app.clone();
                             let state = Arc::clone(&router_state);
                             tokio::spawn(async move {
@@ -2399,10 +2399,108 @@ impl Drop for MeshHttpServer {
     }
 }
 
+/// Maximum time allowed to finish reading an incoming HTTP/1.1 request header block on
+/// Mesh TCP connections (`19001`). Bounds zombie/Slowloris readers without restricting
+/// long-lived SSE streams, WebSocket upgrades, slow `hive exec`, or streaming `hive cp`.
+const MESH_HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Configure accepted Mesh/Relay TCP sockets with `TCP_NODELAY` and kernel-level
+/// `SO_KEEPALIVE` (~120s idle+probe window on Linux/macOS) so half-open sockets from
+/// sleeping laptops or abrupt NAT drops are reaped automatically.
+pub(crate) fn configure_mesh_tcp_socket(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let one: libc::c_int = 1;
+        let int_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is an open TCP socket owned by `stream`; `one` and tuning values are valid `c_int`s.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&one as *const libc::c_int).cast(),
+                int_len,
+            );
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let idle: libc::c_int = 60;
+                let intvl: libc::c_int = 15;
+                let cnt: libc::c_int = 4;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&idle as *const libc::c_int).cast(),
+                    int_len,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl as *const libc::c_int).cast(),
+                    int_len,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&cnt as *const libc::c_int).cast(),
+                    int_len,
+                );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let idle: libc::c_int = 60;
+                let intvl: libc::c_int = 15;
+                let cnt: libc::c_int = 4;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPALIVE,
+                    (&idle as *const libc::c_int).cast(),
+                    int_len,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl as *const libc::c_int).cast(),
+                    int_len,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&cnt as *const libc::c_int).cast(),
+                    int_len,
+                );
+            }
+        }
+    }
+}
+
 async fn serve_mesh_tcp_connection(
     stream: tokio::net::TcpStream,
     base_app: Router,
     state: Arc<MeshSharedState>,
+) {
+    serve_mesh_tcp_connection_with_header_timeout(
+        stream,
+        base_app,
+        state,
+        MESH_HTTP_HEADER_READ_TIMEOUT,
+    )
+    .await;
+}
+
+async fn serve_mesh_tcp_connection_with_header_timeout(
+    stream: tokio::net::TcpStream,
+    base_app: Router,
+    state: Arc<MeshSharedState>,
+    header_read_timeout: Duration,
 ) {
     let mut peek_buf = [0u8; 5];
     let peek_n =
@@ -2445,6 +2543,8 @@ async fn serve_mesh_tcp_connection(
             .layer(Extension(MeshTransportKind::PqEncrypted));
         let svc = hyper_util::service::TowerToHyperService::new(conn_app);
         let conn = hyper::server::conn::http1::Builder::new()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(header_read_timeout)
             .serve_connection(hyper_util::rt::TokioIo::new(pq_stream), svc)
             .with_upgrades();
         tokio::select! {
@@ -2460,6 +2560,8 @@ async fn serve_mesh_tcp_connection(
         let conn_app = base_app.layer(Extension(kind));
         let svc = hyper_util::service::TowerToHyperService::new(conn_app);
         let _ = hyper::server::conn::http1::Builder::new()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(header_read_timeout)
             .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
             .with_upgrades()
             .await;
@@ -2613,5 +2715,106 @@ mod tests {
             append_internal_token_query("/api/host?token=outer&a=1", Some("inner")),
             "/api/host?a=1&token=inner"
         );
+    }
+
+    #[tokio::test]
+    async fn configure_mesh_tcp_socket_enables_keepalive_and_header_timeout_reaps_slow_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ax-hive-mesh-keepalive-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let (gossip_tx, _gossip_rx) = mpsc::channel();
+        let (local_tx, _local_rx) = mpsc::channel();
+        let shared = MeshSharedState::new(
+            "test-node".into(),
+            addr.to_string(),
+            None,
+            tmp_dir.join("inbox"),
+            tmp_dir.join("replies"),
+            String::new(),
+            gossip_tx,
+            local_tx,
+            Arc::new(WakeSignal::new()),
+        );
+        let app = build_mesh_router(Arc::clone(&shared));
+
+        let app_srv = app.clone();
+        let shared_srv = Arc::clone(&shared);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                configure_mesh_tcp_socket(&stream);
+                assert!(stream.nodelay().unwrap());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let mut val: libc::c_int = 0;
+                    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                    // SAFETY: Querying SO_KEEPALIVE on a valid live socket FD.
+                    let rc = unsafe {
+                        libc::getsockopt(
+                            stream.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_KEEPALIVE,
+                            (&mut val as *mut libc::c_int).cast(),
+                            &mut len,
+                        )
+                    };
+                    assert_eq!(rc, 0, "getsockopt(SO_KEEPALIVE) must succeed");
+                    assert_ne!(val, 0, "SO_KEEPALIVE must be enabled on accepted mesh socket");
+                }
+                let app_c = app_srv.clone();
+                let st_c = Arc::clone(&shared_srv);
+                tokio::spawn(async move {
+                    serve_mesh_tcp_connection_with_header_timeout(
+                        stream,
+                        app_c,
+                        st_c,
+                        Duration::from_millis(250),
+                    )
+                    .await;
+                });
+            }
+        });
+
+        // 1. Normal HTTP/1.1 request succeeds cleanly.
+        let mut ok_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ok_client
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut ok_resp = Vec::new();
+        ok_client.read_to_end(&mut ok_resp).await.unwrap();
+        let ok_text = String::from_utf8_lossy(&ok_resp);
+        assert!(
+            ok_text.starts_with("HTTP/1.1 200 OK"),
+            "expected normal health check 200 OK, got: {ok_text}"
+        );
+
+        // 2. Slow/incomplete HTTP header stalls after first bytes -> server disconnects after header timeout.
+        let mut slow_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow_client
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: loc")
+            .await
+            .unwrap();
+        let mut slow_buf = Vec::new();
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            slow_client.read_to_end(&mut slow_buf),
+        )
+        .await;
+        assert!(
+            read_res.is_ok(),
+            "incomplete HTTP header must be reaped promptly by header_read_timeout"
+        );
+
+        server_task.await.unwrap();
     }
 }

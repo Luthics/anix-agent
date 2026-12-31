@@ -270,6 +270,7 @@ pub struct HiveGateway {
     event_seq: u64,
     started_at: Instant,
     last_reload: Instant,
+    last_gateway_gc: Instant,
     last_gossip: Option<Instant>,
     last_gossip_failed: bool,
 }
@@ -297,6 +298,26 @@ impl HiveGateway {
         let dlq_dir = cfg.inbox_dir.join("dead_letter");
         maildir::ensure_maildir(&dlq_dir)
             .map_err(|e| format!("failed initializing dead-letter queue: {e}"))?;
+
+        let startup_gc = maildir::gc_gateway_dirs(
+            &cfg.inbox_dir,
+            SystemTime::now(),
+            maildir::DEFAULT_DONE_MAX_AGE,
+            maildir::DEFAULT_DONE_MAX_FILES,
+            maildir::DEFAULT_DLQ_MAX_AGE,
+            maildir::DEFAULT_DLQ_MAX_FILES,
+        );
+        if startup_gc.total_removed() > 0 {
+            eprintln!(
+                "[anix-hive] gateway GC: removed {} files ({} B; inbox_done={}, reply_done={}, dlq={}, tmp={})",
+                startup_gc.total_removed(),
+                startup_gc.bytes_freed,
+                startup_gc.inbox_done_removed,
+                startup_gc.reply_done_removed,
+                startup_gc.dlq_removed,
+                startup_gc.tmp_removed,
+            );
+        }
 
         let mut router = HiveRouter::new(
             cfg.node_id.clone(),
@@ -520,6 +541,7 @@ impl HiveGateway {
             event_seq: 0,
             started_at: now,
             last_reload: now,
+            last_gateway_gc: now,
             last_gossip: None,
             last_gossip_failed: false,
         };
@@ -936,6 +958,31 @@ impl HiveGateway {
 
         if processed > 0 || topology_changed {
             self.publish_topology();
+        }
+
+        // 4. Periodic Maildir TTL GC every 30 minutes to bound gateway done/DLQ/tmp growth.
+        const GATEWAY_GC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+        if self.last_gateway_gc.elapsed() >= GATEWAY_GC_INTERVAL {
+            self.last_gateway_gc = Instant::now();
+            let gc = maildir::gc_gateway_dirs(
+                &self.cfg.inbox_dir,
+                SystemTime::now(),
+                maildir::DEFAULT_DONE_MAX_AGE,
+                maildir::DEFAULT_DONE_MAX_FILES,
+                maildir::DEFAULT_DLQ_MAX_AGE,
+                maildir::DEFAULT_DLQ_MAX_FILES,
+            );
+            if gc.total_removed() > 0 {
+                eprintln!(
+                    "[anix-hive] gateway GC: removed {} files ({} B; inbox_done={}, reply_done={}, dlq={}, tmp={})",
+                    gc.total_removed(),
+                    gc.bytes_freed,
+                    gc.inbox_done_removed,
+                    gc.reply_done_removed,
+                    gc.dlq_removed,
+                    gc.tmp_removed,
+                );
+            }
         }
 
         processed
